@@ -1,8 +1,6 @@
-/// Saved resets: credits with which an account empties its limits before their time, at OpenAI Codex and
-/// with an omp pass (`stencil`). Lists them, and uses one.
-///
-/// Upstream also uses those of a Claude subscription (`usage/claude-reset.ts`). That is not ported yet:
-/// it lists none and refuses to use one before anything is sent.
+/// Saved resets: credits with which an account empties its limits before their time, at OpenAI Codex,
+/// with an omp pass (`stencil`) and of a Claude subscription (`usage/claude_reset.blood`). Lists them,
+/// and uses one.
 namespace omb_ai_auth
 
 /// Which reset to use.
@@ -48,30 +46,47 @@ pub struct ResetAccountStatus {
     pub error: Option<str> = .None,
 }
 
-/// A use of an omp pass reset whose answer never came. Asking again under the same id never uses a
-/// second one.
-priv struct PendingReset { credit_id: str, request_id: str }
+/// A use of a saved reset whose answer never came. Asking again under the same id never uses a
+/// second one. Claude also keeps when the first attempt went out, which program it was and how many
+/// the grant had, so that a lost answer can be reconciled.
+priv struct PendingReset {
+    credit_id: str,
+    request_id: str,
+    started_at: Option<f64> = .None,
+    program: Option<str> = .None,
+    remaining_count: Option<f64> = .None,
+}
 
 pub struct ResetsState {
     /// Uses under way by account, and which reset each is of.
     priv redeems: Flights<ResetRedeemOutcome>,
     priv credits: std.OrderedMap<str, Option<str>>,
     priv pending: std.OrderedMap<str, PendingReset>,
+    /// Claude discovery under way, by provider, base URL and active account.
+    priv listings: Flights<Vec<ResetAccountStatus>>,
 }
 
 fn ResetsState.new() -> ResetsState {
-    ResetsState { redeems: Flights.new<ResetRedeemOutcome>(), credits: std.OrderedMap.new<str, Option<str>>(), pending: std.OrderedMap.new<str, PendingReset>() }
+    ResetsState {
+        redeems: Flights.new<ResetRedeemOutcome>(), credits: std.OrderedMap.new<str, Option<str>>(), pending: std.OrderedMap.new<str, PendingReset>(),
+        listings: Flights.new<Vec<ResetAccountStatus>>(),
+    }
 }
 
 /// For another store, whose rows are other accounts.
-fn ResetsState.forget(mut r: ResetsState) { r.pending.clear() }
-
-fn ResetsState.release(move r: ResetsState) {
-    let ResetsState { redeems, credits: _, pending: _ } = move r
-    redeems.release()
+fn ResetsState.forget(mut r: ResetsState) {
+    r.pending.clear()
+    let flights = std.mem.replace(mut r.listings, Flights.new<Vec<ResetAccountStatus>>())
+    flights.release()
 }
 
-priv fn has_saved_resets(provider: str) -> bool { provider == "openai-codex" || provider == "stencil" }
+fn ResetsState.release(move r: ResetsState) {
+    let ResetsState { redeems, credits: _, pending: _, listings } = move r
+    redeems.release()
+    listings.release()
+}
+
+priv fn has_saved_resets(provider: str) -> bool { provider == "openai-codex" || provider == "stencil" || provider == "anthropic" }
 
 // ---------------------------------------------------------------------------------------------
 // Listing
@@ -81,6 +96,7 @@ priv fn has_saved_resets(provider: str) -> bool { provider == "openai-codex" || 
 /// `session` decides which account is marked as active.
 pub fn AuthStorage.list_resets(a: AuthStorage, provider: str, session: Option<str>, base_url: Option<str>, signal: omb_utils.Signal) -> Vec<ResetAccountStatus> needs { AuthNeeds } fails { omb_ai.Error } {
     if !has_saved_resets(provider) { return [] }
+    if provider == "anthropic" { return a.list_claude_resets(session, base_url, signal)? }
     let accounts = a.with({ mut s => s.accounts(provider, session) })
     let found = std.sync.Channel.unbounded<FoundResets>()
     if accounts.len() == 1 { a.load_resets(provider, accounts[0], base_url, found, signal) } else { a.load_all_resets(provider, accounts, base_url, found, signal) }
@@ -100,6 +116,73 @@ pub fn AuthStorage.list_resets(a: AuthStorage, provider: str, session: Option<st
 }
 
 priv struct FoundResets { at: u64, status: Result<ResetAccountStatus, omb_ai.Error> }
+
+priv enum ResetListStep { Own(Flight<Vec<ResetAccountStatus>>), Join(Flight<Vec<ResetAccountStatus>>) }
+
+/// A Claude discovery that runs beside its callers.
+struct ClaudeResetListJob { key: str, session: Option<str>, base_url: Option<str> }
+
+/// Claude discovery is shared by callers that share the active account, and goes on when one of
+/// them leaves: the work is a job, the caller only waits for its result.
+priv fn AuthStorage.list_claude_resets(a: AuthStorage, session: Option<str>, base_url: Option<str>, signal: omb_utils.Signal) -> Vec<ResetAccountStatus> needs { AuthNeeds } fails { omb_ai.Error } {
+    signal.check() catch { _ => fail omb_ai.Error.aborted("Reset discovery aborted") }
+    let accounts = a.with({ mut s => s.accounts("anthropic", session) })
+    let active_id: Option<i64> = .None
+    for account in accounts { if account.active { active_id = .Some(account.credential_id) } }
+    let key = "anthropic\0${base_url ?? ""}\0${active_id ?? -1}"
+    let step = a.with({ mut s => s.reset_list_step(key) })
+    match move step {
+        .Join(flight) => {
+            let waited = try flight.wait(signal, "Reset discovery aborted")
+            flight.release()
+            match waited { .Ok(list) => list.clone(), .Err(e) => fail e.clone() }
+        },
+        .Own(flight) => {
+            let job = ClaudeResetListJob { key: key.clone(), session: session.clone(), base_url: base_url.clone() }
+            let started = a.start_job(AuthJob.ListClaudeResets(Box.new(job.clone())), omb_utils.Signal.never())
+            // Nobody serves jobs any more: do the work here so that the flight settles.
+            if started is .Refused { a.run_claude_reset_list(job, omb_utils.Signal.never()) }
+            let waited = try flight.wait(signal, "Reset discovery aborted")
+            flight.release()
+            match waited { .Ok(list) => list.clone(), .Err(e) => fail e.clone() }
+        },
+    }
+}
+
+priv fn AuthState.reset_list_step(mut s: AuthState, key: str) -> ResetListStep {
+    match move s.resets.listings.join(key) {
+        .Some(flight) => ResetListStep.Join(move flight),
+        .None => ResetListStep.Own(s.resets.listings.open(key)),
+    }
+}
+
+/// The active account first, then the rest in store order; only callers sharing it share a pass.
+priv fn AuthStorage.claude_reset_accounts(a: AuthStorage, session: Option<str>, base_url: Option<str>) -> Vec<ResetAccountStatus> needs { AuthNeeds } fails { omb_ai.Error } {
+    let accounts = a.with({ mut s => s.accounts("anthropic", session) })
+    let ordered: Vec<OAuthAccountSummary> = []
+    for account in accounts.clone() { if account.active { ordered.push(account.clone()) } }
+    for account in accounts { if !account.active { ordered.push(account.clone()) } }
+    let out: Vec<ResetAccountStatus> = []
+    for account in ordered {
+        let status = a.account_resets("anthropic", account, base_url, omb_utils.Signal.never())?
+        out.push(status)
+    }
+    out
+}
+
+fn AuthStorage.run_claude_reset_list(a: AuthStorage, job: ClaudeResetListJob, _signal: omb_utils.Signal) needs { AuthNeeds } {
+    let outcome = try a.claude_reset_accounts(job.session.clone(), job.base_url.clone())
+    a.with { mut s =>
+        match move s.resets.listings.join(job.key.clone()) {
+            .Some(flight) => {
+                s.resets.listings.close(job.key.clone())
+                flight.settle(outcome)
+                flight.release()
+            },
+            .None => (),
+        }
+    }
+}
 
 priv fn AuthStorage.load_all_resets(a: AuthStorage, provider: str, accounts: Vec<OAuthAccountSummary>, base_url: Option<str>, found: std.sync.Channel<FoundResets>, signal: omb_utils.Signal) needs { AuthNeeds } {
     scope {
@@ -130,6 +213,14 @@ priv fn AuthStorage.account_resets(a: AuthStorage, provider: str, account: OAuth
     }
     if provider == "stencil" {
         let answer = list_stencil_reset_credits(login.access_token, base_url, signal)?
+        if answer.rate_limited is .Some(wait) { out.retry_after_ms = .Some(wait ?? 0.0) }
+        if answer.list is .Some(list) {
+            out.resets = list.resets.clone()
+            out.report = list.report.clone()
+            return out
+        }
+    } else if provider == "anthropic" {
+        let answer = list_claude_reset_credits(login.access_token, login.identity.account_id.clone(), login.identity.email.clone(), login.identity.org_id.clone(), base_url, signal)?
         if answer.rate_limited is .Some(wait) { out.retry_after_ms = .Some(wait ?? 0.0) }
         if answer.list is .Some(list) {
             out.resets = list.resets.clone()
@@ -167,12 +258,10 @@ priv fn codex_credit_row(c: CodexResetCredit) -> UsageResetCredit {
 priv enum RedeemStep { Own(Flight<ResetRedeemOutcome>), Join(Flight<ResetRedeemOutcome>), Busy }
 
 /// Uses a saved reset of one account. Two callers at once use one. A refusal is an outcome; what fails
-/// are transport errors, a signal that fires, and a Claude subscription's saved resets, which are not
-/// ported yet. When the answer about an omp
-/// pass reset is lost, the next call for the account asks again under the same id.
+/// are transport errors and a signal that fires. When the answer about a reset is lost, the next call
+/// for the account asks again under the same id.
 pub fn AuthStorage.redeem_reset(a: AuthStorage, target: ResetCreditTarget, base_url: Option<str>, signal: omb_utils.Signal) -> ResetRedeemOutcome needs { AuthNeeds } fails { omb_ai.Error } {
     let provider = target.provider
-    if provider == "anthropic" { fail omb_ai.Error.configuration("omb cannot use the saved resets of a Claude subscription yet. Use the reset in Claude itself.") }
     let base = ResetRedeemOutcome { ok: false, code: "", provider: provider.clone(), identity: outcome_identity(target.identity) }
     if !has_saved_resets(provider) { return ResetRedeemOutcome { code: "unsupported_provider", ..base.clone() } }
     let access = a.access_by_id(provider, target.credential_id, KeyOptions {}, signal)
@@ -223,7 +312,23 @@ priv fn AuthStorage.redeem_for_account(
     a: AuthStorage, login: OAuthAccessResolution, account: str, base: ResetRedeemOutcome, target: ResetCreditTarget, base_url: Option<str>, signal: omb_utils.Signal,
 ) -> ResetRedeemOutcome needs { AuthNeeds } fails { omb_ai.Error } {
     let provider = target.provider
-    let outcome = if provider == "stencil" { a.redeem_stencil(login, account, base, target.credit_id, base_url, signal)? } else { redeem_codex(login, base, target.credit_id, base_url, signal)? }
+    let outcome = if provider == "stencil" {
+        a.redeem_stencil(login.clone(), account.clone(), base.clone(), target.credit_id, base_url, signal)?
+    } else if provider == "anthropic" {
+        let done = a.redeem_claude(login.clone(), account.clone(), base.clone(), target.credit_id, base_url, signal)?
+        let (outcome, spent_at, report) = done
+        if outcome.ok {
+            // The kept report is from before the reset, and so are the blocks.
+            a.with { mut s =>
+                s.invalidate_usage_after_reset(provider, base_url, SpentReset { credential_id: login.credential_id, cleared: outcome.cleared.clone(), spent_at })
+                if login.credential_id is .Some(id) { s.reconcile_claude_reset_blocks(provider, id, outcome.cleared.clone(), report) }
+            }
+            tell_store_usage_is_old(.Some(provider.clone()), signal)
+        }
+        return outcome
+    } else {
+        redeem_codex(login, base, target.credit_id, base_url, signal)?
+    }
     if !outcome.ok { return outcome }
     // The kept report is from before the reset, and so are the blocks.
     a.with { mut s =>
@@ -232,6 +337,111 @@ priv fn AuthStorage.redeem_for_account(
     }
     tell_store_usage_is_old(.Some(provider.clone()), signal)
     outcome
+}
+
+/// Lifts only the block scopes a Claude reset restored. A partial reset leaves blocks for uncovered
+/// weekly or model limits intact; a legacy global block may be the only stored evidence of a tier
+/// wall, so a live Fable/Mythos wall that the reset did not clear is preserved as its own block first.
+priv fn AuthState.reconcile_claude_reset_blocks(mut s: AuthState, provider: str, id: i64, cleared: Option<Vec<str>>, report: Option<UsageReport>) needs { StateNeeds } {
+    let .Some(r) = report else { return }
+    let ids = cleared ?? []
+    if !r.fetched_at.is_finite() || now_ms() - r.fetched_at > USAGE_REPORT_TTL_MS || ids.is_empty() { return }
+    if s.index_of(provider, id) is .None { return }
+    let provider_key = provider_type_key(provider, .OAuth)
+    let scopes = claude_reset_cleared_block_scopes(ids.clone(), r.clone())
+    let global = false
+    for scope in scopes.clone() { if scope.is_empty() { global = true } }
+    if global {
+        let now = now_ms()
+        for limit in r.limits.clone() {
+            let tier: str = limit.scope.tier.clone() ?? ""
+            if tier != "fable" && tier != "mythos" { continue }
+            if ids.contains(limit.id.clone()) { continue }
+            if !is_usage_limit_reached([limit.clone()]) { continue }
+            let .Some(reset) = window_reset_at(limit.window) else { continue }
+            if !std.f64.is_finite(reset) || reset <= now { continue }
+            let _ = try s.upsert_block(StoredCredentialBlock { credential_id: id, provider_key: provider_key.clone(), block_scope: "tier:$tier", blocked_until_ms: reset })
+        }
+    }
+    for scope in scopes { let _ = s.clear_block_scope(provider, id, provider_key.clone(), .Some(scope.clone())) }
+}
+
+/// Spends a Claude subscription's saved reset. Returns the outcome, when the attempt first went out
+/// (to reconcile the kept report) and the report that discovery returned (to heal blocks).
+priv fn AuthStorage.redeem_claude(
+    a: AuthStorage, login: OAuthAccessResolution, account: str, base: ResetRedeemOutcome, wanted: Option<str>, base_url: Option<str>, signal: omb_utils.Signal,
+) -> (ResetRedeemOutcome, Option<f64>, Option<UsageReport>) needs { AuthNeeds } fails { omb_ai.Error } {
+    let provider = "anthropic"
+    let answer = list_claude_reset_credits(login.access_token.clone(), login.identity.account_id.clone(), login.identity.email.clone(), login.identity.org_id.clone(), base_url, signal)?
+    let .Some(list) = answer.list else {
+        return (ResetRedeemOutcome { code: "credit_list_failed", ..base.clone() }, .None, .None)
+    }
+    let asked: str = wanted.clone() ?? ""
+    if !asked.is_empty() && list.resets.next_credit_id != wanted {
+        return (ResetRedeemOutcome { code: "offer_changed", credit_id: .Some(asked.clone()), ..base.clone() }, .None, .None)
+    }
+    let credits: Vec<UsageResetCredit> = list.resets.credits.clone() ?? []
+    let selected: Option<UsageResetCredit> = .None
+    for credit in credits.clone() {
+        if list.resets.next_credit_id is .Some(next) && credit.id == .Some(next.clone()) { selected = .Some(credit.clone()) }
+    }
+    let eligible = list.resets.eligible == .Some(true)
+    let redeemable = list.resets.redeemable_count ?? 0.0
+    let .Some(selected) = selected else {
+        return (ResetRedeemOutcome { code: if list.resets.available_count > 0.0 { "ineligible" } else { "no_credit" }, reason: list.resets.reason.clone(), ..base.clone() }, .None, .None)
+    }
+    if !eligible || selected.usable != .Some(true) || redeemable < 1.0 {
+        return (ResetRedeemOutcome { code: if list.resets.available_count > 0.0 { "ineligible" } else { "no_credit" }, reason: list.resets.reason.clone(), ..base.clone() }, .None, .None)
+    }
+    // Grants that clear different limits are different resets: spending whichever the server offers
+    // next must be the caller's explicit choice.
+    if asked.is_empty() && group_reset_credits_by_clears(credits.clone(), now_ms()).len() > 1 {
+        return (ResetRedeemOutcome { code: "credit_choice_required", ..base.clone() }, .None, .None)
+    }
+    let credit_id: str = selected.id.clone() ?? ""
+    let held = a.with({ mut s => s.resets.pending.get_cloned(account) })
+    let pending = held
+    if pending is .Some(p) {
+        // The ambiguous claim's credit left the live offer: it was consumed or expired. Either way
+        // its idempotency key can never settle, and the account is at a wall again now.
+        let still_offered = false
+        for credit in credits.clone() { if credit.id == .Some(p.credit_id.clone()) { still_offered = true } }
+        if !still_offered {
+            a.with { mut s => { let _ = s.resets.pending.remove(account) } }
+            pending = .None
+        }
+    }
+    if pending is .Some(p) {
+        if p.credit_id != credit_id {
+            return (ResetRedeemOutcome { code: "reset_unconfirmed", credit_id: .Some(credit_id.clone()), ..base.clone() }, .None, .None)
+        }
+        if p.remaining_count is .Some(before) && selected.remaining_count is .Some(left) && left < before {
+            a.with { mut s =>
+                let _ = s.resets.pending.remove(account)
+                s.invalidate_usage_after_reset(provider, base_url, SpentReset { credential_id: login.credential_id, cleared: selected.clears.clone(), spent_at: p.started_at })
+            }
+            tell_store_usage_is_old(.Some(provider.clone()), signal)
+            return (ResetRedeemOutcome { code: "already_redeemed", credit_id: .Some(credit_id.clone()), ..base.clone() }, .None, .None)
+        }
+        if p.program == .Some("juniper_tide") {
+            return (ResetRedeemOutcome { code: "reset_unconfirmed", credit_id: .Some(credit_id.clone()), ..base.clone() }, .None, .None)
+        }
+    }
+    let report = list.report.clone()
+    let spent_at = if pending is .Some(p) { p.started_at ?? now_ms() } else { now_ms() }
+    let request_id = if pending is .Some(p) { p.request_id.clone() } else { usage_uuid()? }
+    signal.check() catch { e => fail omb_ai.Error.aborted(e.message) }
+    a.with { mut s => s.resets.pending.insert(account.clone(), PendingReset {
+        credit_id: credit_id.clone(), request_id: request_id.clone(), started_at: .Some(spent_at), program: selected.program.clone(), remaining_count: selected.remaining_count,
+    }) }
+    let org = omb_ai.either(list.org_id.clone(), login.identity.org_id.clone())
+    let use_base = omb_ai.either(list.base_url.clone(), base_url.clone())
+    let used = consume_claude_reset_credit(login.access_token.clone(), org, selected.clone(), .Some(request_id.clone()), use_base, signal)?
+    let settled = used.ok || used.code == "already_redeemed" || used.code == "nothing_to_reset" || used.code == "ineligible"
+        || (pending is .None && (used.code == "cooldown" || used.status == 401 || used.status == 403 || used.status == 429))
+    if settled { a.with { mut s => { let _ = s.resets.pending.remove(account) } } }
+    let outcome = ResetRedeemOutcome { ok: used.ok, code: used.code.clone(), reason: used.reason.clone(), cleared: used.cleared.clone(), credit_id: .Some(credit_id.clone()), ..base.clone() }
+    (outcome, .Some(spent_at), report)
 }
 
 priv fn redeem_codex(login: OAuthAccessResolution, base: ResetRedeemOutcome, wanted: Option<str>, base_url: Option<str>, signal: omb_utils.Signal) -> ResetRedeemOutcome needs { AuthNeeds } fails { omb_ai.Error } {

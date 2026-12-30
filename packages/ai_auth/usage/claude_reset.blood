@@ -1,0 +1,618 @@
+/// Saved resets of a Claude subscription: the `cedar_ember` and `juniper_tide` programs of
+/// `GET /api/oauth/usage`, and `POST /api/organizations/{org}/reset_rate_limits` to spend one.
+///
+/// Discovery prefers Cedar. A Cedar block without an offer falls through to the Juniper arm. `null`
+/// from discovery means the endpoint failed (timeout, 429, malformed body), not that the account has
+/// none; a zero-count list is an authoritative answer.
+namespace omb_ai_auth
+
+priv const CEDAR_PROGRAM: str = "cedar_ember"
+priv const JUNIPER_PROGRAM: str = "juniper_tide"
+
+/// The windows that a Claude reset names, as limit ids here.
+priv const CLAUDE_RESET_WINDOW_IDS: [(str, str); 5] = [
+    ("five_hour", "anthropic:5h"),
+    ("seven_day", "anthropic:7d"),
+    ("seven_day_opus", "anthropic:7d:opus"),
+    ("seven_day_sonnet", "anthropic:7d:sonnet"),
+    // Fable launch resets clear the Fable weekly cap, reported as `seven_day_overage_included`.
+    ("seven_day_overage_included", "anthropic:7d:fable"),
+]
+
+priv const CEDAR_GRANT_ID: omb_js_regex.RegExp = usage_pattern(r#"^[a-z0-9_-]{1,40}$"#)
+priv const REDEEM_REQUEST_ID: omb_js_regex.RegExp = usage_pattern(r#"^[A-Za-z0-9_-]{1,64}$"#)
+priv const ORGANIZATION_ID: omb_js_regex.RegExp = usage_pattern(r#"^[A-Za-z0-9_-]{1,128}$"#)
+priv const WINDOW_ID: omb_js_regex.RegExp = usage_pattern(r#"^[a-z0-9_-]{1,80}$"#)
+
+/// The saved resets of one Claude account, with what discovery saw besides them.
+pub struct ClaudeResetCreditList {
+    pub resets: UsageResetCredits,
+    /// Quota evidence parsed from the same successful discovery response.
+    pub report: Option<UsageReport> = .None,
+    /// The organization whose resets these are; pass back to spend one.
+    pub org_id: Option<str> = .None,
+    /// The OAuth API base that answered discovery; pass back to spend one.
+    pub base_url: Option<str> = .None,
+}
+
+/// What discovery found, or why it found nothing.
+pub struct ClaudeResetAnswer {
+    /// `None` when discovery failed; a zero-count list is an authoritative answer.
+    pub list: Option<ClaudeResetCreditList> = .None,
+    /// The endpoint answered 429; inside is how long it asks to wait, in milliseconds.
+    pub rate_limited: Option<Option<f64>> = .None,
+}
+
+/// What became of a spend. Transport uncertainty never reports success.
+pub struct ClaudeResetConsumeResult {
+    pub ok: bool,
+    pub code: str,
+    /// 0 when no answer came.
+    pub status: u64,
+    pub cleared: Option<Vec<str>> = .None,
+    pub reason: Option<str> = .None,
+}
+
+/// A field that may be absent, present, or of the wrong shape (`null` in upstream's helpers).
+enum OptStr { Absent, Present(str), Bad }
+
+enum ClaudeParse { Invalid, Null, Cedar(CedarStatus), Juniper(JuniperStatus) }
+
+priv struct CedarGrant {
+    id: str,
+    remaining_count: f64,
+    clears: Vec<str>,
+    paused: bool,
+    usable_now: bool,
+    requires_limit: bool,
+    used_fractions: std.OrderedMap<str, f64>,
+    blocking: Vec<str>,
+    label: Option<str> = .None,
+    granted_at: Option<str> = .None,
+    expires_at: Option<str> = .None,
+}
+
+priv struct CedarStatus {
+    eligible: bool,
+    grants: Vec<CedarGrant>,
+    reason: Option<str> = .None,
+    next_grant_id: Option<str> = .None,
+    cooldown_until: Option<str> = .None,
+}
+
+priv struct JuniperStatus {
+    eligible: bool,
+    available: bool,
+    arm: Option<str> = .None,
+    reason: Option<str> = .None,
+    next_available_at: Option<str> = .None,
+    weekly_resets_at: Option<str> = .None,
+}
+
+priv struct ClaudeDiscovery {
+    answered: bool = false,
+    status: Option<ClaudeParse> = .None,
+    base_url: Option<str> = .None,
+    report: Option<UsageReport> = .None,
+    rate_limited: Option<Option<f64>> = .None,
+}
+
+priv struct OrganizationResolution {
+    org_id: Option<str> = .None,
+    status: u64 = 0,
+    code: Option<str> = .None,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------
+
+priv fn claude_reset_trim(text: str) -> str { omb_utils.js.trim(text).to_owned() }
+
+/// A string, trimmed and non-empty; `Absent` when missing or null, `Bad` for anything else.
+priv fn claude_reset_optional_string(value: Option<view std.json.Value>) -> OptStr {
+    let .Some(v) = value else { return OptStr.Absent }
+    if v is .Null { return OptStr.Absent }
+    if !omb_wire.is_string(v) { return OptStr.Bad }
+    let text = claude_reset_trim(omb_wire.text_of(v))
+    if text.is_empty() { return OptStr.Bad }
+    OptStr.Present(text)
+}
+
+/// An ISO timestamp, normalized; `Absent` when missing or null, `Bad` when unparseable.
+priv fn claude_reset_iso(value: Option<view std.json.Value>) -> OptStr needs { std.sys.Clock } {
+    match claude_reset_optional_string(value) {
+        .Absent => OptStr.Absent,
+        .Bad => OptStr.Bad,
+        .Present(text) => {
+            let ms = omb_js_date.parse(text)
+            if !std.f64.is_finite(ms) { return OptStr.Bad }
+            let iso = omb_js_date.iso_string(ms) catch { _ => return OptStr.Bad }
+            OptStr.Present(iso)
+        },
+    }
+}
+
+priv fn claude_reset_window_text(raw: str) -> Option<str> {
+    if !WINDOW_ID.test(raw) { return .None }
+    for (key, id) in CLAUDE_RESET_WINDOW_IDS { if raw == key { return .Some(id.clone()) } }
+    .Some("anthropic:reset:$raw")
+}
+
+priv fn claude_reset_window_id(value: Option<view std.json.Value>) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    if !omb_wire.is_string(v) { return .None }
+    claude_reset_window_text(omb_wire.text_of(v))
+}
+
+priv fn claude_reset_list_items(value: Option<view std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let .Some(v) = value else { return .None }
+    if v is .List { items } { .Some([items.get(i).clone() for i in 0..items.len()]) } else { .None }
+}
+
+priv fn normalize_claude_window_list(value: Option<view std.json.Value>) -> Option<Vec<str>> {
+    let .Some(items) = claude_reset_list_items(value) else { return .None }
+    let out: Vec<str> = []
+    for item in items {
+        if !omb_wire.is_string(item) { return .None }
+        let .Some(id) = claude_reset_window_text(omb_wire.text_of(item)) else { return .None }
+        if !out.contains(id.clone()) { out.push(id) }
+    }
+    .Some(out)
+}
+
+priv fn normalize_claude_used_fractions(value: Option<view std.json.Value>) -> Option<std.OrderedMap<str, f64>> {
+    let out = std.OrderedMap.new<str, f64>()
+    let .Some(v) = value else { return .Some(out) }
+    if !(v is .Object { .. }) { return .None }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(id) = claude_reset_window_text(keys.get(i).clone()) else { return .None }
+            let .Some(percent) = usage_finite(.Some(values.get(i))) else { return .None }
+            if std.f64.floor(percent) != percent || percent < 0.0 || percent > 100.0 { return .None }
+            out.insert(id, percent / 100.0)
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_claude_cedar_grant(value: Option<view std.json.Value>) -> Option<CedarGrant> needs { std.sys.Clock } {
+    let .Some(v) = value else { return .None }
+    if !omb_wire.is_object(v) { return .None }
+    let .Some(id_view) = v.get_view("id") else { return .None }
+    if !omb_wire.is_string(id_view) { return .None }
+    let id = omb_wire.text_of(id_view)
+    if !CEDAR_GRANT_ID.test(id) { return .None }
+    let .Some(left) = usage_finite(v.get_view("resets_left")) else { return .None }
+    if std.f64.floor(left) != left || left < 0.0 { return .None }
+    if v.get_view("resets_total") is .Some(total_view) {
+        let .Some(total) = usage_finite(.Some(total_view)) else { return .None }
+        if std.f64.floor(total) != total || total < 0.0 { return .None }
+    }
+    let label: Option<str> = .None
+    if v.get_view("label") is .Some(lv) {
+        if lv is .Null {
+            label = .None
+        } else if omb_wire.is_string(lv) {
+            let text = claude_reset_trim(omb_wire.text_of(lv))
+            if !text.is_empty() { label = .Some(text) }
+        } else {
+            return .None
+        }
+    }
+    let granted_at: Option<str> = match claude_reset_iso(v.get_view("starts_at")) { .Absent => .None, .Bad => return .None, .Present(t) => .Some(t) }
+    let expires_at: Option<str> = match claude_reset_iso(v.get_view("ends_at")) { .Absent => .None, .Bad => return .None, .Present(t) => .Some(t) }
+    let .Some(clears) = normalize_claude_window_list(v.get_view("clears")) else { return .None }
+    let .Some(blocking) = normalize_claude_window_list(v.get_view("blocking")) else { return .None }
+    let .Some(used_fractions) = normalize_claude_used_fractions(v.get_view("percent_used")) else { return .None }
+    let paused = false
+    if v.get_view("paused") is .Some(pv) { let .Some(b) = pv.as_bool() else { return .None }; paused = b }
+    let usable_now = false
+    if v.get_view("usable_now") is .Some(uv) { let .Some(b) = uv.as_bool() else { return .None }; usable_now = b }
+    let requires_limit = true
+    if v.get_view("use_requires_limit") is .Some(rv) { let .Some(b) = rv.as_bool() else { return .None }; requires_limit = b }
+    .Some(CedarGrant { id, remaining_count: left, clears, paused, usable_now, requires_limit, used_fractions, blocking, label, granted_at, expires_at })
+}
+
+priv fn parse_claude_cedar_status(value: Option<view std.json.Value>) -> ClaudeParse needs { std.sys.Clock } {
+    let .Some(v) = value else { return .Null }
+    if v is .Null { return .Null }
+    if !omb_wire.is_object(v) { return .Invalid }
+    let .Some(eligible_view) = v.get_view("eligible") else { return .Invalid }
+    let .Some(eligible) = eligible_view.as_bool() else { return .Invalid }
+    let reason: Option<str> = match claude_reset_optional_string(v.get_view("ineligible_reason")) { .Absent => .None, .Bad => return .Invalid, .Present(t) => .Some(t) }
+    let cooldown_until: Option<str> = match claude_reset_iso(v.get_view("cooldown_until")) { .Absent => .None, .Bad => return .Invalid, .Present(t) => .Some(t) }
+    if v.get_view("at_limit") is .Some(av) { if av.as_bool() is .None { return .Invalid } }
+    if v.get_view("exhausted") is .Some(_) { if normalize_claude_window_list(v.get_view("exhausted")) is .None { return .Invalid } }
+    if v.get_view("grants") is .Some(gv) { if !(gv is .List { .. }) { return .Invalid } }
+    let grants: Vec<CedarGrant> = []
+    for raw_grant in claude_reset_list_items(v.get_view("grants")) ?? [] {
+        let .Some(grant) = parse_claude_cedar_grant(.Some(raw_grant)) else { return .Invalid }
+        grants.push(grant)
+    }
+    let next_grant_id: Option<str> = .None
+    if v.get_view("next_grant_id") is .Some(nv) {
+        if !(nv is .Null) {
+            if !omb_wire.is_string(nv) { return .Invalid }
+            let raw = omb_wire.text_of(nv)
+            if !CEDAR_GRANT_ID.test(raw) { return .Invalid }
+            for grant in grants { if grant.id == raw { next_grant_id = .Some(raw.clone()) } }
+        }
+    }
+    ClaudeParse.Cedar(CedarStatus { eligible, grants, reason, next_grant_id, cooldown_until })
+}
+
+priv fn parse_claude_juniper_status(value: Option<view std.json.Value>) -> ClaudeParse needs { std.sys.Clock } {
+    let .Some(v) = value else { return .Null }
+    if v is .Null { return .Null }
+    if !omb_wire.is_object(v) { return .Invalid }
+    let .Some(eligible_view) = v.get_view("eligible") else { return .Invalid }
+    let .Some(eligible) = eligible_view.as_bool() else { return .Invalid }
+    let reason: Option<str> = match claude_reset_optional_string(v.get_view("ineligible_reason")) { .Absent => .None, .Bad => return .Invalid, .Present(t) => .Some(t) }
+    let next_available_at: Option<str> = match claude_reset_iso(v.get_view("next_available_at")) { .Absent => .None, .Bad => return .Invalid, .Present(t) => .Some(t) }
+    let weekly_resets_at: Option<str> = match claude_reset_iso(v.get_view("weekly_resets_at")) { .Absent => .None, .Bad => return .Invalid, .Present(t) => .Some(t) }
+    let available = false
+    if v.get_view("available") is .Some(av) { let .Some(b) = av.as_bool() else { return .Invalid }; available = b }
+    let arm: Option<str> = .None
+    if v.get_view("arm") is .Some(av) {
+        if !(av is .Null) {
+            if !omb_wire.is_string(av) { return .Invalid }
+            let text = omb_wire.text_of(av)
+            if text != "control" && text != "reset" { return .Invalid }
+            arm = .Some(text)
+        }
+    }
+    if v.get_view("resets_per_week") is .Some(rv) {
+        let .Some(count) = usage_finite(.Some(rv)) else { return .Invalid }
+        if std.f64.floor(count) != count || count < 0.0 { return .Invalid }
+    }
+    ClaudeParse.Juniper(JuniperStatus { eligible, available, arm, reason, next_available_at, weekly_resets_at })
+}
+
+priv fn claude_is_usage_envelope(payload: std.json.Value) -> bool {
+    for key in ["five_hour", "seven_day", "limits", "extra_usage", "spend"] { if payload.get_view(key) is .Some(_) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Normalizing what discovery said
+// ---------------------------------------------------------------------------------------------
+
+priv fn normalize_claude_cedar_list(status: CedarStatus, org_id: Option<str>, base_url: Option<str>) -> ClaudeResetCreditList needs { std.sys.Clock } {
+    let now = now_ms()
+    let cooldown_active = false
+    if status.cooldown_until is .Some(until) { cooldown_active = omb_js_date.parse(until) > now }
+    let available_count = 0.0
+    let selected_usable = false
+    let selected_remaining = 0.0
+    let credits: Vec<UsageResetCredit> = []
+    for grant in status.grants {
+        let expired = false
+        if grant.expires_at is .Some(until) { expired = omb_js_date.parse(until) <= now }
+        let selected = is_text(status.next_grant_id.clone(), grant.id.clone())
+        let usable = status.eligible && selected && grant.usable_now && !grant.paused && !expired && !cooldown_active && grant.remaining_count > 0.0
+        let credit_status: str = if expired { "expired" } else if grant.remaining_count == 0.0 { "redeemed" } else if grant.paused { "paused" } else if usable { "available" } else { "unavailable" }
+        if !expired && grant.remaining_count > 0.0 { available_count += grant.remaining_count }
+        let label_text: str = grant.label.clone() ?? ""
+        let title: str = if label_text.is_empty() { "Claude limit reset".clone() } else { label_text.clone() }
+        credits.push(UsageResetCredit {
+            id: .Some(grant.id.clone()), title: .Some(title), program: .Some(CEDAR_PROGRAM.clone()), remaining_count: .Some(grant.remaining_count),
+            usable: .Some(usable), requires_limit: .Some(grant.requires_limit), clears: .Some(grant.clears.clone()), blocking: .Some(grant.blocking.clone()),
+            used_fractions: .Some(grant.used_fractions.clone()), granted_at: grant.granted_at.clone(), expires_at: grant.expires_at.clone(), status: .Some(credit_status.clone()),
+        })
+        if selected {
+            selected_usable = usable
+            selected_remaining = grant.remaining_count
+        }
+    }
+    let next: Option<str> = if status.eligible { status.next_grant_id.clone() } else { .None }
+    let reason: Option<str> = if status.reason is .Some(_) { status.reason.clone() } else if cooldown_active { .Some("cooldown") } else { .None }
+    let resets = UsageResetCredits {
+        available_count, redeemable_count: .Some(if selected_usable { selected_remaining } else { 0.0 }), next_credit_id: next,
+        eligible: .Some(status.eligible), reason, cooldown_until: status.cooldown_until.clone(), credits: .Some(credits),
+    }
+    ClaudeResetCreditList { resets, org_id: org_id.clone(), base_url: base_url.clone() }
+}
+
+priv fn normalize_claude_juniper_list(status: JuniperStatus, org_id: Option<str>, base_url: Option<str>) -> ClaudeResetCreditList {
+    let eligible = status.eligible && status.arm == .Some("reset")
+    let usable = eligible && status.available
+    let offered = status.arm == .Some("reset")
+    let reason: Option<str> = if status.reason is .Some(_) {
+        status.reason.clone()
+    } else if !status.eligible {
+        .Some("ineligible")
+    } else if status.arm != .Some("reset") {
+        .Some("control")
+    } else if !status.available {
+        .Some("unavailable")
+    } else {
+        .None
+    }
+    let credits: Vec<UsageResetCredit> = []
+    if offered {
+        credits.push(UsageResetCredit {
+            id: .Some(JUNIPER_PROGRAM.clone()), title: .Some("Claude session limit reset"), program: .Some(JUNIPER_PROGRAM.clone()),
+            remaining_count: .Some(if usable { 1.0 } else { 0.0 }), usable: .Some(usable), requires_limit: .Some(true),
+            clears: .Some(["anthropic:5h"]), blocking: .Some([]), used_fractions: .Some(std.OrderedMap.new<str, f64>()),
+            expires_at: status.weekly_resets_at.clone(), status: .Some(if usable { "available" } else { "unavailable" }),
+        })
+    }
+    let resets = UsageResetCredits {
+        available_count: if usable { 1.0 } else { 0.0 }, redeemable_count: .Some(if usable { 1.0 } else { 0.0 }),
+        next_credit_id: if eligible { .Some(JUNIPER_PROGRAM.clone()) } else { .None }, eligible: .Some(eligible), reason,
+        cooldown_until: if !usable { status.next_available_at.clone() } else { .None }, credits: .Some(credits),
+    }
+    ClaudeResetCreditList { resets, org_id: org_id.clone(), base_url: base_url.clone() }
+}
+
+/// Reuse program blocks when a normal usage response actually evaluated them.
+///
+/// Anthropic lists every promo program as a key on the plain `/usage` body and leaves the value
+/// `null` until the matching probe query (`?cedar_ember=1`, `?at_wall=1`) asks for an evaluation, so
+/// a `null` block is "unknown", never "no resets". Only an object block is an answer; anything else
+/// returns `None` so the caller falls through to [[list_claude_reset_credits]]. A lone
+/// non-redeemable Cedar block is likewise inconclusive because Juniper requires the separate
+/// at-wall read.
+pub fn parse_claude_reset_credits_from_usage_payload(payload: std.json.Value, org_id: Option<str>, base_url: Option<str>) -> Option<ClaudeResetCreditList> needs { std.sys.Clock } {
+    if !omb_wire.is_object(payload) { return .None }
+    let normalized_org = claude_reset_trim(org_id ?? "")
+    let safe_org: Option<str> = if !normalized_org.is_empty() && ORGANIZATION_ID.test(normalized_org) { .Some(normalized_org) } else { .None }
+    let cedar_list: Option<ClaudeResetCreditList> = .None
+    if payload.get_view(CEDAR_PROGRAM) is .Some(block) && omb_wire.is_object(block) {
+        match parse_claude_cedar_status(.Some(block)) {
+            .Cedar(status) => {
+                let list = normalize_claude_cedar_list(status, safe_org.clone(), base_url.clone())
+                if list.resets.available_count > 0.0 || list.resets.next_credit_id is .Some(_) { return .Some(list) }
+                cedar_list = .Some(list)
+            },
+            _ => return .None,
+        }
+    }
+    if payload.get_view(JUNIPER_PROGRAM) is .Some(block) && omb_wire.is_object(block) {
+        match parse_claude_juniper_status(.Some(block)) {
+            .Juniper(status) => return .Some(normalize_claude_juniper_list(status, safe_org, base_url)),
+            _ => return .None,
+        }
+    }
+    cedar_list
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------------------------
+
+priv fn discover_claude_status(
+    access_token: str, identity: ClaudeUsageIdentity, query: str, program: str, base_url: Option<str>, signal: omb_utils.Signal,
+) -> ClaudeDiscovery needs { omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } {
+    let headers = claude_oauth_headers(access_token)
+    for base in claude_oauth_base_urls(base_url) {
+        if signal.is_aborted() { return ClaudeDiscovery {} }
+        let url = "$base/usage?$query"
+        let answer = web(omb_http.Request { url: url.clone(), headers: headers.clone() }, omb_utils.Signal.within(signal, 5_000)) catch { _ => return ClaudeDiscovery {} }
+        if !answer.is_ok() {
+            if answer.status == 429 {
+                let hint = omb_utils.extract_retry_hint(answer.headers.entries(), answer.text.clone())
+                return ClaudeDiscovery { rate_limited: .Some(hint) }
+            }
+            if claude_endpoint_absent(answer.status) && base != DEFAULT_CLAUDE_OAUTH_BASE_URL { continue }
+            return ClaudeDiscovery {}
+        }
+        let .Some(payload) = answer.try_json() else { return ClaudeDiscovery {} }
+        if !omb_wire.is_object(payload) { return ClaudeDiscovery {} }
+        let report = parse_claude_usage_payload(payload.clone(), identity.clone(), .Some(url.clone()), now_ms())
+        if payload.get_view(program) is .Some(raw) {
+            let parsed = if program == CEDAR_PROGRAM { parse_claude_cedar_status(.Some(raw)) } else { parse_claude_juniper_status(.Some(raw)) }
+            match parsed {
+                .Invalid => return ClaudeDiscovery {},
+                .Null => return ClaudeDiscovery { answered: true, status: .None, base_url: .Some(base.clone()), report },
+                .Cedar(s) => return ClaudeDiscovery { answered: true, status: .Some(ClaudeParse.Cedar(s)), base_url: .Some(base.clone()), report },
+                .Juniper(s) => return ClaudeDiscovery { answered: true, status: .Some(ClaudeParse.Juniper(s)), base_url: .Some(base.clone()), report },
+            }
+        }
+        if claude_is_usage_envelope(payload) {
+            return ClaudeDiscovery { answered: true, status: .None, base_url: .Some(base.clone()), report }
+        }
+        if base != DEFAULT_CLAUDE_OAUTH_BASE_URL { continue }
+        return ClaudeDiscovery {}
+    }
+    ClaudeDiscovery {}
+}
+
+priv fn resolve_claude_organization(access_token: str, org_id: Option<str>, base_url: Option<str>, signal: omb_utils.Signal) -> OrganizationResolution needs { omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } {
+    let configured = claude_reset_trim(org_id ?? "")
+    if !configured.is_empty() {
+        if ORGANIZATION_ID.test(configured) { return OrganizationResolution { org_id: .Some(configured), status: 0 } }
+        return OrganizationResolution { status: 0, code: .Some("organization_unavailable") }
+    }
+    let url = "${claude_oauth_base_url(base_url)}/profile"
+    let answer = web(omb_http.Request { url: url.clone(), headers: claude_oauth_headers(access_token) }, omb_utils.Signal.within(signal, 5_000)) catch { _ => return OrganizationResolution { status: 0, code: .Some("organization_unavailable") } }
+    let payload = answer.try_json()
+    if !answer.is_ok() {
+        let code: str = if answer.status == 401 || answer.status == 403 { "auth_error" } else { "organization_unavailable" }
+        return OrganizationResolution { status: answer.status, code: .Some(code) }
+    }
+    let .Some(obj) = payload else { return OrganizationResolution { status: answer.status, code: .Some("organization_unavailable") } }
+    if !omb_wire.is_object(obj) { return OrganizationResolution { status: answer.status, code: .Some("organization_unavailable") } }
+    let candidate: Option<str> = .None
+    if usage_record(obj.clone(), "organization") is .Some(org) {
+        if org.get_view("uuid") is .Some(u) && omb_wire.is_string(u) { candidate = .Some(omb_wire.text_of(u)) }
+    }
+    if candidate is .None {
+        if obj.get_view("organization_uuid") is .Some(u) && omb_wire.is_string(u) { candidate = .Some(omb_wire.text_of(u)) }
+    }
+    let trimmed = claude_reset_trim(candidate ?? "")
+    if trimmed.is_empty() || !ORGANIZATION_ID.test(trimmed) {
+        return OrganizationResolution { status: answer.status, code: .Some("organization_unavailable") }
+    }
+    OrganizationResolution { org_id: .Some(trimmed), status: answer.status }
+}
+
+priv fn with_resolved_claude_organization(list: ClaudeResetCreditList, access_token: str, org_id: Option<str>, base_url: Option<str>, signal: omb_utils.Signal) -> ClaudeResetCreditList needs { omb_http.Http, omb_utils.Env, std.sys.Clock, std.tasks.Tasks } {
+    let credit_count = (list.resets.credits ?? []).len()
+    if list.org_id is .Some(_) || credit_count == 0 { return list.clone() }
+    let use_base = omb_ai.either(list.base_url.clone(), base_url.clone())
+    let resolution = resolve_claude_organization(access_token, org_id, use_base, signal)
+    let .Some(org) = resolution.org_id else { return list.clone() }
+    let out = list.clone()
+    out.org_id = .Some(org.clone())
+    if out.report is .Some(r) {
+        let existing: std.json.Value = r.metadata.clone() ?? .Null
+        let meta = omb_ai.JsonObject.of(existing)
+        meta.set("orgId", .Str { value: org.clone() })
+        out.report = .Some(UsageReport { metadata: .Some(meta.into_value()), ..r.clone() })
+    }
+    out
+}
+
+/// Discover Claude's saved Cedar grant first, then its Juniper session reset.
+/// `None` means discovery failed; a zero-count list is an authoritative answer.
+pub fn list_claude_reset_credits(
+    access_token: str, account_id: Option<str>, email: Option<str>, org_id: Option<str>, base_url: Option<str>, signal: omb_utils.Signal,
+) -> ClaudeResetAnswer needs { UsageNeeds } fails { omb_ai.Error } {
+    let identity = ClaudeUsageIdentity { account_id: account_id.clone(), email: email.clone(), org_id: org_id.clone() }
+    let explicit_org = claude_reset_trim(org_id ?? "")
+    let org: Option<str> = if !explicit_org.is_empty() && ORGANIZATION_ID.test(explicit_org) { .Some(explicit_org) } else { .None }
+    let cedar = discover_claude_status(access_token.clone(), identity.clone(), "cedar_ember=1&skip_spend=1", CEDAR_PROGRAM, base_url.clone(), signal)
+    let rate_limited = cedar.rate_limited.clone()
+    if !cedar.answered { return ClaudeResetAnswer { list: .None, rate_limited } }
+    let cedar_list: Option<ClaudeResetCreditList> = .None
+    if cedar.status is .Some(.Cedar(status)) {
+        let list = normalize_claude_cedar_list(status, org.clone(), cedar.base_url.clone())
+        if cedar.report is .Some(r) { list.report = .Some(r) }
+        if list.resets.available_count > 0.0 || list.resets.next_credit_id is .Some(_) {
+            let resolved = with_resolved_claude_organization(list, access_token.clone(), org.clone(), base_url.clone(), signal)
+            return ClaudeResetAnswer { list: .Some(resolved), rate_limited }
+        }
+        cedar_list = .Some(list)
+    }
+    let juniper = discover_claude_status(access_token.clone(), identity, "at_wall=1&skip_spend=1", JUNIPER_PROGRAM, base_url.clone(), signal)
+    if rate_limited is .None && juniper.rate_limited is .Some(_) { rate_limited = juniper.rate_limited.clone() }
+    if juniper.status is .Some(.Juniper(status)) {
+        let list = normalize_claude_juniper_list(status, org.clone(), juniper.base_url.clone())
+        if juniper.report is .Some(r) { list.report = .Some(r) }
+        let resolved = with_resolved_claude_organization(list, access_token, org.clone(), base_url, signal)
+        return ClaudeResetAnswer { list: .Some(resolved), rate_limited }
+    }
+    if cedar_list is .Some(list) && juniper.answered { return ClaudeResetAnswer { list: cedar_list.clone(), rate_limited } }
+    if juniper.answered {
+        return ClaudeResetAnswer {
+            list: .Some(ClaudeResetCreditList {
+                resets: UsageResetCredits { available_count: 0.0, redeemable_count: .Some(0.0), eligible: .Some(false), credits: .Some([]) },
+                report: juniper.report.clone(), org_id: org, base_url: juniper.base_url,
+            }),
+            rate_limited,
+        }
+    }
+    ClaudeResetAnswer { list: .None, rate_limited }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spending
+// ---------------------------------------------------------------------------------------------
+
+priv fn normalize_claude_consume_code(result: str) -> str {
+    if result == "already_used" { "already_redeemed".clone() } else if result == "not_limited" { "nothing_to_reset".clone() } else { result.clone() }
+}
+
+/// Spend exactly the server-selected Claude reset. Mutation requests are never retried.
+pub fn consume_claude_reset_credit(
+    access_token: str, org_id: Option<str>, credit: UsageResetCredit, redeem_request_id: Option<str>, base_url: Option<str>, signal: omb_utils.Signal,
+) -> ClaudeResetConsumeResult needs { UsageNeeds } fails { omb_ai.Error } {
+    let program = credit.program.clone() ?? ""
+    if program != CEDAR_PROGRAM && program != JUNIPER_PROGRAM { return ClaudeResetConsumeResult { ok: false, code: "unknown_program", status: 0 } }
+    let expired = false
+    if credit.expires_at is .Some(text) {
+        let ms = omb_js_date.parse(text)
+        expired = !std.f64.is_finite(ms) || ms <= now_ms()
+    }
+    let .Some(count) = credit.remaining_count else { return ClaudeResetConsumeResult { ok: false, code: "unavailable", status: 0, reason: .Some("credit_not_usable") } }
+    if credit.usable != .Some(true) || !std.f64.is_finite(count) || std.f64.floor(count) != count || count <= 0.0 || expired {
+        return ClaudeResetConsumeResult { ok: false, code: "unavailable", status: 0, reason: .Some("credit_not_usable") }
+    }
+    let credit_id = credit.id.clone() ?? ""
+    if program == CEDAR_PROGRAM {
+        if !CEDAR_GRANT_ID.test(credit_id) { return ClaudeResetConsumeResult { ok: false, code: "invalid_credit", status: 0 } }
+    } else if credit_id != JUNIPER_PROGRAM {
+        return ClaudeResetConsumeResult { ok: false, code: "invalid_credit", status: 0 }
+    }
+    let request_id: Option<str> = if program == CEDAR_PROGRAM {
+        match redeem_request_id { .Some(id) => .Some(id.clone()), .None => .Some(usage_uuid()?) }
+    } else {
+        .None
+    }
+    if request_id is .Some(id) && !REDEEM_REQUEST_ID.test(id) { return ClaudeResetConsumeResult { ok: false, code: "invalid_request", status: 0 } }
+    if base_url is .Some(b) {
+        let trimmed = claude_reset_trim(b)
+        if !trimmed.is_empty() && omb_catalog.parse_url(trimmed) is .None { return ClaudeResetConsumeResult { ok: false, code: "invalid_base_url", status: 0 } }
+    }
+    let organization = resolve_claude_organization(access_token.clone(), org_id, base_url.clone(), signal)
+    let .Some(org) = organization.org_id else {
+        return ClaudeResetConsumeResult { ok: false, code: organization.code ?? "organization_unavailable", status: organization.status }
+    }
+    let body = omb_ai.JsonObject.new()
+    body.set("program", .Str { value: program.clone() })
+    if program == CEDAR_PROGRAM {
+        body.set("grant_id", .Str { value: credit_id.clone() })
+        body.set("request_id", .Str { value: request_id ?? "" })
+    }
+    let url = claude_api_url(base_url.clone(), "/api/organizations/${omb_catalog.encode_uri_component(org)}/reset_rate_limits")
+    let answer = web(omb_http.Request { method: "POST", url: url.clone(), headers: claude_oauth_headers(access_token), body: .Some(std.bytes.of_str(omb_utils.js.stringify(body.into_value()))) }, omb_utils.Signal.within(signal, 25_000)) catch { _ => {
+        return ClaudeResetConsumeResult { ok: false, code: "network_error", status: 0 }
+    } }
+    let payload = answer.try_json()
+    if !answer.is_ok() {
+        let code: str = if answer.status == 401 || answer.status == 403 { "auth_error" } else if answer.status == 429 { "rate_limited" } else { "http_${answer.status}" }
+        return ClaudeResetConsumeResult { ok: false, code, status: answer.status }
+    }
+    let .Some(p) = payload else { return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status } }
+    if !omb_wire.is_object(p) { return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status } }
+    let .Some(result_view) = p.get_view("result") else { return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status } }
+    if !omb_wire.is_string(result_view) { return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status } }
+    let result_text = claude_reset_trim(omb_wire.text_of(result_view))
+    if result_text.is_empty() { return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status } }
+    let reason: Option<str> = match claude_reset_optional_string(p.get_view("reason")) { .Absent => .None, .Bad => return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status }, .Present(t) => .Some(t) }
+    let cleared: Option<Vec<str>> = .None
+    if p.get_view("cleared") is .Some(_) {
+        let .Some(list) = normalize_claude_window_list(p.get_view("cleared")) else { return ClaudeResetConsumeResult { ok: false, code: "malformed_response", status: answer.status } }
+        cleared = .Some(list)
+    } else if result_text == "reset" {
+        cleared = .Some(if program == JUNIPER_PROGRAM { ["anthropic:5h"] } else { credit.clears.clone() ?? [] })
+    }
+    ClaudeResetConsumeResult { ok: answer.is_ok() && result_text == "reset", code: normalize_claude_consume_code(result_text), status: answer.status, cleared, reason }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blocks after a spend
+// ---------------------------------------------------------------------------------------------
+
+/// The block scopes healed by a partial Claude reset, without mutating stored blocks. The global
+/// scope is `""`.
+pub fn claude_reset_cleared_block_scopes(cleared: [str], report: UsageReport) -> Vec<str> needs { std.sys.Clock } {
+    if !claude_report_covers_shared_gates(report.clone()) { return [] }
+    let now = now_ms()
+    let unscoped = limits_where(report.limits.clone(), { l =>
+        if l.scope.shared == .Some(true) { return true }
+        let .Some(tier) = l.scope.tier else { return false }
+        // Fable/Mythos have independent block scopes. A live deadline lets redemption retain their
+        // uncovered exhaustion in that exact scope.
+        if tier == "fable" || tier == "mythos" {
+            let reset: Option<f64> = if l.window is .Some(w) { w.resets_at } else { .None }
+            return reset is .None || !std.f64.is_finite(reset ?? 0.0) || (reset ?? 0.0) <= now
+        }
+        true
+    })
+    let scopes: Vec<HealableBlock> = [HealableBlock { block_scope: "", limits: unscoped }]
+    for block in claude_healable_blocks(report) { if !block.block_scope.is_empty() { scopes.push(block.clone()) } }
+    let cleared_ids: Vec<str> = [id.clone() for id in cleared]
+    let out: Vec<str> = []
+    for scope in scopes {
+        let hit = false
+        for limit in scope.limits.clone() { if cleared_ids.contains(limit.id.clone()) { hit = true } }
+        if !hit { continue }
+        let remaining = limits_where(scope.limits.clone(), { l => !cleared_ids.contains(l.id.clone()) })
+        if is_usage_limit_reached(remaining) { continue }
+        out.push(scope.block_scope.clone())
+    }
+    out
+}

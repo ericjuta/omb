@@ -4,7 +4,6 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 
 ## Left out on purpose
 
-- Saved resets of a Claude subscription (`usage/claude-reset.ts`: the `cedar_ember` and `juniper_tide` programs). `list_resets` returns none for `anthropic`, and `redeem_reset` refuses it with `ConfigurationError` before anything is sent. Its login, refresh, usage report (`/api/oauth/usage`), `/profile` plan and fast-mode check are ported.
 - Borrowing the login of Perplexity's macOS app, and the Windows paths of the Devin CLI.
 
 ## Another shape
@@ -77,7 +76,7 @@ Usage reports and saved resets:
 - Questions to a broker about one login are shared between callers.
 - Secrets in a quoted error of Copilot and Muse Code are `<redacted>`.
 - A Copilot plan, user or model that is no text is left out of a limit's scope.
-- `claude-reset.ts` is left out: `list_resets` returns none for `anthropic` and `redeem_reset("anthropic")` fails before any request. The subscription's usage endpoint (`/api/oauth/usage`), `/profile` and fast-mode check are here, as are its rate-limit headers and its ranking. Unlike upstream, a usage request is sent once: the usage service's own backoff and hold decide when to ask again.
+- `usage/claude_reset.blood` ports `claude-reset.ts`: the `cedar_ember` grants and the `juniper_tide` session reset of `GET /api/oauth/usage`, organization resolution, and the spend at `POST /api/organizations/{org}/reset_rate_limits`. A usage report whose programs are unevaluated (`null`) probes for them, and a failed probe keeps the inventory the previous report carried. `list_resets("anthropic")` probes the session's account first, shares one pass among callers with the same active account, and the pass goes on when a caller leaves. After a spend only the block scopes the reset restored are lifted; a live Fable/Mythos wall the reset did not clear is kept as its own `tier:` block. Unlike upstream, a usage request is sent once: the usage service's own backoff and hold decide when to ask again.
 
 ## Missing
 
@@ -125,7 +124,7 @@ Of `sqlite-busy.test.ts` the three tests that replace `Database.run` and the one
 
 Of the logins: `oauth-barrel-import` is dropped (JavaScript modules), as is the test that `/launch` stops answering. 44 recorded Kilo and Perplexity cases with a number or list for a text are left out, and so are odd poll answers of Cursor and a cancel while Kiro lists profiles. Where upstream crashes on `null`, any `OAuthError` passes. Texts of errors are compared after redaction.
 
-Of the usage tests: `claude-usage-retry` is dropped (a usage request is sent once here); the parts of `auth-storage-claude-reset` about the subscription's saved resets are dropped with `claude-reset.ts`; the rest of `claude-usage-endpoint`, `claude-usage-headers` and the subscription's payload, profile and fast-mode checks are ported in `usage_claude_tests`. `usage-attribution.test.ts` is dropped here: it counts tokens of streams. `auth-storage-usage-cache` uses other providers in place of Claude.
+Of the usage tests: `claude-usage-retry` is dropped (a usage request is sent once here); the rest of `claude-usage-endpoint`, `claude-usage-headers` and the subscription's payload, profile and fast-mode checks are ported in `usage_claude_tests`. `claude-reset.test.ts` and `auth-storage-claude-reset.test.ts` are not recorded from upstream: their cases are written by hand in `usage_claude_reset_tests` against a scripted HTTP layer, covering discovery, spending, the retained request id, reconciliation by a lower balance, grant choice, the usage report's inventory and partial block healing. `usage-attribution.test.ts` is dropped here: it counts tokens of streams. `auth-storage-usage-cache` uses other providers in place of Claude.
 
 `auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.
 
