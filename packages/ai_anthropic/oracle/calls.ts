@@ -11,9 +11,6 @@ const lines: string[] = [];
 const seen = new Set<string>();
 
 const why = (x: any): string | undefined => {
-	const key = String(x.options.apiKey ?? x.env.ANTHROPIC_API_KEY ?? x.env.ANTHROPIC_OAUTH_TOKEN ?? "");
-	if (key.includes("sk-ant-oat") || x.options.isOAuth === true) return "subscription";
-	if (x.options.isOAuth === false && x.model.isOAuth) return "subscription";
 	if (x.slow) return "slow mode";
 	if (x.hooked) return "a hook that fails";
 	if (x.injected && x.exchanges.some((e: any) => e.error || e.status === undefined)) return "a client of its own that fails";
@@ -45,8 +42,7 @@ for (const raw of (await Bun.file(source!).text()).split("\n")) {
 	const reason = why(x);
 	if (reason) {
 		left[reason] = (left[reason] ?? 0) + 1;
-		if (reason !== "subscription") continue;
-		x.refused = true;
+		continue;
 	}
 	const model = JSON.stringify(x.model);
 	let at = models.get(model);

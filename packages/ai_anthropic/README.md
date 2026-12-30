@@ -9,7 +9,7 @@ omb_ai_anthropic.stream_anthropic(model, context, options, omb_ai.StreamSignals.
 
 `model` is an `omb_catalog.Model` whose `api` is `anthropic-messages`. The call returns when the reply is complete or has failed; read `out` in another task to follow it. It never raises: a failure is the last event of `out`, as `error_message` and `stop_reason` of the message.
 
-The key is `options.api_key`, else what the environment has for Anthropic. A token of a Claude subscription (`sk-ant-oat`) is refused before anything is sent.
+The key is `options.api_key`, else what the environment has for Anthropic. A token of a Claude subscription (`sk-ant-oat`) is used in Claude Code's request shape, as omp does.
 
 `simple_options(model, options)` turns the general options of a turn, such as `reasoning`, into those of this API. `stream_anthropic` expects that it was called.
 
