@@ -855,6 +855,10 @@ int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
     int whose = walk_apart(path, len, 0, 1, resolved, number);
     return whose < 0 ? NOBODYS : whose;
 #else
+    // Mostly the way leads through nothing of the kind, and the kernel says so at once.
+    int plain = open_no_magic(AT_FDCWD, path, O_PATH, 0);
+    if (plain >= 0) close(plain);
+    if (plain >= 0 || (errno != ELOOP && errno != ENOSYS && errno != ENOENT)) return NOBODYS;
     char todo[2 * PATH_MAX], at[PATH_MAX];
     if (len >= PATH_MAX) return NOBODYS;
     memcpy(todo, path, len);

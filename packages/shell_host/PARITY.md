@@ -58,6 +58,7 @@ The shell runs inside of omb, but its scripts find what a bash of its own would 
 
 Upstream knows the plain spellings of the descriptors only, by their text. What stays:
 
+- The tests of `[` and `[[` ask the shell's descriptors in every spelling, but for `[ -L ]`, which asks the system.
 - Names and `stat` tell of omb: `ls`-like globs of `/proc/self/fd/*` list its numbers, and `/proc/self/{comm,status,maps,exe}` are omb's.
 - `$BASHPID` of a subshell is no process, so nothing is below `/proc/$BASHPID` there.
 - The user's terminal opens by its name (`/dev/pts/N`), for reading too. `/dev/console` needs root.
