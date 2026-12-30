@@ -8,7 +8,7 @@ Different on purpose:
 
 - The plan of a session is always a file in its own `local://`. Upstream also follows a path of the working directory that a session's file
   names. The review writes to the plan, so a session file from somebody else could choose a file to be changed. omb takes `local://PLAN.md`
-  instead.
+  instead. For the same reason a plan that is a link is only read and written while the link stays in `local://`.
 - A plan of more than 4 MB, and one that is no regular file, is refused.
 - The name of a plan with `%`, `?` or `#` in it is written so that its address still means the file.
 - When two plans were changed in the same instant, their order is that of the directory, as upstream; neither says which is newer.
