@@ -66,6 +66,8 @@ def play(work, program):
         check("a prompt after it is answered", s.answered("SECOND", "Answer two."), s.text())
         got = s.told_with("SECOND")
         check("neither the question nor the answer is in the conversation", got and "BESIDE" not in got and "Because of the lock" not in got, got[:3000])
+        text = "".join(open(f, errors="replace").read() for f in s.transcripts())
+        check("the session's file has its cost and no word of it", '"purpose":"btw"' in text and "BESIDE" not in text and "Because of the lock" not in text, text[-3000:])
         check("/btw alone shows it again", s.enters("/btw", "Because of the lock."), s.text())
         s.send(KEYS["esc"])
         s.settle()
