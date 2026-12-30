@@ -736,6 +736,18 @@ static const char *last_name(const char *path) {
     return slash ? slash + 1 : path;
 }
 
+// The number that `name` is as the name of a descriptor, or -1. The kernel takes no zero in front.
+static int32_t descriptor_name(const char *name) {
+    if (*name == 0 || (name[0] == '0' && name[1] != 0)) return -1;
+    int64_t number = 0;
+    for (; *name; name++) {
+        if (*name < '0' || *name > '9') return -1;
+        number = number * 10 + (*name - '0');
+        if (number > INT_MAX) return -1;
+    }
+    return (int32_t)number;
+}
+
 // Whether the link `name` in directory `dir` of /proc is one that `open_no_magic` refuses.
 static int is_magic(int dir, const char *name) {
     int fd = open_no_magic(dir, name, O_PATH, 0);
@@ -858,6 +870,14 @@ int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
         memcpy(one, name, n);
         one[n] = 0;
         memmove(todo, name + n, strlen(name + n) + 1);
+        // The shell has descriptors that this process has not, and a number that is free here can be taken at any moment. So the
+        // name decides, and not whether it is there.
+        int32_t fd = descriptor_name(one);
+        if (fd >= 0 && on_proc(dir) && own_proc_path(dir, at, sizeof at) && strcmp(last_name(at), "fd") == 0) {
+            answer = todo[strspn(todo, "/")] == 0 ? OWN_DESCRIPTOR : OWN_OTHER;
+            if (answer == OWN_DESCRIPTOR) *number = fd;
+            break;
+        }
         int next = openat(dir, one, O_PATH | O_NOFOLLOW | O_CLOEXEC);
         struct stat st;
         if (next < 0) break;
@@ -872,18 +892,9 @@ int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
             }
             if (on_proc(next) && is_magic(dir, one)) {
                 close(next);
-                if (own_proc_path(dir, at, sizeof at)) {
-                    const char *kind = last_name(at);
-                    int last = todo[strspn(todo, "/")] == 0;
-                    if (strcmp(kind, "fd") == 0 && last) {
-                        *number = (int32_t)strtol(one, NULL, 10);
-                        answer = OWN_DESCRIPTOR;
-                        break;
-                    }
-                    if (strcmp(kind, "fd") == 0 || strcmp(kind, "map_files") == 0 || strcmp(one, "cwd") == 0) {
-                        answer = OWN_OTHER;
-                        break;
-                    }
+                if (own_proc_path(dir, at, sizeof at) && (strcmp(last_name(at), "map_files") == 0 || strcmp(one, "cwd") == 0)) {
+                    answer = OWN_OTHER;
+                    break;
                 }
                 // Of another process, or `exe`, `root` and `ns/*`, which show nothing.
                 next = openat(dir, one, O_PATH | O_CLOEXEC);
@@ -915,10 +926,12 @@ int64_t omb_vfs_whose(const char *path, size_t len, int32_t *number) {
 int64_t omb_vfs_open_apart(const char *path, size_t len, int32_t flags, uint32_t mode, int32_t console) {
 #if defined(__linux__)
     int fd = open_no_magic(AT_FDCWD, path, (uint32_t)flags, mode);
-    if (fd < 0 && (errno == ELOOP || errno == ENOSYS)) {
+    if (fd < 0 && (errno == ELOOP || errno == ENOSYS || errno == ENOENT)) {
+        int missing = errno == ENOENT;
         int32_t number;
         int64_t whose = omb_vfs_whose(path, len, &number);
         if (whose == OWN_DESCRIPTOR) return -ELOOP;
+        if (missing) return -ENOENT;
         if (whose == OWN_OTHER) return -EACCES;
         // A link of another process, or one too many; or a system without `openat2`.
         fd = open(path, flags | O_CLOEXEC, mode);
