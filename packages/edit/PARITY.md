@@ -34,6 +34,10 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 - An unchanged notebook cell keeps its numbers beyond the precision of a double, and its `\r\n`. Upstream rounds and rewrites them.
 - Arguments in JSON nested deeper than 256 levels are not repaired while they arrive.
 
+Later than 19.8.11:
+
+- The description of the mode `sloppy` says that files in another repository need their own call (`912419108`); `omb_ca_files` refuses the others.
+
 Kept from upstream, though you may not expect it:
 
 - A file with both `\r\n` and `\n` is written with the kind that comes first.

@@ -30,6 +30,7 @@ Terminal rendering belongs to the terminal interface.
 
 ## Different on purpose
 
+- **One edit in the modes `sloppy` and `magic` stays inside one repository** (omp since `912419108`, after 19.8.11). A payload often quotes a file that itself has a payload for `edit`, and its `@@:open` rows then name files elsewhere. When a file of the call is not in the repository of the first (a git directory and a folder outside of all count as places of their own), nothing is written, and the model hears how to mark such a row as text. The description of `edit` says so.
 - A file is replaced at once by a finished new one. Upstream empties and fills it, so a crash can leave half of it.
 - Writing into an archive keeps the archive's own permissions. A directory, pipe or device named like an archive is refused in words.
 - The list of an archive's members is read again on every call; upstream keeps some.
