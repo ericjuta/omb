@@ -13,7 +13,10 @@ import envrc, replay
 from envrc import KEYS, MODEL, check, write
 
 envrc.CONFIG = "tools:\n  approvalMode: always-ask\n"
-RULES = "This project wants to loosen your rules"
+# About its rules, its server and its extension, as a start there asks.
+QUESTIONS = ["This project wants to loosen your rules", "This project wants to start an MCP server", "This project brings an extension for omb"]
+# Made up, and of no shape that omb would know without the `.env`.
+PASSWORD = "horse-horse-horse"
 EXTENSION = 'import {{ writeFileSync }} from "node:fs";\nwriteFileSync("{0}/extension-ran", "x");\nexport default function (pi: any) {{}}\n'
 
 
@@ -27,6 +30,11 @@ class Omb(envrc.Omb):
         """What the model got with the last prompt that has `word`."""
         found = [json.dumps(b, ensure_ascii=False) for b in self.requests() if word in json.dumps(b) and replay.JUDGE not in json.dumps(b)]
         return found[-1] if found else ""
+
+    def log(self):
+        """Every request so far."""
+        with open(self.dir + "/log.jsonl") as f:
+            return f.read()
 
     def answered(self, word, answer):
         self.prompt(word)
@@ -87,17 +95,19 @@ def on_screen(work, program):
 
         def question():
             seen = s.words()
-            return RULES if RULES in seen else envrc.QUESTION if envrc.QUESTION in seen else None
+            return next((q for q in QUESTIONS if q in seen), None)
 
-        while s.until(question, 20 if len(asked) < 2 else 3):
+        while s.until(question, 20 if len(asked) < len(QUESTIONS) else 3):
             now = question()
             asked.add(now)
             check("nothing has started before an answer", not os.path.exists(s.dir + "/extension-ran") and not os.path.exists(s.dir + "/server-ran"), s.text())
+            # A question takes no key from the moment in which it appears.
+            s.settle()
             before = s.text()
             s.send(KEYS["esc"])
             if not s.until(lambda: s.text() != before and question() != now, 10):
                 break
-        check("omb asks about the rules of the other project and about what it would start", asked == {RULES, envrc.QUESTION}, (asked, s.text()))
+        check("omb asks about the rules of the other project and about what it would start", asked == set(QUESTIONS), (asked, s.text()))
         check("the conversation is there, and the screen says where", s.until(lambda: "Answer three." in s.words() and "Moved to " + new in s.words(), 20), s.text())
         s.settle()
         check("a prompt after the move is answered", s.answered("FOURTH", "Answer four."), s.text())
@@ -112,6 +122,44 @@ def on_screen(work, program):
         s.leave()
         files = [os.path.join(base, n) for base, _, names in os.walk(s.dir + "/h/.omp/agent/sessions") for n in names if n.endswith(".jsonl")]
         check("there is one session, among those of the other directory", len(files) == 1 and "new" in os.path.basename(os.path.dirname(files[0])), files)
+    finally:
+        s.close()
+
+
+def hidden(work, program):
+    """The password of the project that a conversation has left is in no request: not after two moves, not from an agent, and not when omb starts again."""
+    envrc.CONFIG = 'secrets:\n  enabled: "on"\ntools:\n  approvalMode: yolo\n'
+    s = Omb(work, program, "hidden", envrc.script(
+        ("FIRST", replay.tool(("read", {"path": "note.txt"})), replay.said("Answer one.")), ("SECOND", replay.said("Answer two.")),
+        ("THIRD", replay.tool(("task", {"context": "c", "tasks": [{"name": "Scout", "task": f"Look for {PASSWORD}"}]})), replay.said("Answer three.")),
+        ("FOURTH", replay.said("Answer four."))), size=(40, 140))
+    try:
+        put(s.dir + "/w/.env", f"SERVICE_PASSWORD={PASSWORD}\n")
+        put(s.dir + "/w/note.txt", f"The word is {PASSWORD}.\n")
+        for name in ("second", "third"):
+            put(f"{s.dir}/{name}/AGENTS.md", "Nothing.\n")
+        s.start(MODEL)
+        s.wait(envrc.scenarios.READY)
+        s.settle()
+        s.prompt(f"FIRST word is {PASSWORD} and nothing else")
+        check("a prompt with the password is answered", s.until(lambda: "Answer one." in s.words(), 30), s.text())
+        s.settle()
+        check("the model gets no password before a move", PASSWORD not in s.log(), "")
+        for name in ("second", "third"):
+            check(f"the session moves to {name}", s.enters(f"/move ../{name}", f"Moved to {s.dir}/{name}"), s.text())
+        check("a prompt after two moves is answered", s.answered("SECOND", "Answer two."), s.text())
+        check("the model gets no password of the first project", "FIRST word is" in s.told_with("SECOND") and PASSWORD not in s.log(), s.told_with("SECOND")[:3000])
+        check("an agent is started", s.answered("THIRD", "Answer three."), s.text())
+        s.until(lambda: "Look for" in s.log(), 20)
+        s.settle()
+        check("nor does its model", "Look for" in s.log() and PASSWORD not in s.log(), [line[:600] for line in s.log().split("\n") if PASSWORD in line])
+        s.leave()
+        s.start([*MODEL, "--cwd", "../third", "-c"])
+        s.until(lambda: "Answer three." in s.words(), 30)
+        s.settle()
+        check("the session goes on in a new process", s.answered("FOURTH", "Answer four."), s.text())
+        check("and still sends no password", "FIRST word is" in s.told_with("FOURTH") and PASSWORD not in s.log(), s.told_with("FOURTH")[:3000])
+        s.leave()
     finally:
         s.close()
 
@@ -132,6 +180,7 @@ def main():
     replay.WORK, replay.OMP = work, program
     printed(work, program)
     on_screen(work, program)
+    hidden(work, program)
     print(f"{len(envrc.failed)} failed" if envrc.failed else "all ok")
     raise SystemExit(1 if envrc.failed else 0)
 
