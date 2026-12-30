@@ -54,8 +54,8 @@ def script():
         write("made.txt"), replay.said("Made it."),
         # /loop that Escape stops
         replay.said("Loop x."), {**replay.said("Loop y."), "delayMs": 6000},
-        # A command that goes on in the background, and a prompt meanwhile
-        call("bash", {"command": "echo early; sleep 75", "timeout": 3}), replay.said("It waits."), replay.said("I see it."),
+        # An agent that goes on in the background, and a prompt meanwhile
+        replay.spawn(replay.A), replay.said("It waits."), replay.said("I see it."), replay.to("ALPHA", {**replay.said("Never."), "delayMs": 60000}),
         *[{**step, "when": [replay.JUDGE]} for step in [replay.said("low")] * 12],
     ]
 
@@ -86,6 +86,11 @@ def limited(work, program, name, args, delay=0):
         count = asked()
         s.pump(5)
         check(f"a loop with new conversations comes to its limit: {' '.join(args)}", "The loop is paused" in text() and 2 <= count <= 7 and asked() == count, f"{count}, then {asked()}\n" + text())
+        if "--max-cost" in args:
+            check("the prompt that was not sent is in the field again", text().rstrip().split("\n")[-1].endswith("go round"), text())
+            # What is typed now would stand behind it.
+            s.send(screens.KEYS["ctrl+c"])
+            s.pump(0.5)
         s.send("/exit")
         s.pump(0.5)
         s.send("\r")
@@ -219,10 +224,11 @@ def main():
         type_("/loop")
         check("/loop ends it", until(lambda: "Loop paused" not in text(), 10), text())
         s.settle()
-        type_("start it")
+        # The word by which the server knows the session at the top from its agent.
+        type_("START it")
         until(lambda: "It waits." in text())
         s.pump(1.5)
-        check("a session that only waits for a job looks idle", "Working…" not in text() and "Waiting for background work" not in text(), text())
+        check("a session that only waits for an agent looks idle", "Working…" not in text() and "Waiting for background work" not in text(), text())
         type_("look at @note.txt please")
         check("a prompt meanwhile takes its files along", until(lambda: "I see it." in text(), 20) and "zebra-note" in says(bodies()[-1]), says(bodies()[-1]))
         type_("/exit")
