@@ -45,6 +45,8 @@ omp builds 10.46, the copy in the crate `pcre2-sys` 0.2.10. omb does not, becaus
 
 Three files have the names the build wants: `src/pcre2_chartables.c` is the release's `pcre2_chartables.c.dist`, and `include/config.h` and `include/pcre2.h` are `src/config.h.generic` and `src/pcre2.h.generic`.
 
+On Linux `jit_compile.c` includes `src/pcre2_jit_compile.c`, and `cpu_shim.c` asks the processor what it can do in place of sljit's inline assembly. Blood compiles a file with inline assembly anew for every program that it links, and the large one takes 6 to 8 s. The machine code of its other 140 functions is the same.
+
 Left out because nothing here calls them: the files for converting patterns, DFA matching, iterating, making tables, serialising, substituting and substrings, and sljit for other processors.
 
 The defines are those of `pcre2-sys`'s build script, all with the value 1 except the first: `PCRE2_CODE_UNIT_WIDTH=8`, `HAVE_STDLIB_H`, `HAVE_MEMMOVE`, `HAVE_CONFIG_H`, `PCRE2_STATIC`, `STDC_HEADERS`, `SUPPORT_PCRE2_8`, `SUPPORT_UNICODE`, `SUPPORT_JIT`. The limits are PCRE2's defaults, the same as in omp:
