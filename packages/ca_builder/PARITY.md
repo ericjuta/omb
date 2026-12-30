@@ -20,6 +20,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 ## Plan mode
 
 - While a session plans, `write` and `edit` reach `local://` alone, also for changes that `ast_edit` or a conflict had prepared before, and also when a cell of `eval` calls them. Agents that start or go on get the tools that read. `propose` is there only then, only as a tool and never as a command of `bash`, and a cell cannot call it.
+- An extension's `write` is never called while the session plans, whoever calls it: omb's own takes its place, as in omp. Another tool of an extension that takes the place of omb's own, such as `edit`, runs as in omp.
 - As in omp, `bash`, the tools of MCP servers and the user's extensions are not refused: the rules in the prompt forbid them to change anything, and calls need the same approval as always. `manage_skill`, `learn` and the tools of the memory go on too.
 - When a question of `ask` has a time limit, it has none while the session plans, as in omp.
 
