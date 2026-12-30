@@ -41,7 +41,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 - **Extensions are not asked whether a run may end that failed** (`session_stop`). omp also asks after an error that no retry follows. They hear of it with `agent_end`.
 
-- Plan mode (`plan_watch.blood`). While a session plans, a message of another agent or the end of a job starts no run, so nothing happens between the user's prompts; omp lets them start one. The model is asked for its next request only after the session has looked for a proposed plan, where omp stops the request that is under way. The rules of planning never get into the session's file, and are gone from the conversation when planning ends.
+- Plan mode (`plan_watch.blood`). While a session plans, a message of another agent or the end of a job starts no run once the agent has stopped or has proposed a plan, so nothing happens between the user's prompts; omp lets them start one. An agent that ends its turn while its own jobs still run waits for them, as always, unless it has proposed a plan. The model is asked for its next request only after the session has looked for a proposed plan, where omp stops the request that is under way. The rules of planning never get into the session's file, and are gone from the conversation when planning ends.
 
 ## Missing
 
