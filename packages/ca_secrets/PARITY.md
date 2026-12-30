@@ -12,6 +12,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - With `secrets.enabled: on` the key file is made at the start, upstream makes it with the first placeholder. It is the same file, `secret-placeholder.key` in the agent's directory, readable by the user only.
 - A placeholder that stands in the system prompt gets no short name (`$$SEC1$$`) in that request. Upstream has no placeholders in the prompt.
 - `FormerProject` keeps the secrets of a project hidden that a conversation has left with `/move`. A `secrets.yml` there that cannot be used is a warning and no error, since the session belongs to another project now. The user's own secrets, from his variables and from the `secrets.yml` in the agent's directory, stay hidden with those of a project that had `secrets.enabled: on`; if that `secrets.yml` cannot be used, the session does not start, as with `on`. Upstream hides what it has read at its start.
+- A session in which the user has saved a secret with `/secrets` notes its name (`SAVED_SECRET_ENTRY`) and hides the value when it goes on too.
 - An archive of a skill may have at most 5 MB, and its unpacked size is limited while it is read.
 - An invalid pattern in `.skillignore` is an error.
 
