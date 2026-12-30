@@ -72,12 +72,15 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 | all | complaints on stderr have no colour. Text from files, servers and providers draws nothing on the terminal and stays on its line |
 | `models`, `usage` | start no extension: one line says how many were left out, and `--no-extensions` leaves that line out. `--extension` is refused |
 | `config` | **stricter on purpose:** never prints a key, a password, an address with a login in it or a text that looks like a known key, not even with `get`; omp prints it. In JSON such an entry has `"redacted": true` and no `value`. A value that is refused is not repeated when the setting is a secret. It saves as `/settings` does, in the user's own file, so it refuses what the screen refuses and does not write over a file that it cannot read. For a setting that omb does nothing with, it says so on stderr |
+| `models`, `usage`, `skill list`, `config list` and `get` | leave a settings file that they cannot read where it is, the user's and the project's, and say what is wrong with it: somebody may be writing it. omp moves it aside, but for `usage`. Settings of very old versions (`settings.json`, `agent.db`) are not taken over by them either, only by the next session or `config set` |
+| `config init-xdg` | says too that omb then uses these folders, and that existing sessions and logins are not moved |
 | `config list` | has omb's own settings too, and their defaults |
 | `agents unpack` | replaces a link by a file with `--force`, and never writes to where it leads |
 | `session lease` | sees sessions of omp too. `pack`, `unpack`, `moved` and `import-claude` are refused: a session that has moved away would have to be forked when it is resumed, which omb does not do yet |
 | `skill list` | the other actions (`search`, `install`, `uninstall`, `update`, `publish`, `token`) are refused: omb does not use the registry |
 | `usage` | asks what `/usage` asks, so nothing about a Claude subscription. `usage reset` is refused, and the report shows how many saved resets there are and when the next one ends, but no warning before it ends |
-| `usage clients` | reads only this machine's store, because omb has no auth broker |
+| `usage --redact` | hides each known name also inside other texts, whatever its capitals: all metadata, notes, labels, the reason why a login was lost. omp hides it only where it is a whole field, so an address or a second field can still name the account. Without `--redact` too, JSON never has the login of an address |
+| `usage clients` | reads only this machine's store, because omb has no auth broker. `--redact` hides the machines and the ids of installations; omp ignores it there |
 
 ## Logins and lists of models
 
