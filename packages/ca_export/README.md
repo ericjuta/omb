@@ -15,7 +15,7 @@ A session holds text of web pages, files and models. `escape` in `text.blood` is
 - Ids in the page are numbers, not those of the file.
 - The page's policy allows no request at all, and only the script and the styles that omb puts in, by their hash.
 
-Known secrets are hidden before anything is shortened or escaped, and once more when it is written. Files are readable by their owner only.
+Known secrets are hidden before anything is shortened, folded or escaped, once more when it is written, and in Markdown again after its marks are gone. Files are readable by their owner only.
 
 ## The page's own files
 

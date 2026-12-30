@@ -5,7 +5,7 @@ Ported: `export/html/index.ts`, `args.ts`, `web-palette.ts`, `template.css` and 
 ## Different on purpose
 
 - **The page is HTML.** omp embeds the whole session as JSON and loads the program that shows it from `build.stencil.so`. omb writes the text into the page, which asks nobody for anything. The raw session is therefore not in the file: no ids, no cache keys, no names of other session files, no settings of compactions.
-- **Secrets are hidden** as in requests, in pages, dumps, request JSON and archives. omp writes them out.
+- **Secrets are hidden** as in requests, in pages, dumps, request JSON and archives. omp writes them out. An answer in which Markdown's marks split a secret, such as `sk\_a\_b`, stands there without its formatting. A text shown as it was written keeps such a split secret, since it is not the secret's own text.
 - **Control sequences are taken out** of pages and dumps.
 - **Files** are readable by their owner only (omp: by everyone the umask allows). A file appears when it is whole; when writing fails, an older one stays. omp empties it first and then removes it.
 - **Links, devices and the session's own transcripts are never written over.** omp writes through a link and over the transcript.
