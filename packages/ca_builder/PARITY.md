@@ -24,6 +24,10 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - As in omp, `bash`, the tools of MCP servers and the user's extensions are not refused: the rules in the prompt forbid them to change anything, and calls need the same approval as always. `manage_skill`, `learn` and the tools of the memory go on too.
 - When a question of `ask` has a time limit, it has none while the session plans, as in omp.
 
+## The tool `goal`
+
+There while the session has a goal that goes on, or while the agent asks for one after `/guided-goal`; in omp it is there as long as goal mode is on. As in omp, reading the goal needs no approval, and changing it counts as a write. Only the model itself may call it, not a cell of `eval`.
+
 ## Help documents
 
 `help://read/sources` and `help://read/urls` are upstream's. This part is left out, and comes back when the constant in `help_urls.blood` is set:
