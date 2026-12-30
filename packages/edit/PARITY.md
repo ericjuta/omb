@@ -36,6 +36,7 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 
 Later than 19.8.11:
 
+- In the body of an `apply_patch`, every row that begins with a blank, `+` or `-` is content (`8edad2109`, `6d1a4ec08`), also when it reads `--- x` or `+++ x`, as rows of Markdown, Lua or SQL do. 19.8.11 takes such rows for file headers and drops them without a word.
 - The description of the mode `sloppy` says that files in another repository need their own call (`912419108`); `omb_ca_files` refuses the others.
 
 Kept from upstream, though you may not expect it:
