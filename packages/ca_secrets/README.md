@@ -27,7 +27,7 @@ session.release()
 - `omb_ca_util.PromptSecrets.OfSecrets` lets prompts name saved secrets.
 - `SecretObfuscator` is the same without a service, for one task.
 
-Secrets come from `secrets.yml` in the agent's directory and in the project's `.omp`, from variables with names such as `API_KEY`, from passwords in addresses, from known shapes of keys, and from the names that the user wrote in a prompt. A `secrets.yml` that cannot be read or has a wrong entry is an error, and the session must not send anything. omp only warns there.
+Secrets come from `secrets.yml` in the agent's directory and in the project's `.omp`, from variables with names such as `API_KEY`, from passwords in addresses, from known shapes of keys, and from the names that the user wrote in a prompt. A `secrets.yml` that cannot be read or has a wrong entry is an error, and the session must not send anything. omp only warns there. `SessionSecretsSetup.former` has the projects that a conversation was moved from: their secrets are hidden too.
 
 ### What is hidden
 
