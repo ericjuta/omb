@@ -17,6 +17,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 
 - **Where a value comes from** stands before the description of a setting that is not at its default: the user's file, the project, `--config` or this session. omp only colors it. The fixtures are compared without these sentences.
 - **A setting that omb does not use yet** is dim and says so, and can be changed all the same, because omp reads the same file. The list is `packages/ca_settings/unused.blood`; `scripts/unused-settings` makes it from the code and fails when the two differ. When the user has made one stricter than the default, the program also says so at the start, once for each value.
+- **Settings that omb words or sets otherwise**, such as `tools.textToolCalls`, show omb's own label, description and default. They are listed in `packages/ca_settings/oracle/own_words.json`. The pictures are compared with upstream's recorded ones in their place (`as_upstream` in `screen_tests`), so another entry there needs nothing here.
 - **The choices of `tui.resizeScrollback`** say in words of omb's own what is erased, also that the shell's output goes with it.
 - **Delete resets** the selected setting to its default. In a terminal omp can only clear texts.
 - **After a change that does not count**, because the project or `--config` sets the same, the screen says so. omp shows the old value without a word.
