@@ -7,6 +7,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id in a print run, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
 - The prompts `/add-dir`, `/remove-dir`, `/dirs`, `/move` and `/cd` of a run without a screen, which omp obeys. `--add-dir` and `--cwd` do the same.
+- The prompts `/session`, `/status`, `/delete`, `/reload`, `/refresh`, `/open`, `/btw`, `/forget-approvals`, `/extensions` and `/secrets` of a run without a screen. omp obeys some of them and sends the others to the model.
 - Sound and films as `@file` (status 1). A picture on stdin too; omp makes a text of its bytes. A picture as `@file` goes along as in omp, but up to 20 MB, as on the screen (omp: 25 MB), and a broken one is an error, because every later request of the session would fail.
 - A file that is no text, no picture and no document as `@file` (status 1). omp puts its bytes into the prompt as text. Documents (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.epub`) become text as in omp; one that cannot be read is named on stderr too.
 - An auth broker (`auth.broker.url`).
@@ -153,6 +154,18 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 | What is hidden after `/move` | the values of the `.env` and of the `secrets.yml` that omp has read at its start | those of the project of now, and those of every project that the conversation was moved from: `.env`, `.omp/secrets.yml`, and in the same process what an `.envrc` had set. That holds for its agents, after `/clear`, `/fork` and `/tree`, for a plan that goes into a session of its own, and for `/export` and `--export`; a session of `/new` hides only its own. A project that had `secrets.enabled: on` keeps its secrets, your own (your variables and the `secrets.yml` in the agent's directory) and the known shapes of keys hidden also where the settings say `auto`; only `off` ends that. What the project of now has in its `.env` and `secrets.yml` is then not hidden, as at a start there |
 | Where a conversation was before | the notice `session-move` | that too, and an entry `omb_moved_from` in the session's file, which omp passes over: the folder, which of the three files it had, and whether omb looked for secrets there. When omb opens the session again it reads the `.env` and `.omp/secrets.yml` of that folder again, only to hide, and nothing else there. What it cannot look up any more, and what an `.envrc` had set, it names once by folder and file |
 | Lasting answers to questions (`Always in this session`) after `/move` | stay with the session | stay with the session |
+
+
+## Commands about the session
+
+`session_commands.blood`, `side_questions.blood` and `secrets_command.blood`; how the screen shows them is in `packages/ca_tui/PARITY.md`.
+
+- **Stricter on purpose:** `/delete` asks first. The file goes only when the session has ended. When it cannot be removed, the session is opened again with the reason. Its prompts, titles and statistics go from omp's databases as in omp.
+- `/session` shows the address of the provider without a login or a query in it.
+- `/session pin` holds for this run of omb, as in omp. While the agent works it is refused.
+- `/btw` costs what a request costs, counts for `--max-cost` and `session.maxCost`, and is not sent at the limit. The session's file has the cost (`model_usage` with the purpose `btw`), and not the question. Question and answer are files in `btw-history/` of the session's directory, in omp's form and with secrets hidden.
+- `/secrets` never shows a value, and takes none behind the command. A value is typed or pasted into a field that shows only its length. **Stricter on purpose:** the session's file gets an entry `omb-saved-secret` with the name, so the value stays hidden when the session goes on later; omp hides it then only if a prompt names it. A prompt of omb cannot name a secret yet (`@s:name`), so what `/secrets` does here is to hide the value. Agents that work already do not know of a new one; those that start later do.
+- `/forget-approvals` says so when what was approved for good could not be removed. omp only logs it.
 
 ## /todo
 
