@@ -58,6 +58,7 @@ What this version cannot read is refused with an error that says so. It is never
 - A write never creates a session file that is missing: it is written anew from memory as a whole. Upstream opens it for appending first.
 - The title is written over an existing title slot only, never over other bytes at the start of a file.
 - Deleting a session deletes its directory only if the path ends in `.jsonl`.
+- `delete_saved_session` claims the session first, so one that another process has open stays with everything. omp deletes it.
 - The owner of the daemon's socket is checked before the secret is sent to it.
 - omb never starts the daemon and never asks it to upgrade. Without a daemon, claims hold among omb processes by a file lock of omb's own (`process_locks`); in omp they hold within one process only.
 - A new claim looks for a daemon each time, also right after a look that found none. A claim that omp made without a daemon reaches a new daemon up to half a second later; if omb claims the session in between, omp is the one that is refused.
