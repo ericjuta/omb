@@ -150,6 +150,9 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - With a `std.Clone` bound, `v[i]` of a type parameter is a clone. A view of it needs an accessor without that bound.
 - A dot call on a generic trait value (`rules.write(..)`) becomes ambiguous when any package of the workspace declares a method of that name. Write `Rules.write(rules, ..)`.
 - A dependency without `allow_ffi: true` or `caps` takes them from that package in the whole workspace, not only for you. The package's own check stays green, and `scripts/check-head` fails in someone else's tests. Grant what the dependency's own manifest declares.
+- Do not give a package C code that calls back into Blood (`@export` functions, `allow_callbacks`), nor a dependency that has some. `blood test` compiles the tests of all packages above it in groups, one for each set of C code, and each group looks at all shared code again. `packages/git` is a copy without such a dependency for this reason.
+- Keep `asm` out of large C files. Blood compiles a file with `asm` anew for every test binary that links it. `packages/pcre2/cpu_shim.c` shows a way.
+- The tests of a package run beside each other, but the next package waits for the last of them. Give a test that takes more than five seconds parts, as in `packages/builtins_list/fixture_tests.blood`.
 - One layer cannot provide two services that both have an op of the same name. A bundle cannot hold a layer that takes arguments.
 - `priv` names of test files clash across the whole package.
 - `str.push_byte` traps on a byte that is not ASCII. Push slices of whole characters.
