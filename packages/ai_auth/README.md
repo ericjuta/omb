@@ -8,7 +8,7 @@ auth.reload()?
 let key = auth.resolve_key("openai-codex", .Some(session), omb_ai_auth.KeyOptions { model_id: .Some(model.id.clone()) }, signal)?
 ```
 
-A Claude subscription does not sign in here. `login("anthropic")` and `login("anthropic-long-lived")` fail before anything is sent and name what works instead. Such a login that omp has stored stays in `agent.db` as it is, and is not used.
+A Claude subscription signs in like any other login: `login("anthropic")` and `login("anthropic-long-lived")`, and `ANTHROPIC_OAUTH_TOKEN` holds its token. A login that omp has stored in `agent.db` is used as it is. Its usage comes from `/api/oauth/usage` and `/profile`; its saved resets are not used yet.
 
 ## The store
 
