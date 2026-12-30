@@ -62,6 +62,7 @@ The store:
 Refreshing and accounts:
 
 - New tokens that the store does not take stay in the memory of this process, serve from there and are offered to the store again, at the latest when it closes. `AuthHost.on_unsaved` hears of it. Upstream gives them up after its last try. When the store refuses them although the row and the lease are unchanged, `refreshed` is true; upstream says false.
+- A store that another process writes to keeps no login from being used (omp since `186b59ed0`, after 19.8.11): the refresh counts as one that may work later, and no block of five minutes is written, which every process would share. That version also saves without the write lock what the store holds already; here `save_refreshed` leaves the store alone then.
 - A lease under which tokens could not be saved ends at once but still names its owner, so that the next process does not take a refusal of the old token for a dead login. Upstream releases it.
 - Errors of a refresh by an extension, the host or a broker are quoted without secrets, also in `disabled_cause`. Whether the login is dead is decided on the whole text.
 - `refresh_stored` has no `credentialFromRow`: its only caller outside of this package, the MCP login, passes the row on as it is. `canRefresh`, `refresh` and `mergeRefreshedCredential` are `can_renew_row`, `renew_row` and `merge_row` of `AuthHost`.
