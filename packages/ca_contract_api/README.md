@@ -118,6 +118,8 @@ Upstream reads a list, changes it and puts it back, which is safe on one thread.
 
 `SessionState.Memory(cell)` is the real layer, not only one for tests: a small record behind a mutex, which the session task shares. A tool changes it without waiting for the session, which may itself be waiting for the tool. Do not keep it across a call of the tool: upstream's `ToolSession` is made anew for each call, and so is `ToolEnv`.
 
+While the session at the top plans, its agents only read. `PlanReaders` knows which: all but those that were at work when the planning began. The program has one, `omb_ca_task` tells it when an agent works, and `SessionCell.of_agent(readers, id)` makes the state of an agent's session look there. A tool that changes something asks `SessionState.only_reads()`.
+
 `SessionQueue` is everything a tool sends without wanting an answer. One enum, one operation:
 
 ```blood

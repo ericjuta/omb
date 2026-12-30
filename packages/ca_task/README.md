@@ -17,7 +17,7 @@ A call of `task` looks at all its agents first and starts none when one of them 
 
 ## What stands above all sessions
 
-`Yields.Live`, `TaskDesk.Live(door)` and `omb_ca_registry.AgentHost.Tasks(settings, title)`, beside `JobManager.Live`, `AgentHub.Live` and `Sessions.Running`. At the end: `TaskQueue.end`, `omb_ca_exec.dispose_jobs`, join `serve_tasks`, `omb_ca_registry.dispose_agents`, then release the door and the queue.
+`Yields.Live`, `TaskDesk.Live(door)` and `omb_ca_registry.AgentHost.Tasks(settings, title)`, beside `JobManager.Live`, `AgentHub.Live` and `Sessions.Running`. At the end: `TaskQueue.end`, `omb_ca_exec.dispose_jobs`, join `serve_tasks`, `omb_ca_registry.dispose_agents`, then release the door and the queue. `TaskQueue.new(readers)` takes the `omb_ca_contract_api.PlanReaders` that the sessions of the agents look into.
 
 ## What the session of an agent must do
 
