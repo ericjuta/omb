@@ -30,6 +30,7 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 ## Later than 19.8.11
 
 - **Tools are offered as text only when `text_tool_calls` is `true`** (`7d1befff3`): a dialect of the model or of the settings counts for nothing otherwise, and a model that takes no tools in any other way gets none. `Agent.withholds_tools` says so to the host. `AgentHost.text_tool_calls` is asked before each request.
+- **After the output limit has cut a response inside its calls, the loop asks again three times in a row at most** (`bf774d23a`); then the run ends on that response. New input, a tool that began to run, and a reply without calls that shows something start the count again. 19.8.11 asks without end.
 
 ## Missing
 
