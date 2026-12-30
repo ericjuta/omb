@@ -320,6 +320,11 @@ def claude():
     got = h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="sk-ant-oat01-from-a-variable")
     sent = [r for r in h.world.log if r["host"] == "api.anthropic.com"]
     check("and from a variable", len(sent) == 2 and sent[1]["headers"].get("authorization") == "Bearer " + "sk-ant-oat01-from-a-variable", sent)
+    h.add_codex(int(time.time() * 1000) + 3600_000)
+    h.run(*SAY, "--model", CODEX, "hi")
+    other = [r for r in h.world.log if r["host"] != "api.anthropic.com"]
+    check("Codex never receives the Claude login", any(r["host"] == "chatgpt.com" for r in other)
+          and "claude-made-up" not in json.dumps(other) and "sk-ant-oat" not in json.dumps(other))
     check("the login stays as it is", json.loads(h.sql("SELECT data FROM auth_credentials WHERE provider = 'anthropic' AND disabled_cause IS NULL")[0][0]) == CLAUDE)
 
 
