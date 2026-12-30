@@ -175,6 +175,7 @@ Windows, musl and WebAssembly code is left out everywhere and is not listed agai
 
 - Nothing here depends on `omb_http`. It provides the layers `HttpFetches` (for `HttpFetch`) and `BrowserDownloads` (for `BrowserDownload`), and `attempt`, which `fetch_with_retry` runs.
 - `resolve_extra_ca` reads the certificate file on every call, so a renewed bundle counts at once. Upstream caches it.
+- `extract_retry_hint` adds up every unit of a stated wait, as in `try again in 6m50.832s` or `resets in 9d 7h` (omp since `0a23d7c13`, after 19.8.11, which reads none or the first).
 - `browser_download_url` returns its text without JavaScript's `URL` normalization. There is no platform argument.
 
 ### Terminal
