@@ -65,17 +65,19 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 ## Commands without a session
 
-`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session` and `skill` with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words reaches a model. `oracle/cli_commands.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json`.
+`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill` and `usage` with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words reaches a model. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
 
 | Command | Differs from omp |
 |---|---|
 | all | complaints on stderr have no colour. Text from files, servers and providers draws nothing on the terminal and stays on its line |
-| `models` | starts no extension: one line says how many were left out, and `--no-extensions` leaves that line out. `--extension` is refused |
+| `models`, `usage` | start no extension: one line says how many were left out, and `--no-extensions` leaves that line out. `--extension` is refused |
 | `config` | **stricter on purpose:** never prints a key, a password, an address with a login in it or a text that looks like a known key, not even with `get`; omp prints it. In JSON such an entry has `"redacted": true` and no `value`. A value that is refused is not repeated when the setting is a secret. It saves as `/settings` does, in the user's own file, so it refuses what the screen refuses and does not write over a file that it cannot read. For a setting that omb does nothing with, it says so on stderr |
 | `config list` | has omb's own settings too, and their defaults |
 | `agents unpack` | replaces a link by a file with `--force`, and never writes to where it leads |
 | `session lease` | sees sessions of omp too. `pack`, `unpack`, `moved` and `import-claude` are refused: a session that has moved away would have to be forked when it is resumed, which omb does not do yet |
 | `skill list` | the other actions (`search`, `install`, `uninstall`, `update`, `publish`, `token`) are refused: omb does not use the registry |
+| `usage` | asks what `/usage` asks, so nothing about a Claude subscription. `usage reset` is refused, and the report shows how many saved resets there are and when the next one ends, but no warning before it ends |
+| `usage clients` | reads only this machine's store, because omb has no auth broker |
 
 ## Logins and lists of models
 
@@ -116,7 +118,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - When the project's `.env` has variables that omb does not use, one line on stderr says so at the start: at most eight names, and no values. The rule stands at `project_env` in `packages/utils/env.blood`.
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
-- `login`, `ps`, `worktree`, `stats`, `launch`, `models`, `config`, `agents`, `session` and `skill` are the only commands. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- models`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
+- `login`, `ps`, `worktree`, `stats`, `launch`, `models`, `config`, `agents`, `session`, `skill` and `usage` are the only commands. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- models`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
 - `ps`, `worktree` and `login` go first; only `--profile` may stand before `login`. omp finds them behind other flags too and drops those.
 - `omb help` prints the same as `--help`, whatever follows. For words of `omp plugin` such as `omp list`, omp ends with status 1 and names the command that it has; omb has none and ends with 2.
 - The name in hints is `omb`.
