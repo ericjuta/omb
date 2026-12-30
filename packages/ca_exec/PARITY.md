@@ -99,6 +99,8 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 
 **`toolInterceptor.rules` of a project** come after the user's and go to the judge in a request of their own. omp sends all questions in one request; when that fails, none of them turns a call away. A request with only the user's questions that fails still turns nothing away, as in omp.
 
+**What is left of a long result.** `post_process_tool_result` also says which lines of the tool's text the model gets whole (omp since `5b0768e45`, after 19.8.11), so that `edit` accepts only those.
+
 **Which shell.** omp runs commands in its embedded shell. omb defaults to `bash.engine: embedded-process`, which runs each shell in a separate process (`omb __omp_worker_shell_room`). `embedded` runs the same shell inside omb. `bash` uses the installed bash. `OMB_SHELL_ENGINE` overrides the setting for one start and accepts the same three values. An invalid value stops startup. Only the user's settings and runtime changes count, not project settings or `--config`. A session and its agents keep the same choice until the session ends.
 
 The worker receives only `TMPDIR` from omb. The shell receives its own environment in the first frame. If the worker executable is unavailable at session startup, omb prints one warning and uses `embedded` for that session. If a worker dies, omb reports why and discards the lost shell. The next command opens a fresh worker. omb does not replay the interrupted command or restore the lost shell state.
