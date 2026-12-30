@@ -6,6 +6,7 @@ Port of `modes/print-mode.ts` and `modes/persistence-failure.ts`.
 
 - omp waits until its output has been read and saves the end of the session after that. omb saves and gives up the session first.
 - A notice that calls written as text did not run goes to standard error, as a warning does.
+- A run that ends because the output limit kept cutting its calls has status 1, and standard error says why. omp prints the words beside the last call and has status 0.
 - A failed write of another kind ends omp with a crash report, and omb with one line and status 1.
 
 ## Missing

@@ -39,6 +39,7 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 | `/fresh` while a summary is written | the summary goes on and the state is renewed | refused, as while the model answers |
 | Requests beside the conversation (titles, judges, summaries by other models) after `/fresh` | take their account by the new id | keep the account that the old id had, when they have one; the conversation itself goes over |
 | A model writes a call as text, or has no other way to make one, and `tools.textToolCalls` is not set | 19.8.11 runs the call; since `7d1befff3` it asks once for each model | the call does not run, and a notice says so once for each model in a session, with the setting that lets it run. No notice when the model has made a real call before, or when the user has turned the setting off |
+| The output limit cuts a response inside its calls four times in a row, and the run ends (since `bf774d23a`) | the user sees only that the calls did not run | a notice says why the run ended and that the task is not finished |
 | Structure of a session | many tasks change it in one JavaScript thread | one task, reached by mail |
 - **Extensions are not asked whether a run may end that failed** (`session_stop`). omp also asks after an error that no retry follows. They hear of it with `agent_end`.
 
