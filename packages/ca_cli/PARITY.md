@@ -127,7 +127,8 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 | `/add-dir` while agents work | they hear of it with their next prompt | they keep the folders they began with; one that the user takes away is gone for them at once |
 | An agent with a copy of the repository for itself | has the further folders | has none, so that nothing it changes there escapes the patch |
 | `/restart` | adds the folders of `--add-dir` again | goes by the file of the session, so one that was taken away stays away |
-| `/move` | in the same process; when a step fails, all go back | the session ends, its file, the settings and the process go to the other directory, and the session is opened there as at any start. When a step fails all go back, the session is opened where it was, and the reason stands above it |
+| `/move` | in the same process; when a step fails, all go back | the session ends, its file, the settings and the process go to the other directory, and the session is opened there as at any start. When a step fails all go back, the session is opened where it was, and the reason stands above it. If even the way back of the file fails, the session goes on with the file where it is, and the reason names the place |
+| The project's `.env` after `/move`, and with a session of another project (`/resume`, `--resume`) | the one of the directory in which omp was started | that of the directory in which the session goes on, with the line about unused variables. Its values are hidden as at a start there, and no value of the project before is used or hidden any more. Your own `.env` files are not read again |
 | Lasting answers to questions (`Always in this session`) after `/move` | stay with the session | stay with the session |
 
 ## /todo
