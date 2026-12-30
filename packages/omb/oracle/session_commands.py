@@ -2,8 +2,8 @@
 `/forget-approvals`, `/open`, `/reload` and `/delete`.
 
 A question of `/btw` must reach the model with the conversation and stay out of it. A value given to `/secrets add` must be on no screen, in no
-request and in no file but the user's store. `/reload` must go on with the conversation and what the project says now. `/delete` must remove
-nothing without a yes and all of the session after a yes.
+request and in no file but the user's store and, as he typed it in a prompt, his history of prompts. `/reload` must go on with the conversation
+and what the project says now. `/delete` must remove nothing without a yes and all of the session after a yes.
 
     python3 session_commands.py <empty scratch directory> <omb program>
 
@@ -83,8 +83,12 @@ def play(work, program):
         check("a prompt with it is answered", s.until(lambda: "Answer three." in s.words(), 30), s.text())
         s.settle()
         check("the model does not get it", "THIRD word is" in s.log() and VALUE not in s.log(), s.told_with("THIRD")[:3000])
+        # The history of prompts has what the user typed, as in omp.
         places = s.places_of(VALUE)
-        check("it is nowhere but in the user's store", all(os.path.basename(p).startswith("agent.db") for p in places), places)
+        check("it is nowhere but in the user's store and in his history of prompts", all(os.path.basename(p).startswith(("agent.db", "history.db")) for p in places), places)
+        agent = s.dir + "/h/.omp/agent"
+        modes = {n: oct(os.stat(n).st_mode & 0o777) for n in [agent, *(f"{agent}/{n}" for n in os.listdir(agent) if n == "agent.db" or n.startswith("history.db"))]}
+        check("which nobody else may read", modes.pop(agent) == "0o700" and set(modes.values()) == {"0o600"}, modes)
         check("/secrets lists the name", s.enters("/secrets", "@s:horse-key"), s.text())
 
         write(s.dir + "/w/AGENTS.md", "RULE-AFTER\n")

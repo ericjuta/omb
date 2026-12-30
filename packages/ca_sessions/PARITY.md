@@ -43,7 +43,7 @@ What this version cannot read is refused with an error that says so. It is never
 ## The same as omp, though one may expect more
 
 - `history.db` is opened with a share in the recovery lock, as omp opens it, and a busy one is tried again: writing a prompt never waits for another session, but goes on trying until it works or the session has ended. So two sessions that start in a new home both keep their first prompts. A prompt that is written late does not make a newer one of the same text older; in omp the last write wins. omb never moves it aside, as it would not save the prompts in it.
-- `history.db` holds the user's prompts. A new one gets the permissions of the umask (0644 with the usual one), and so do its `-wal` and `-shm`. What keeps others out is the agent directory, which both programs set to 0700.
+- `history.db` holds the user's prompts as he typed them, also with a secret in them that omb hides from the model and in the session's file. omp keeps them so too; of a key that is pasted and that it knows by its shape it keeps the name. The agent directory, which both programs set to 0700, keeps others out.
 - `--no-session` keeps the session out of the disk, not the prompts: those typed in the interactive mode still go into `history.db`.
 
 ## Behaves differently
@@ -57,6 +57,7 @@ What this version cannot read is refused with an error that says so. It is never
 - A session file called `..jsonl` or `...jsonl` has no directory. In upstream its directory is the folder of all sessions of the project, or the one above it, and deleting the session deletes that.
 - A write never creates a session file that is missing: it is written anew from memory as a whole. Upstream opens it for appending first.
 - The title is written over an existing title slot only, never over other bytes at the start of a file.
+- A new `history.db`, with its `-wal` and `-shm`, is for the user only (0600). omp makes it with the permissions of the umask, and one that is there keeps its own.
 - Deleting a session deletes its directory only if the path ends in `.jsonl`.
 - `delete_saved_session` claims the session first, so one that another process has open stays with everything. omp deletes it.
 - The owner of the daemon's socket is checked before the secret is sent to it.
