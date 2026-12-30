@@ -6,7 +6,7 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 
 | pi-agent-core | omb_agent |
 |---|---|
-| `AgentTool` with functions | `AgentTool` for the data, service `AgentTools` for the functions |
+| `AgentTool` with functions | `AgentTool` for the data, service `AgentTools` for the functions. A gate can bind target keys to one call without changing its arguments. |
 | callbacks of `AgentLoopConfig` | service `AgentHost`; `beforeToolCall` and `afterToolCall` fail with `ToolError` |
 | `beforeToolCall` changes the response to an aborted one | `stops_response` in its answer |
 | listeners hear of an event before the next one is read | they may come late; `on_response_read` waits for them once, before the response counts as complete |
