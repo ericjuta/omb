@@ -35,7 +35,9 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 `export_command.blood` answers `/export`, `/dump` and `--export`; what the files hold is in `packages/ca_export/PARITY.md`.
 
-- `--export <file> [output]` hides known secrets by the user's settings and those of the project that the session is about. When it cannot load them, it writes nothing. omp writes them out.
+- `--export <file> [output]` hides known secrets by the user's settings and by those of the project that the session is about, with its `.env`. When it cannot load them, it writes nothing. omp writes them out.
+- `--export`, `/export` and `/dump all` write nothing when the conversation or one of its agents names a saved secret that is not open, such as with a locked keyring. `--export` opens those of all branches and agents; a running session knows only those that its branch named when it began, so `/export` can refuse what `--export` writes.
+- `--export` warns about named secrets that nobody has saved, and, with the search for secrets on, when the folder of the session is gone, since the secrets of its project are then not known. Values that commands got from an `.envrc` are never known to it, because it runs no programs.
 - `--export` with a file that is no session is an error. omp makes a page without a conversation.
 - While a session runs, its page shows the turns that are whole. The answer under way is not in it.
 - `/export` says when it replaced an older file, and which agents it had to leave out. Over SSH it opens no browser.
