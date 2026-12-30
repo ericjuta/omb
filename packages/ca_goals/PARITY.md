@@ -11,7 +11,9 @@ Stricter on purpose, because a goal costs money without the user:
   says so with `/goal resume`. Upstream's model may resume it itself. A goal that the model has paused it may still resume.
 - The model sets a goal only after `/guided-goal`, and one goal for each. Upstream's model may do it whenever it has the tool. The right ends
   with Escape and `/goal drop`, with an answer that asks nothing or fails, with a call of any tool but `ask` and `goal`, with a file or a skill
-  in the user's next prompt, and with a run or a message of anybody else. So what a tool reads cannot make the model set one.
+  in the user's next prompt, and with a run or a message of anybody else, such as the result of a job or a line of a service. So nothing that
+  others write during the interview can make the model set one. What was read before `/guided-goal` is still in the conversation, so a page
+  among it that asks for a goal can mislead the model. The screen names a goal as soon as it is set.
 - A goal whose last turn failed, was stopped, could not be paid or did nothing new rests until the user says something or gives it more to
   spend. Upstream remembers the last activity only, so the next run of a job sets the goal going again.
 - A number for a loop or a budget must be a whole one that JavaScript can count exactly, as upstream; one that is too large for a clock lasts

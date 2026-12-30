@@ -54,6 +54,8 @@ def script():
         write("made.txt"), replay.said("Made it."),
         # /loop that Escape stops
         replay.said("Loop x."), {**replay.said("Loop y."), "delayMs": 6000},
+        # A command that goes on in the background, and a prompt meanwhile
+        call("bash", {"command": "echo early; sleep 75", "timeout": 3}), replay.said("It waits."), replay.said("I see it."),
         *[{**step, "when": [replay.JUDGE]} for step in [replay.said("low")] * 12],
     ]
 
@@ -106,7 +108,7 @@ def main():
     for i, kept in enumerate([[], ["--no-session"]]):
         limited(work, program, f"cost{i}", [*kept, "--max-cost", "0.0017"])
         limited(work, program, f"time{i}", [*kept, "--max-time", "16"], 2500)
-    scenarios.SCENARIOS["going"] = dict(steps=[], script=script(), files={}, size=(44, 120))
+    scenarios.SCENARIOS["going"] = dict(steps=[], script=script(), files={"w/note.txt": "zebra-note\n"}, size=(44, 120))
     s = screens.Session("omb", program, work, "going")
     text = lambda: s.term.text()
 
@@ -216,6 +218,13 @@ def main():
         check("Escape in a turn stops it, and the loop rests", until(lambda: "The loop is paused." in text(), 15) and rests(24), text())
         type_("/loop")
         check("/loop ends it", until(lambda: "Loop paused" not in text(), 10), text())
+        s.settle()
+        type_("start it")
+        until(lambda: "It waits." in text())
+        s.pump(1.5)
+        check("a session that only waits for a job looks idle", "Working…" not in text() and "Waiting for background work" not in text(), text())
+        type_("look at @note.txt please")
+        check("a prompt meanwhile takes its files along", until(lambda: "I see it." in text(), 20) and "zebra-note" in says(bodies()[-1]), says(bodies()[-1]))
         type_("/exit")
         s.finish(30)
         check("omb ends with status 0 and leaves nothing behind", s.proc.returncode == 0 and "processes left: none" in "\n".join(s.out), "\n".join(s.out[:12]))
