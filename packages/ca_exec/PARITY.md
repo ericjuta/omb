@@ -179,6 +179,7 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 - Empty `approval_details` means that the arguments are shown. Upstream tells an empty list from none.
 - An answer that comes up to 20 ms after the call was stopped is taken as given; the call has ended by then.
 - `is_approval_public_url` is `false` for every scheme but `http` and `https`.
+- A path is judged with the spaces around it. No tool takes them off, so ` local://../.git/config` is a file below the working directory. omp judges it as the address.
 - Each decision is reported through `ApprovalReports`; the session writes the record.
 - Grants for one conversation need its id. Upstream makes a store that nobody shares when there is none.
 - The listing of a folder reads the whole folder before it takes the first 200 names.
