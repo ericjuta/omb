@@ -11,7 +11,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - `DIRENV_DIFF` counts as a secret when omb was started from a shell with direnv: all values of the `.envrc` can be read from it. Commands, cells and language servers do not get it in the first place (`filter_child_shell_env`). Upstream passes it on and shows it.
 - With `secrets.enabled: on` the key file is made at the start, upstream makes it with the first placeholder. It is the same file, `secret-placeholder.key` in the agent's directory, readable by the user only.
 - A placeholder that stands in the system prompt gets no short name (`$$SEC1$$`) in that request. Upstream has no placeholders in the prompt.
-- `FormerProject` keeps the secrets of a project hidden that a conversation has left with `/move`. A `secrets.yml` there that cannot be used is a warning and no error, since the session belongs to another project now. Upstream hides what it has read at its start.
+- `FormerProject` keeps the secrets of a project hidden that a conversation has left with `/move`. A `secrets.yml` there that cannot be used is a warning and no error, since the session belongs to another project now. The user's own secrets, from his variables and from the `secrets.yml` in the agent's directory, stay hidden with those of a project that had `secrets.enabled: on`; if that `secrets.yml` cannot be used, the session does not start, as with `on`. Upstream hides what it has read at its start.
 - An archive of a skill may have at most 5 MB, and its unpacked size is limited while it is read.
 - An invalid pattern in `.skillignore` is an error.
 
