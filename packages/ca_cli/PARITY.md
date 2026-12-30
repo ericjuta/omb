@@ -152,7 +152,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 | `/plan <text>` when plan mode cannot begin, or ends with it | the text is dropped | the text comes back into the message box |
 | A summary that fails or has nothing to do before the work | the work goes on with the model that has planned | the same |
 | Agents that work when planning begins | go on | go on until that work is over |
-| Agents that are started or woken after that, by a message, a pool, another agent or the user | one that rests in a session of its own keeps its tools; others only read | only read, and get their tools back when the planning ends. One that the planning session has started itself keeps reading alone, as in omp. An answer to a message comes with the end of the turn, since `write` to `agent://` is refused too |
+| Agents that are started or woken after that, by a message, a pool, another agent or the user | only those that the planning session starts itself read alone; every other one keeps its tools | only read, and get their tools back when the planning ends. One that the planning session has started itself keeps reading alone, as in omp. An answer to a message comes with the end of the turn, since `write` to `agent://` is refused too |
 | "Approve and execute" after `/add-dir` | the new session has the folders of the settings alone | it has those of the session that planned too |
 | `/new` while planning | the new session has the model from before the planning | the same |
 | Beginning with planning (`plan.defaultOnStartup`, or a session that was closed while it planned) | before the first prompt | the same; the screen is open by then, so a login that has to be renewed holds up the first prompt and nothing else |
