@@ -39,7 +39,7 @@ let lines = 0;
 /** Whether a session has learned anything; a test may have closed it since its last call. */
 const knows = (map: Map<string, any>) => [...map.values()].some(state => Object.values(state).some((v: any) => v === true || (v instanceof Set || v instanceof Map ? v.size > 0 : false)));
 
-interface Exchange { url?: string; headers?: Record<string, string>; body: unknown; status?: number; answer?: Record<string, string>; text?: string; ended?: boolean; error?: { name: string; message: string; code?: string } }
+interface Exchange { url?: string; headers?: Record<string, string>; body: unknown; status?: number; answer?: Record<string, string>; text?: string; ended?: boolean; broke?: { name: string; message: string; code?: string }; error?: { name: string; message: string; code?: string } }
 
 const failure = (error: any) => ({ name: String(error?.name ?? "Error"), message: String(error?.message ?? error), code: typeof error?.code === "string" ? error.code : undefined });
 
@@ -61,13 +61,25 @@ function recordingFetch(real: typeof fetch, exchanges: Exchange[]): typeof fetch
 			exchange.text = "";
 			if (!response.body) return response;
 			const decoder = new TextDecoder();
-			const watched = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-				transform(chunk, controller) {
-					exchange.text += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-					controller.enqueue(chunk);
+			const reader = response.body.getReader();
+			const watched = new ReadableStream<Uint8Array>({
+				async pull(controller) {
+					try {
+						const { done, value } = await reader.read();
+						if (done) {
+							exchange.ended = true;
+							controller.close();
+							return;
+						}
+						exchange.text += typeof value === "string" ? value : decoder.decode(value, { stream: true });
+						controller.enqueue(value);
+					} catch (error) {
+						exchange.broke = failure(error);
+						controller.error(error);
+					}
 				},
-				flush() { exchange.ended = true; },
-			}));
+				cancel: reason => reader.cancel(reason),
+			});
 			return new Response(watched, { status: response.status, headers: response.headers });
 		} catch (error) {
 			exchange.error = failure(error);
@@ -100,10 +112,25 @@ function recordingClient(client: any, exchanges: Exchange[]): any {
 					exchange.text = "";
 					if (!response.body) return response;
 					const decoder = new TextDecoder();
-					const watched = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-						transform(chunk, controller) { exchange.text += decoder.decode(chunk, { stream: true }); controller.enqueue(chunk); },
-						flush() { exchange.ended = true; },
-					}));
+					const reader = response.body.getReader();
+					const watched = new ReadableStream<Uint8Array>({
+						async pull(controller) {
+							try {
+								const { done, value } = await reader.read();
+								if (done) {
+									exchange.ended = true;
+									controller.close();
+									return;
+								}
+								exchange.text += decoder.decode(value, { stream: true });
+								controller.enqueue(value);
+							} catch (error) {
+								exchange.broke = failure(error);
+								controller.error(error);
+							}
+						},
+						cancel: reason => reader.cancel(reason),
+					});
 					return new Response(watched, { status: response.status, headers: response.headers });
 				}) };
 			}
@@ -113,11 +140,16 @@ function recordingClient(client: any, exchanges: Exchange[]): any {
 				exchange.answer = { ...Object.fromEntries(got.response?.headers ?? []), ...(got.request_id ? { "request-id": got.request_id } : {}) };
 				exchange.text = "";
 				const events = async function* () {
-					for await (const event of got.data) {
-						exchange.text += `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
-						yield event;
+					try {
+						for await (const event of got.data) {
+							exchange.text += `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+							yield event;
+						}
+						exchange.ended = true;
+					} catch (error) {
+						exchange.broke = failure(error);
+						throw error;
 					}
-					exchange.ended = true;
 				};
 				return { ...got, data: events() };
 			}) };

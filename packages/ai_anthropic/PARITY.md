@@ -6,15 +6,12 @@ A request has the same address, headers and JSON text as upstream's for the same
 
 ## Left out on purpose
 
-omb does not pass itself off as Claude Code. This is final, not open work.
+- The connection made ahead of the first request, which asks for Claude Code's `/api/hello` (`connection-prewarm.ts`).
+- The slow lane of a Claude subscription (`anthropic-slow-mode.ts`): its response headers are not read, no request asks for it (`anthropic-usage-limit: slow`), and the host state machine (`session/anthropic-slow-mode.ts`) is not ported. `omb_ai` has the types and the `StreamHost` hooks only.
 
-- **The Claude subscription login.** A token `sk-ant-oat…`, in any case and also behind `Bearer`, fails before anything is sent, whether it is the key or in any header, those of `ANTHROPIC_CUSTOM_HEADERS` included; so does `isOAuth`. This holds for providers with other APIs too (`omb_ai_stream`), and the message says what works instead. A model marked `isOAuth` (upstream marks every Anthropic model of `models.yml` or an extension without `auth`, and those with `auth: oauth`) gets the plain form of a request with its own key; a gateway that insists on Claude Code's form does not work.
-- What upstream adds to requests with that login: Claude Code's `User-Agent`, identity text, billing header and its checksum, account and device ids, `x-claude-*` headers, tool names, beta profile and TLS settings.
-- What works only with that login: the cache keepalive and slow mode.
-- The connection made ahead of the first request, which asks for Claude Code's `/api/hello`.
-- `x-app: cli` and `X-Claude-Code-Session-Id` towards every host. See `packages/ai/PARITY.md` for the header in which other hosts get the session.
+The Claude subscription login is ported with Claude Code's request shape: its `User-Agent`, identity text, billing header and `cch` attestation, account and device ids, `x-claude-*` headers, `x-app: cli`, `X-Claude-Code-Session-Id`, the beta profile, TLS settings and the prompt-cache keepalive.
 
-As a consequence `ANTHROPIC_API_KEY` wins over `ANTHROPIC_OAUTH_TOKEN`; upstream looks at the token first, which here could only fail.
+The prompt-cache keepalive is ported with the stream that arms it (`keepalive.blood`), but the 30-second touch loop (`serve_cache_keepalive`) runs in no host yet: the session's cache warmer is not wired, and with it goes `note_cache_activity`.
 
 ## Another shape
 

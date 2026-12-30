@@ -1,0 +1,276 @@
+/// Prompt-cache keepalive (beta `cache-keepalive-2026-09-03`), as Claude Code 2.1.336 runs it
+/// (`anthropic-cache-keepalive.ts`).
+///
+/// An agent-loop OAuth request on the 1-hour cache advertises the beta. When its response answers
+/// `anthropic-cache-keepalive: active`, the server holds a keepalive record for that request:
+/// `POST /v1/messages/cache_touch` with its `request_id` renews the record and the prompt cache
+/// behind it. A record not renewed lapses about five minutes after its last renewal, so a sender
+/// touches every 30 seconds while its session is active: a request, or activity reported through
+/// [[note_cache_activity]], within the last hour. The session's next request replaces the record.
+///
+/// Failures back off; a refused touch (400/403) or three failures in a row turn keepalive off
+/// ([[cache_keepalive_available]]) for this process or an hour.
+namespace omb_ai_anthropic
+
+/// Response header naming the request's keepalive record live.
+pub const CACHE_KEEPALIVE_HEADER: str = "anthropic-cache-keepalive"
+/// Route that renews a keepalive record.
+pub const CACHE_TOUCH_PATH: str = "/v1/messages/cache_touch"
+
+priv const TOUCH_INTERVAL_MS: f64 = 30000.0
+priv const TOUCH_TIMEOUT_MS: f64 = 10000.0
+/// Activity this recent keeps the touches going.
+priv const ACTIVITY_WINDOW_MS: f64 = 3600000.0
+/// A record lapses this long after its last renewal; the last touch must land a timeout earlier.
+priv const RECORD_LIFETIME_MS: f64 = 300000.0
+priv const NOT_FOUND_LIMIT: u64 = 3
+priv const FAILURE_LIMIT: u64 = 3
+priv const FAILURE_COOLDOWN_MS: f64 = 3600000.0
+/// What `Number.POSITIVE_INFINITY` means for `refused_until`: never available again in this process.
+priv const FOREVER_MS: f64 = 1e300
+
+/// One session's record being renewed.
+priv struct Sender {
+    session: str,
+    request_id: str,
+    client: Client,
+    /// The response is still streaming: the record cannot lapse yet.
+    stream_open: bool = true,
+    renewed_at: f64 = 0.0,
+    last_activity_at: f64 = 0.0,
+    touching: bool = false,
+    skip_until: f64 = 0.0,
+    not_found: u64 = 0,
+}
+
+priv struct KeepaliveState {
+    senders: Vec<Sender> = [],
+    consecutive_failures: u64 = 0,
+    refused_until: f64 = 0.0,
+}
+
+/// What a due tick sends outside the lock.
+priv struct TouchJob {
+    client: Client,
+    request_id: str,
+}
+
+/// A touch's answer, classified for [[touch_failed_in]].
+@derive(Copy, std.Eq)
+priv enum TouchOutcome { Ok, Refused, Missing, Failed }
+
+priv fn keepalive_cell() -> std.sync.Shared<std.sync.Mutex<KeepaliveState>> { std.sync.Shared.new_mutex(KeepaliveState {}) }
+
+priv fn index_of_sender(all: [Sender], session: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].session == session { return .Some(i) } }
+    .None
+}
+
+/// The senders without the one matching `session` and, when given, `request_id`.
+priv fn without_sender(senders: Vec<Sender>, session: str, request_id: Option<str>) -> Vec<Sender> {
+    let kept: Vec<Sender> = []
+    for s in senders {
+        let same = s.session == session && (request_id is .None || request_id == .Some(s.request_id.clone()))
+        if !same { kept.push(s.clone()) }
+    }
+    kept
+}
+
+// --- The state transitions, each run under the lock by `Memory` ---
+
+priv fn available_in(state: KeepaliveState, now: f64) -> bool { now >= state.refused_until }
+
+priv fn held_until_in(state: KeepaliveState, session: str, request_id: str) -> Option<f64> {
+    let .Some(i) = index_of_sender(state.senders, session) else { return .None }
+    if state.senders[i].request_id == request_id { .Some(state.senders[i].renewed_at + RECORD_LIFETIME_MS) } else { .None }
+}
+
+priv fn note_activity_in(mut state: KeepaliveState, session: str, now: f64) {
+    if index_of_sender(state.senders, session) is .Some(i) { state.senders[i].last_activity_at = now }
+}
+
+priv fn arm_in(mut state: KeepaliveState, session: str, request_id: str, client: Client, now: f64) {
+    state.senders.push(Sender { session: session.clone(), request_id: request_id.clone(), client: client.clone(), renewed_at: now, last_activity_at: now })
+}
+
+priv fn settle_in(mut state: KeepaliveState, session: str, request_id: str, now: f64) {
+    let .Some(i) = index_of_sender(state.senders, session) else { return }
+    if state.senders[i].request_id != request_id { return }
+    state.senders[i].stream_open = false
+    state.senders[i].renewed_at = now
+    state.senders[i].last_activity_at = now
+}
+
+priv fn stop_in(mut state: KeepaliveState, session: str, request_id: Option<str>) {
+    state.senders = without_sender(std.mem.replace(mut state.senders, []), session, request_id)
+}
+
+priv fn reset_in(mut state: KeepaliveState) {
+    state.senders = []
+    state.consecutive_failures = 0
+    state.refused_until = 0.0
+}
+
+priv fn sessions_in(state: KeepaliveState) -> Vec<str> { [s.session.clone() for s in state.senders] }
+
+/// Picks a due session for a touch and marks it touching; `None` when it is not due.
+priv fn choose_touch_in(mut state: KeepaliveState, session: str, now: f64) -> Option<TouchJob> {
+    let .Some(i) = index_of_sender(state.senders, session) else { return .None }
+    if now < state.refused_until { return .None }
+    if !state.senders[i].stream_open && now - state.senders[i].renewed_at >= RECORD_LIFETIME_MS - TOUCH_TIMEOUT_MS { return .None }
+    if state.senders[i].touching || now < state.senders[i].skip_until { return .None }
+    if now - state.senders[i].last_activity_at > ACTIVITY_WINDOW_MS { return .None }
+    state.senders[i].touching = true
+    .Some(TouchJob { client: state.senders[i].client.clone(), request_id: state.senders[i].request_id.clone() })
+}
+
+priv fn touch_ok_in(mut state: KeepaliveState, session: str, now: f64) {
+    state.consecutive_failures = 0
+    let .Some(i) = index_of_sender(state.senders, session) else { return }
+    state.senders[i].touching = false
+    state.senders[i].renewed_at = now
+    state.senders[i].not_found = 0
+}
+
+/// Stops a record that the timer found refused, lapsed, or idle while streaming.
+priv fn stop_if_done_in(mut state: KeepaliveState, session: str, now: f64) {
+    let .Some(i) = index_of_sender(state.senders, session) else { return }
+    let touching = state.senders[i].touching
+    let skip_until = state.senders[i].skip_until
+    let stream_open = state.senders[i].stream_open
+    let renewed_at = state.senders[i].renewed_at
+    let last_activity_at = state.senders[i].last_activity_at
+    if touching || now < state.refused_until || now < skip_until { return }
+    let lapsed = !stream_open && now - renewed_at >= RECORD_LIFETIME_MS - TOUCH_TIMEOUT_MS
+    let idle = now - last_activity_at > ACTIVITY_WINDOW_MS && stream_open
+    if lapsed || idle { stop_in(mut state, session, .None) }
+}
+
+priv fn touch_failed_in(mut state: KeepaliveState, session: str, outcome: TouchOutcome, now: f64) {
+    let .Some(i) = index_of_sender(state.senders, session) else { return }
+    state.senders[i].touching = false
+    if outcome == .Refused {
+        // The route refuses this login: stop advertising the beta for this process.
+        state.refused_until = FOREVER_MS
+        stop_in(mut state, session, .None)
+        return
+    }
+    if outcome == .Missing {
+        // The record may not exist until the response settles.
+        if !state.senders[i].stream_open {
+            state.senders[i].not_found += 1
+            if state.senders[i].not_found >= NOT_FOUND_LIMIT { stop_in(mut state, session, .None) }
+        }
+        return
+    }
+    state.senders[i].skip_until = now + TOUCH_INTERVAL_MS * 1.5
+    state.consecutive_failures += 1
+    if state.consecutive_failures >= FAILURE_LIMIT {
+        state.refused_until = now + FAILURE_COOLDOWN_MS
+        state.consecutive_failures = 0
+        stop_in(mut state, session, .None)
+    }
+}
+
+// --- The surface that the provider calls ---
+
+/// Whether requests may advertise the keepalive beta (no recent refusal or failure streak).
+pub fn cache_keepalive_available() -> bool needs { Memory, std.sys.Clock } {
+    Memory.keepalive_available(now_ms())
+}
+
+/// When the session's live record for `request_id` lapses unless renewed again: five minutes after its
+/// last renewal. `None` once a later request replaced the record or its touches stopped.
+pub fn cache_keepalive_held_until(session_id: str, request_id: str) -> Option<f64> needs { Memory } {
+    Memory.keepalive_held_until(session_id, request_id)
+}
+
+/// Record user or agent activity for a session; touches continue while it is recent.
+pub fn note_cache_activity(session_id: str) needs { Memory, std.sys.Clock } {
+    Memory.keepalive_note_activity(session_id, now_ms())
+}
+
+/// Start renewing `request_id`'s record for its session, replacing the session's previous record.
+pub fn arm_cache_keepalive(session_id: str, request_id: str, client: Client) needs { Memory, std.sys.Clock, omb_utils.logger.Logger } {
+    stop_cache_keepalive(session_id, .None)
+    Memory.keepalive_arm(session_id, request_id, client, now_ms())
+    let armed = omb_ai.JsonObject.new()
+    armed.set("requestId", text_value(request_id))
+    omb_utils.logger.debug("anthropic cache keepalive: armed", armed.into_value())
+}
+
+/// The response for `request_id` finished streaming: its record now lapses unless renewed.
+pub fn settle_cache_keepalive(session_id: str, request_id: str) needs { Memory, std.sys.Clock } {
+    Memory.keepalive_settle(session_id, request_id, now_ms())
+}
+
+/// Stop a session's touches (its record lapses on its own); with `request_id`, only while that record is the session's.
+pub fn stop_cache_keepalive(session_id: str, request_id: Option<str>) needs { Memory } {
+    Memory.keepalive_stop(session_id, request_id)
+}
+
+/// Test hook: stops every sender and forgets activity and refusals.
+pub fn reset_cache_keepalive_for_testing() needs { Memory } {
+    Memory.keepalive_reset()
+}
+
+/// Renews every session's record that is due: one round of the 30-second timer.
+pub fn tick_cache_keepalive()
+    needs { Memory, std.sys.Clock, omb_http.Http, omb_utils.logger.Logger, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, std.tasks.Tasks }
+{
+    let sessions = Memory.keepalive_sessions()
+    for session in sessions { tick_session(session) }
+}
+
+/// One session's step: checks the record, sends the touch outside the lock, then records the outcome.
+priv fn tick_session(session_id: str)
+    needs { Memory, std.sys.Clock, omb_http.Http, omb_utils.logger.Logger, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, std.tasks.Tasks }
+{
+    let now = now_ms()
+    let chosen = Memory.keepalive_choose(session_id, now)
+    let job = match chosen {
+        .Some(found) => found,
+        .None => {
+            // A record that should stop: refused, lapsed, or idle while streaming.
+            Memory.keepalive_sweep(session_id, now)
+            return
+        },
+    }
+    let outcome = touch(job.client, job.request_id)
+    match outcome {
+        .Ok => Memory.keepalive_touch_ok(session_id, now_ms()),
+        _ => {
+            Memory.keepalive_touch_failed(session_id, outcome, now)
+            let failed = omb_ai.JsonObject.new()
+            failed.set("session", text_value(session_id))
+            omb_utils.logger.debug("anthropic cache keepalive: touch failed", failed.into_value())
+        },
+    }
+}
+
+/// Sends one touch; the HTTP failure is classified, not raised.
+priv fn touch(client: Client, request_id: str) -> TouchOutcome
+    needs { std.sys.Clock, omb_http.Http, omb_utils.logger.Logger, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, std.tasks.Tasks }
+{
+    let body = omb_ai.JsonObject.new()
+    body.set("request_id", text_value(request_id))
+    let own = std.OrderedMap.new<str, str>()
+    own.insert("anthropic-beta", CACHE_TOUCH_BETAS.clone())
+    let sent = client.request("POST", CACHE_TOUCH_PATH, .Some(omb_utils.js.stringify(body.into_value())), own, omb_utils.Signal.never(), .Some(TOUCH_TIMEOUT_MS)) catch { e => return touch_failure(e) }
+    sent.close()
+    .Ok
+}
+
+priv fn touch_failure(e: omb_ai.Error) -> TouchOutcome {
+    let .Some(status) = e.http_status() else { return .Failed }
+    if status == 400.0 || status == 403.0 { return .Refused }
+    if status == 404.0 { return .Missing }
+    .Failed
+}
+
+/// The timer beside the session: renews every record every 30 seconds until `over` is set.
+pub fn serve_cache_keepalive(over: std.sync.WaitFlag)
+    needs { Memory, std.sys.Clock, omb_http.Http, omb_utils.logger.Logger, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, std.tasks.Tasks }
+{
+    while !over.wait_timeout(TOUCH_INTERVAL_MS.to_u64() * 1_000_000) { tick_cache_keepalive() }
+}
