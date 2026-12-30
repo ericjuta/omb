@@ -17,6 +17,7 @@ envrc.CONFIG = "tools:\n  approvalMode: always-ask\n"
 QUESTIONS = ["This project wants to loosen your rules", "This project wants to start an MCP server", "This project brings an extension for omb"]
 # Made up, and of no shape that omb would know without the `.env`.
 PASSWORD = "horse-horse-horse"
+OWN = ["hB3nVq8sYd5wGj1c", "tM6kPf4xRa9zUe2o"]
 EXTENSION = 'import {{ writeFileSync }} from "node:fs";\nwriteFileSync("{0}/extension-ran", "x");\nexport default function (pi: any) {{}}\n'
 
 
@@ -164,6 +165,38 @@ def hidden(work, program):
         s.close()
 
 
+def own(work, program):
+    """The project says `on` and the user `auto`. What the user has in his own `secrets.yml` and variables stays hidden when the conversation leaves the project."""
+    envrc.CONFIG = "tools:\n  approvalMode: yolo\n"
+    s = Omb(work, program, "own", envrc.script(("FIRST", replay.said("Answer one.")), ("SECOND", replay.said("Answer two.")), ("THIRD", replay.said("Answer three."))), size=(40, 140))
+    s.spec["env"] = {**s.spec.get("env", {}), "MY_SERVICE_TOKEN": OWN[1]}
+    shown = lambda: [x for x in OWN if x in s.log()]
+    try:
+        put(s.dir + "/w/.omp/config.yml", 'secrets:\n  enabled: "on"\n')
+        put(s.dir + "/h/.omp/agent/secrets.yml", f"- type: plain\n  content: {OWN[0]}\n")
+        put(s.dir + "/second/AGENTS.md", "Nothing.\n")
+        s.start(MODEL)
+        s.wait(envrc.scenarios.READY)
+        s.settle()
+        s.prompt(f"FIRST words are {' '.join(OWN)}")
+        check("a prompt with the user's own secrets is answered", s.until(lambda: "Answer one." in s.words(), 30) and not shown(), (shown(), s.text()))
+        s.settle()
+        check("the session leaves the project", s.enters("/move ../second", f"Moved to {s.dir}/second"), s.text())
+        s.prompt(f"SECOND words are {' '.join(OWN)}")
+        check("the user's own secrets stay hidden after it", s.until(lambda: "Answer two." in s.words(), 30) and not shown(), (shown(), s.text()))
+        s.settle()
+        s.leave()
+        s.start([*MODEL, "--cwd", "../second", "-c"])
+        s.until(lambda: "Answer two." in s.words(), 30)
+        s.settle()
+        s.prompt(f"THIRD words are {' '.join(OWN)}")
+        check("and in a new process", s.until(lambda: "Answer three." in s.words(), 30) and not shown(), (shown(), s.text()))
+        s.settle()
+        s.leave()
+    finally:
+        s.close()
+
+
 def printed(work, program):
     d = work + "/printed"
     r = replay.run(d, program, [replay.done], ["-p", *replay.M, "--add-dir", "../a", "--add-dir=../b", "--add-dir", "../none", "START"], {"a/AGENTS.md": "RULE-OF-A\n", "b/AGENTS.md": "RULE-OF-B\n"})
@@ -181,6 +214,7 @@ def main():
     printed(work, program)
     on_screen(work, program)
     hidden(work, program)
+    own(work, program)
     print(f"{len(envrc.failed)} failed" if envrc.failed else "all ok")
     raise SystemExit(1 if envrc.failed else 0)
 
