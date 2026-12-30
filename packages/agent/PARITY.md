@@ -27,6 +27,10 @@ Ports the types and the agent loop of upstream `packages/agent` (`@oh-my-pi/pi-a
 | after leaked Harmony text in the answer to steering, the run ends without another try, because nothing else is pending | the request is made again |
 | settings with a setter each | `AgentSettings`, set as a whole |
 
+## Later than 19.8.11
+
+- **Tools are offered as text only when `text_tool_calls` is `true`** (`7d1befff3`): a dialect of the model or of the settings counts for nothing otherwise, and a model that takes no tools in any other way gets none. `Agent.withholds_tools` says so to the host. `AgentHost.text_tool_calls` is asked before each request.
+
 ## Missing
 
 - The proxy (`proxy.ts`), because in upstream only its own tests and a benchmark use it, and `Agent.tokenizer`. `omb_compaction` has compaction, handoff, the tokenizer and output budgets.

@@ -57,6 +57,8 @@ Some models write tool calls and reasoning into their text, each in its own dial
 | keep reasoning apart that comes in several fields | `StreamingReasoning` |
 | show examples of a tool | `render_tool_examples` |
 
+A call that a host failed to take out runs only when the request says so (`StreamOptions.text_tool_calls`). Otherwise the model hears that nothing ran.
+
 What the model is shown may itself have such markup in it, for example when it reads this file. `defuse_request` breaks it with an invisible character. `AssistantMessageEventStream.restore_calls` takes the character out of the calls again, before a tool sees them, and `restore_reply_text` out of the text.
 
 `read_inband_stream`, `heal_leaked_thinking` and `decode_glyph_stream` read one stream and write another. Run the provider in a task beside them, with a stream from `AssistantMessageEventStream.inside`.

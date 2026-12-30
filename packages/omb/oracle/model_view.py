@@ -23,7 +23,7 @@ PROJECT = {
 
 SETTINGS = {
     "workspace tree": "includeWorkspaceTree: true\n", "no model": "includeModelInPrompt: false\n", "inline tools": "inlineToolDescriptors: \"on\"\n",
-    "tools as text": "tools:\n  format: glm\n", "tools as text turned off": "tools:\n  format: glm\n  textToolCalls: false\n",
+    "tools as text": "tools:\n  format: glm\n  textToolCalls: true\n", "tools as text turned off": "tools:\n  format: glm\n  textToolCalls: false\n",
 }
 
 

@@ -60,6 +60,7 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 ## Different results
 
+- **A call that a model writes as text runs only when `StreamOptions.text_tool_calls` is `true`** (omp since `7d1befff3`, after 19.8.11). Without a word it does not run, and the model gets a failed call for it, with the words of that later version. 19.8.11 runs it unless the option is `false`. The failed call keeps the arguments, where 19.8.11 keeps the markup. The later version's check whether a call has its `i` (`textCallLacksIntent`) is not here.
 - `pass_on_watched` takes an event that has come before its limit ran out, however late it is read; upstream may still give up. When the caller stops a request, the message keeps what was written: omb's agent loop reads the same message, where upstream's has the text from earlier events and the stream's own result is empty.
 - A schema, or arguments, whose members have names such as `"0"` keep them in the order in which they were written, where JavaScript lists them first. `JsonObject` lists them as JavaScript does.
 - An item that a model skips in a flattened list (`a[1].b` without `a[0]`) becomes `null`; upstream leaves a hole.

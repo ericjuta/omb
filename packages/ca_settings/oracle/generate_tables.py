@@ -113,10 +113,15 @@ def table_row(row):
 def main():
     # The settings that only omb has come after upstream's, whose keys keep their numbers.
     rows = json.load(open("fixtures/settings.json")) + json.load(open("oracle/own_settings.json"))
-    # Values that omb has in another way than omp say so.
+    # Values that omb has in another way than omp say so, and so does a setting (`setting`), whose default may differ too.
     own_words = json.load(open("oracle/own_words.json"))
     for row in rows:
         words = own_words.pop(row["id"], {})
+        own = words.pop("setting", {})
+        row["default"] = own.pop("default", row.get("default"))
+        assert set(own) <= {"label", "description"}, own
+        if own:
+            row["ui"].update(own)
         for o in row["ui"]["options"] if words else []:
             o["description"] = words.pop(o["value"], o.get("description"))
         assert not words, (row["id"], words)
