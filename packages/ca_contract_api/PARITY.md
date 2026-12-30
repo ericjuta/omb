@@ -87,7 +87,7 @@ This package has the order's frame and the queue. The gates themselves are `ca_b
 - **`fuzzy`:** nothing is cached between calls. Keep the `FuzzyText`s of a list that is searched again. `fuzzy_hits` gives byte ranges in the label, upstream gives UTF-16 offsets in its lower-case form.
 - **Completion:** a command inside a draft is not a function to run but an `InlineAction` with the command's name and argument. `CommandCompletions` answers for all commands.
 - **Forced tools:** what becomes of a choice that did not run is data, given with the choice. `resolve` and `reject` return what upstream tells its callbacks.
-- **`cache_warmer`:** a plain struct without a timer. Upstream's keepalive of an entry (`keptAliveUntil`) is left out; it exists only for the Claude subscription, which omb refuses.
+- **`cache_warmer`:** a plain struct without a timer. Upstream's keepalive of an entry (`keptAliveUntil`) is left out; it exists only for a Claude subscription's prompt-cache keepalive, whose touch loop has no host here yet.
 - **`raw_sse`:** a text cut inside an emoji ends in U+FFFD, where JavaScript keeps half of the character. A shortened tool schema can therefore differ by a few characters.
 - **`eval_format`:** output over 256 MiB leaves the source as it is. Object literals nested deeper than about 570 levels keep their layout.
 - **`jtd`, `mcp_wire`, `lsp_wire`:** a server's list keeps its entries as JSON. `read()` gives the good ones and counts the bad ones, where upstream believes the declared type. `tools: true` as a capability counts as no tools. An LSP request with `id: null` is read as a notification.

@@ -266,7 +266,7 @@ def check(what, ok, seen=""):
 
 
 CODEX = "openai-codex/gpt-5.6-luna"
-CLAUDE = {"access": "claude-made-up-access", "refresh": "claude-made-up-refresh", "expires": 9000000000000, "accountId": "acc-claude"}
+CLAUDE = {"access": "sk-ant-oat01-claude-made-up-access", "refresh": "claude-made-up-refresh", "expires": 9000000000000, "accountId": "acc-claude"}
 SAY = ["-p", "--no-session", "--no-tools"]
 
 
@@ -310,14 +310,16 @@ def claude():
     h = Home("claude")
     h.add_login("anthropic", CLAUDE, "account:acc-claude")
     got = h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi")
-    check("the login of a Claude subscription is refused by name", got[0] == 2 and "omb does not use the login of a Claude subscription" in got[2], got)
-    got = h.run(*SAY, "hi")
-    check("and named when it is the only one", got[0] != 0 and "omb does not use the login of a Claude subscription" in got[2], got)
-    got = h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="claude-made-up-access")
-    check("also from a variable", got[0] == 2, got)
-    h.add_codex(int(time.time() * 1000) + 3600_000)
-    h.run(*SAY, "--model", CODEX, "hi")
-    check("no request goes to Anthropic, and none has its token", h.world.count("api.anthropic.com") == 0 and "claude-made-up" not in json.dumps(h.world.log), [r["host"] for r in h.world.log])
+    sent = [r for r in h.world.log if r["host"] == "api.anthropic.com"]
+    check("the login of a Claude subscription goes in Claude Code's shape", len(sent) == 1
+          and sent[0]["headers"].get("authorization") == f"Bearer {CLAUDE['access']}"
+          and sent[0]["headers"].get("user-agent", "").startswith("claude-cli/") and sent[0]["headers"].get("x-app") == "cli"
+          and "x-api-key" not in sent[0]["headers"] and "oauth-2025-04-20" in sent[0]["headers"].get("anthropic-beta", ""), sent)
+    check("with the billing header and the identity text", len(sent) == 1 and "x-anthropic-billing-header:" in sent[0]["body"]
+          and "You are Claude Code, Anthropic's official CLI for Claude." in sent[0]["body"], sent[0]["body"][:300] if sent else "")
+    got = h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="sk-ant-oat01-from-a-variable")
+    sent = [r for r in h.world.log if r["host"] == "api.anthropic.com"]
+    check("and from a variable", len(sent) == 2 and sent[1]["headers"].get("authorization") == "Bearer " + "sk-ant-oat01-from-a-variable", sent)
     check("the login stays as it is", json.loads(h.sql("SELECT data FROM auth_credentials WHERE provider = 'anthropic' AND disabled_cause IS NULL")[0][0]) == CLAUDE)
 
 
@@ -580,12 +582,12 @@ def paste():
     got = h.run("login", KEY, input="")
     check("also in the place of the provider", got[0] == 1 and KEY not in got[1] + got[2] and "Unknown provider" in got[2], got)
     got = h.run("login", "anthropic", input="y\n")
-    check("a Claude subscription is refused", got[0] == 1 and "does not sign in with a Claude subscription" in got[2] and not h.world.log, got)
+    check("a Claude subscription signs in at Anthropic's own address", got[0] == 1 and "claude.ai/oauth/authorize" in got[1] + got[2] and not h.world.log, got)
 
     listed = h.run("login", input="")[1]
     number = re.search(r"(\d+)\. [^\n]*\(deepseek\)", listed).group(1)
     got = h.run("login", input=number + "\ny\n" + KEY + "\n")
-    check("a provider is chosen from the list", got[0] == 0 and len(keys(h, "deepseek")) == 1 and "(openrouter)" in listed and "(anthropic)" not in listed, got)
+    check("a provider is chosen from the list", got[0] == 0 and len(keys(h, "deepseek")) == 1 and "(openrouter)" in listed and "(anthropic)" in listed, got)
     for name, key in [("Escape", "\x1b"), ("Ctrl-C", "\x03")]:
         before = keys(h, "deepseek")
         t = Terminal(h, "login", "deepseek")

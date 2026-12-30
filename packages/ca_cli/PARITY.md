@@ -8,7 +8,6 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
 - Sound and films as `@file` (status 1). A picture on stdin too; omp makes a text of its bytes. A picture as `@file` goes along as in omp, but up to 20 MB, as on the screen (omp: 25 MB), and a broken one is an error, because every later request of the session would fail.
 - A file that is no text, no picture and no document as `@file` (status 1). omp puts its bytes into the prompt as text. Documents (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.epub`) become text as in omp; one that cannot be read is named on stderr too.
-- The login of a Claude subscription, also when omp has stored one: only Anthropic's own programs may use it. No request carries it, and it stays in `agent.db`. Every other login that omp has stored works.
 - An auth broker (`auth.broker.url`).
 - Extensions and hooks that use something omb does not have yet (`packages/ca_exthost/PARITY.md`), with status 1, the file and what it uses. `--no-extension <name or path>` leaves one out and says so on stderr; omb does not start when that fits none or several. `--no-extensions` leaves out all of them, and so does `--no-tools`, as in omp, with a line for each. omp has only the latter; its setting `disabledExtensions` works in omb too, but omp obeys the same file.
 - A command of an extension goes to the model as text, where omp runs it, in a prompt of `-p`, in the first prompt on the command line, and when you send it before omb has read the list of commands.
@@ -71,7 +70,7 @@ What omb does with the settings about accounts:
 | `auth.encrypt: true` without a usable keyring | omp stores logins as plain text; omb stops |
 | `auth.broker.url` | refused; omb does not use the logins of this machine instead |
 
-`omb login [provider]` offers every login of omp but the two of Claude subscriptions. Differences from `omp login`:
+`omb login [provider]` offers every login of omp, Claude subscriptions included. Differences from `omp login`:
 
 - It says first which program the provider will take it for (`PROGRAMS` in `login_command.blood`), and asks whether to go on. omb uses the client ids of omp, some of which belong to programs of the vendors.
 - What the user types as a key or a code is not shown. No error repeats what was typed.

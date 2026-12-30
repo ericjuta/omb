@@ -4,7 +4,7 @@ oh-my-pi in Blood. So far it answers prompts with `-p`, as text or as JSON lines
 
 `task` starts agents, which work beside the session and have no more rights than it. A command of `bash` that takes longer than a minute goes on in the background. `-p` waits for agents and for such commands; `async.printWake: false` turns that off. When omb ends, all of them end; what a command itself has left running with `&` goes on.
 
-Keys come from the command line, `models.yml`, the environment, or the logins that omp has stored in `agent.db`. `omb login` signs in to a provider and stores the login there. omb neither makes nor uses the login of a Claude subscription.
+Keys come from the command line, `models.yml`, the environment, or the logins that omp has stored in `agent.db`. `omb login` signs in to a provider and stores the login there. A Claude subscription signs in the same way and is used in Claude Code's request shape.
 
 ## Build
 
@@ -78,7 +78,7 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 
 `oracle/replay.py` runs both programs against a scripted model on 127.0.0.1 and prints every difference in the output, the requests and the session file. Its first lines say how to use it.
 
-`oracle/logins.py` gives omb made-up logins and servers on this machine. It checks which requests carry a login, that two processes renew one only once, that the login of a Claude subscription is never sent, that settings about accounts hold, and that `omb login` keeps keys to itself:
+`oracle/logins.py` gives omb made-up logins and servers on this machine. It checks which requests carry a login, that two processes renew one only once, that settings about accounts hold, and that `omb login` keeps keys to itself:
 
 ```sh
 python3 packages/omb/oracle/logins.py <empty scratch directory> <omb program>
