@@ -85,7 +85,7 @@ The session's `AgentHost` is not asked for what the agent knows itself: the mode
 
 ## Pausing
 
-`PauseGate` holds every run before its next request and before the next tool starts; what runs already goes on to its end. `pause()` returns at once. A run rests only when the host hears `on_pause_change(true)`, so show "paused" from then on.
+`PauseGate` holds every run before its next request and before the next tool starts; what runs already goes on to its end. `pause()` returns at once. A run rests only when the host hears `on_pause_change(true)`, so show "paused" from then on. `resting()` counts the runs that do.
 
 A tool that the host lets start early (`AgentHost.authorize_launch`) starts while a response still arrives, and the loop doesn't look at the gate there, as upstream doesn't. A host that shows "paused" must refuse in `authorize_launch` while `PauseGate.is_paused()`. The call then runs later like any other.
 
