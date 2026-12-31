@@ -36,7 +36,7 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 
 Later than 19.8.11:
 
-- In the body of an `apply_patch`, every row that begins with a blank, `+` or `-` is content (`8edad2109`, `6d1a4ec08`), also when it reads `--- x` or `+++ x`, as rows of Markdown, Lua or SQL do. 19.8.11 takes such rows for file headers and drops them without a word.
+- In the body of an `apply_patch`, every row that begins with a blank, `+` or `-` is content (`8edad2109`, `6d1a4ec08`), also when it reads `--- x` or `+++ x`, as rows of Markdown, Lua or SQL do. 19.8.11 takes such rows for file headers and drops them without a word. The one exception is the file header of a git diff before the first hunk (`3dfdf34f`, `1d8c7027`, `febfe80f`, and from `15fdb1a1` that a bare `@@` may follow when the header names the file).
 - The rows that a hunk leaves unchanged keep every byte they have in the file, however loosely they matched, in the modes `apply_patch` and `patch` (`aa565d9c`, `d19c7613`). 19.8.11 can write the patch's spelling in their place, or another line. One gap stays, as upstream: when `patch` finds a hunk only after it has collapsed repeated rows, the ones left are adapted as before.
 - The description of the mode `sloppy` says that files in another repository need their own call (`912419108`); `omb_ca_files` refuses the others.
 - When a find of several lines misses, the suggested retry corrects each of its lines, or there is none (`a68762c1`, `17edf827`). 19.8.11 puts the one closest line in place of all of them, so the retry loses or repeats the others. One case goes beyond upstream: a blank first row of the find never takes in the text of the line above it.
