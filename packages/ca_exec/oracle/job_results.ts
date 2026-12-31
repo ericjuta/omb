@@ -99,6 +99,20 @@ for (let i = 0; i < 40; i++) {
 	const services = dice.below(2) === 0;
 	say("leftover", [processes, services], prompt.render(leftoverPrompt, { count: processes.length, plural: processes.length !== 1, servicesEnabled: services, processes: processes.map(p => ({ ...p, kind: p.nohup ? "nohup" : "&", age: formatDuration(NOW - p.startedAt) })) }));
 }
+// What a kill reports: jobs that it ended, jobs that outlive it, and agents that were left after their job.
+for (let i = 0; i < 150; i++) {
+	const ids = ["Scout", "Beta-2", "build-1"].slice(0, 1 + dice.below(3));
+	const rows = ids.map(job) as Row[];
+	const state = [some(ids), some(ids), some(ids)] as const;
+	const m = manager(rows, ...state);
+	const cancelled = [...ids, "gone"].filter(() => dice.below(4) > 0).map(id => (dice.below(3) ? { id, status: "cancelled", message: `Cancelled background job ${id}.` } : { id, status: "already_completed", message: `Background job ${id} is already completed.` }));
+	const options = { killedJobs: ids.filter(() => dice.below(3) > 0), ...often("settledAtEntry", () => some(ids)), ...maybe("startedAtMs", () => NOW - 2000) } as { killedJobs: string[]; settledAtEntry?: string[]; startedAtMs?: number };
+	const result = control.buildJobResult({ asyncJobManager: m, getAgentId: () => "Main" } as never, m, "cancel", [...rows, ...rows.slice(0, 1)].map(live), cancelled as never, [], {
+		killedJobs: new Set(options.killedJobs), ...(options.settledAtEntry ? { settledAtEntry: new Set(options.settledAtEntry) } : {}), startedAtMs: options.startedAtMs,
+	});
+	const before = manager(rows, ...state);
+	say("result", [rows, state, "cancel", cancelled, [], options], [control.undeliveredJobs(before, undefined).map(j => j.id), [...control.settledJobIds(before, undefined)], result]);
+}
 await Bun.write(path.join(process.argv[2]!, "job_results.txt"), `${lines.join("\n")}\n`);
 console.log(`job_results.txt: ${lines.length} calls`);
 process.exit(0);
