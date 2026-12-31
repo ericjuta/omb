@@ -1,11 +1,13 @@
 # Parity with upstream `packages/coding-agent`, slice C2
 
+The settings and their checks are those of omp 19.9.1. Its sources could not be run here, so the changed rows of `fixtures/settings.json`, `fixtures/checks.jsonl` and `fixtures/migrations.jsonl` were worked out from them and not recorded; every other fixture was recorded from 19.8.11.
+
 ## What is here
 
 | Upstream | Here | Checked by |
 |---|---|---|
 | all `*/settings.ts`, `config/all-settings.ts`, `config/registry.ts` (definitions), `config/setup-version.ts`, `config/status-line-schema.ts`, `config/motion-presets.ts` | `tables/`, `keys`, `choices`, `cfg`, `setting` (generated) | `fixtures/settings.json`: each definition, default and choice |
-| checks and parsing in `registry.ts`, `config/account-pools.ts` (validation), `cache-retention.ts`, `compaction-threshold.ts`, `frame-rate.ts`, `spinner-interval.ts` | `checks`, `compaction_threshold` | `fixtures/checks.jsonl`: each setting with the same values and texts |
+| checks and parsing in `registry.ts`, `config/account-pools.ts` (validation), `agent-spotlight.ts`, `cache-retention.ts`, `compaction-threshold.ts`, `frame-rate.ts`, `spinner-interval.ts` | `checks`, `compaction_threshold` | `fixtures/checks.jsonl`: each setting with the same values and texts |
 | `config/settings.ts` | `instance`, `layers`, `store`, `load`, `save`, `migrations`, `kind_roles`, `theme_shade`, `project_source`, `config_overlays`, `yaml_file` | `fixtures/store.jsonl`: scenarios replayed step by step; `fixtures/migrations.jsonl`; `store_live_tests` |
 | `config/yaml-reconcile.ts` and the parts of the npm package `yaml` it uses | `yaml/` | `fixtures/yaml_edits.json` |
 | `utils/atomic-file.ts`, `utils/config-file-sources.ts`, `utils/model-patterns.ts` | `atomic_file`, `load`, `model_patterns` | the store's fixture, `fixtures/small.jsonl` |
@@ -27,7 +29,11 @@
 ## Behaviour that differs
 
 - **Settings of omb's own:** `lsp.projectServers` (`packages/ca_lsp/PARITY.md`), `tui.native` (`packages/ca_tui/PARITY.md`) and `bash.engine` (`packages/ca_exec/PARITY.md`). They count only when the user has set them, never from a project. omp ignores them.
-- **`tools.textToolCalls` is off by default** (omp since `7d1befff3`, after 19.8.11, where it is on). A call that a model writes as text does not run, and `tools.format` counts only when the setting is on, because every such form is text. That omp asks once for each model and remembers the answer in `tools.textToolCallModels`; omb has neither, and says how to turn the setting on.
+- **`features.yieldToAsk` is off by default**, where omp has `auto`: each look at how a turn ended is a request that nobody asked for.
+- **omp asks once for each model whether calls written as text may run**, and remembers it in `tools.textToolCallModels`. omb does not ask, and says how to turn `tools.textToolCalls` on.
+- **What was turned off stays off.** 19.9 took out `generate_image.enabled` and `speechgen.enabled`; `media.enabled`, on by default, has their place. A file that turned one of them off has `media.enabled: false` in omb, unless it sets that itself. The old keys stay in the file, the rest of it counts, and the program names them once a year for each file (`removed_settings.blood`). omp forgets the old keys without a word, and media is on.
+- **`OMP_UNTRUSTED_PROJECT=1`** leaves out the project's settings, prompts, agents and the files of `config_dirs`, and starts relative paths of `--config` in the agent directory, as in omp. Which readers of other packages ask for it is in their `PARITY.md`.
+- **The new order of `compaction.methodOrder`**, `handoff` before `snapcompact`, counts for whoever has not set one, as in omp. omp tells of a changed default only for `steeringTarget` (`config/default-changes.ts`), which omb does not use, so that notice is not here.
 - **A project cannot make tool calls out of text.** `tools.textToolCalls: true` and a form in `tools.format` count only from the user, because a call that the model repeats from a file could run. A project can turn both off. omp takes them from a project too.
 - **A project cannot take back what the user has turned off.** A project's `disabledProviders` and `disabledExtensions` are added to the user's. A setting counts as the project's only where the project's file gives it a value that the setting takes; otherwise the user's stays, and the log names a value that does not fit. In omp a project can replace the list and clear a setting, and a value that does not fit gives the default.
 - **A project cannot take away what the user hides from recordings.** Its `stream.redactPatterns` are added to the user's (`screen_redactions`); in omp they replace them.
@@ -69,7 +75,7 @@ Tests replayed from upstream's behaviour keep their name in `oracle/store.ts`. C
 | `config/compaction-threshold` | 11 | 6 | five about compaction itself and the model hub |
 | `config/keybindings`, `keybindings-widget-keymap`, `config/space-hold` | 22 | 22 | key events are given by id |
 | `config/provider-endpoint-type`, `inline-tool-descriptors-mode`, `discovery/pi-config-dir`, `config/config-file`, `config/settings-option-conditions`, `config-value-fd-inheritance`, `model-config-live-headers` | 17 | 17 | |
-| `config/settings-panel-clear` | 2 | 2 | without the window |
+| `config/settings-panel-clear` | 3 | 2 | without the window; the third, about an override of the session, is in `omb_ca_settings_view` |
 | `modes/components/settings-layout` | 4 | 3 | the rendered menu |
 | `config-cli-credentials` | 4 | 1 | the `config` command |
 | `prompt-templates` | 54 | 43 | the prompt of subagents, and slash commands, which use the same `render_arg_template` |

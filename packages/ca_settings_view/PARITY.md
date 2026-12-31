@@ -1,6 +1,6 @@
 # Parity of omb_ca_settings_view
 
-Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11. Fixtures were recorded with Bun 1.5.0.
+Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11, with the settings of 19.9.1. Fixtures were recorded from 19.8.11 with Bun 1.5.0.
 
 | Upstream | Here | Checked by |
 |---|---|---|
@@ -17,9 +17,10 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 
 - **Where a value comes from** stands before the description of a setting that is not at its default: the user's file, the project, `--config` or this session. omp only colors it. The fixtures are compared without these sentences.
 - **A setting that omb does not use yet** is dim and says so, and can be changed all the same, because omp reads the same file. The list is `packages/ca_settings/unused.blood`; `scripts/unused-settings` makes it from the code and fails when the two differ. When the user has made one stricter than the default, the program also says so at the start, once for each value.
-- **Settings that omb words or sets otherwise**, such as `tools.textToolCalls`, show omb's own label, description and default. They are listed in `packages/ca_settings/oracle/own_words.json`. The pictures are compared with upstream's recorded ones in their place (`as_upstream` in `screen_tests`), so another entry there needs nothing here.
+- **Settings that omb words or sets otherwise**, such as `tools.textToolCalls`, show omb's own label, description and default. They are listed in `packages/ca_settings/oracle/own_words.json`. The recorded pictures have the settings of 19.8.11: `fixtures/recorded_settings.json` says how those here differ from them, and `as_upstream` in `screen_tests` puts the old ones in their place. A new entry of `own_words.json`, or a setting that a later omp changes, needs a row there.
 - **The choices of `tui.resizeScrollback`** say in words of omb's own what is erased, also that the shell's output goes with it.
 - **Delete resets** the selected setting to its default. In a terminal omp can only clear texts.
+- **A change takes the place of what a flag or a command has set for the session**, as in omp. Resetting a rule for the agent, such as `session.maxCost`, leaves the session's: `--max-cost` still holds. In omp it goes too.
 - **After a change that does not count**, because the project or `--config` sets the same, the screen says so. omp shows the old value without a word.
 - **A rule that a file asks to loosen** is named (`omb_ca_settings/PARITY.md`, "A file cannot loosen the agent's rules").
 - **A change that is not in the file yet** says "This change is not in config.yml yet.", and "Saving…" while it is on its way. After a failure the first stays until a later save has written it. Bringing the file to disk can take seconds when the disk is busy. omp shows the new value at once and nothing else.
@@ -66,7 +67,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 | `modes/components/settings-selector-memory-refresh` | 6 | 6 | |
 | `modes/components/settings-multiselect` | 4 | 3 | one that clicks a section |
 | `modes/components/settings-layout` | 4 | 3, in `omb_ca_settings` | the menu of composer shapes, which the program supplies |
-| `config/settings-panel-clear` | 2 | 2 | the second, about a list of the project, with `contextFiles.extra` here |
+| `config/settings-panel-clear` | 3 | 3 | the one about a list of the project, with `contextFiles.extra` here |
 | `modes/components/settings-shape-preview` | 1 | 0 | the preview is missing |
 | `selector-controller-settings-single` | 9 | 0 | opening windows belongs to `omb_ca_tui` |
 | `modes/components/oauth-selector` | 8 | 5, in the recorded cases | three about `/logout` |

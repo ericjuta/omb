@@ -23,6 +23,8 @@ fn run(cwd: str) needs { omb_ca_settings.SettingsStore, std.tasks.Tasks } fails 
 
 ## Adding a setting
 
-Upstream's settings are generated, not typed in: `oracle/dump_settings.ts` lists them from upstream, and `oracle/generate_tables.py` writes `tables/`, `keys.blood`, `choices.blood` and `cfg.blood`. A check that one setting needs is in `checks.blood`. `oracle/keybindings.ts` does the same for the actions. Settings that only omb has are in `oracle/own_settings.json`; their descriptions say so.
+Upstream's settings are generated, not typed in: `oracle/dump_settings.ts` lists them from upstream, and `oracle/generate_tables.py` writes `tables/`, `keys.blood`, `choices.blood` and `cfg.blood`. A check that one setting needs is in `checks.blood`. `oracle/keybindings.ts` does the same for the actions. Settings that only omb has are in `oracle/own_settings.json`; their descriptions say so. What omb words or sets otherwise is in `oracle/own_words.json`.
+
+A setting that upstream takes out goes from the tables with it. When its successor could turn on what a user had turned off, `migrations.blood` carries the choice over, and `removed_settings.blood` names the old key once.
 
 Fixtures come from the other scripts in `oracle/`; each says at its top how to run it.

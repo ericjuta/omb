@@ -18,7 +18,7 @@ CHECKS = {
     "task.agentSoftRequestBudget": "SoftRequestBudgets", "task.agentServiceTierOverrides": "AgentServiceTiers",
     "task.agentCompactionThresholdOverrides": "AgentThresholds", "task.agentCacheRetentionOverrides": "AgentCacheRetention",
     "task.agentAccountPools": "AgentAccountPools", "task.agentMcp": "AgentMcp", "tools.restrictedFolders": "RestrictedFolders",
-    "toolInterceptor.rules": "InterceptorRules", "find.hitThreshold": "HitThreshold", "find.timeoutMs": "FindTimeout",
+    "task.agentSpotlightOverrides": "AgentSpotlight", "toolInterceptor.rules": "InterceptorRules", "find.hitThreshold": "HitThreshold", "find.timeoutMs": "FindTimeout",
     "wait.idleTimeout": "WaitTimeout", "live.endpoint": "LiveEndpoint", "live.idleStopMinutes": "IdleStop",
     "spotlight.experiment.holdout": "Share", "spotlight.experiment.scoreFree": "Share",
 }
