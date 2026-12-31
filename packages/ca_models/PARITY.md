@@ -60,7 +60,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
     but not a local server that omb looks for by itself.
 - When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
 
-- **An update keeps the frontmatter that a skill has.** `enabled`, `hide` and `disable-model-invocation` stay as in omp since `6ecd5bf21c` and `fca9eb8737` (19.9.1); 19.8.11 drops them, so a hidden or disabled skill comes back. All members that omb does not know stay too, with the same values; omp, also at 19.9.1, drops those. Comments and the way a value is spelled are not kept.
+- **An update keeps the frontmatter that a skill has.** `enabled`, `hide` and `disable-model-invocation` stay as in omp since `6ecd5bf21c` and `fca9eb8737` (19.9.1); 19.8.11 drops them, so a hidden or disabled skill comes back. All members that omb does not know stay too, with the same values; omp, also at 19.9.1, drops those. Comments of YAML and the way a value is spelled are not kept. When the frontmatter is no valid YAML, a member without a value, or with one that cannot be read for certain, is left out.
 - **A skill is never half written** (`managed_skills.blood`). omp empties `SKILL.md` and then writes it, so a full disk leaves nothing of the old one. omb writes a file beside it and puts that in its
   place. Changes of several omb processes wait for each other, and a new skill that cannot be written leaves no empty directory. It is the same for `learned.md`, except that a link of the user's there is followed, and refused when it leads nowhere.
 - On macOS managed skills and lessons require a filesystem that exposes held directories through `/.vol`.
