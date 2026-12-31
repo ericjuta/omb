@@ -1,0 +1,288 @@
+/// Copying sorted records into one buffer.
+namespace omb_bsort
+
+/// Hard ceiling on worker lanes (matches `std.tasks.par_for_chunks_mut`'s 64-worker cap).
+priv const ENG_MAX_WORKERS: u64 = 64
+
+/// Trailing scratch slack appended to `GatherSlot.buf` so branchless 32-byte wild copies
+/// for short and medium records never overrun the tile buffer (excluded from `slot.written`).
+priv const ENG_GATHER_SLOP: u64 = 128u64
+
+/// Cold non-overlapping fallback for `eng_copy_bytes` handling tiny (< 8 B) and long (> 64 B)
+/// records. Returns without copying on empty or out-of-range bounds.
+@cold
+@overflow(trap)
+priv fn eng_copy_bytes_slow(mut dst: [u8], pos: u64, src: [u8], off: u64, n: u64) {
+    if n == 0u64 || pos > dst.len() || n > dst.len() - pos || off > src.len() || n > src.len() - off {
+        return
+    }
+    let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src[off..off + n])
+}
+
+/// Always-inline non-overlapping copy of `n > 0` bytes for typical records (8..64 B),
+/// keeping `eng_gather_slot` and `eng_gather_rev_into` call-free with minimal register spills.
+@inline(always)
+@overflow(wrap)
+priv fn eng_copy_bytes(mut dst: [u8], pos: u64, src: [u8], off: u64, n: u64) {
+    if n >= 32u64 && n <= 64u64 {
+        let a: simd<u8, 32> = std.simd.u8x32.load(src, off)
+        let b: simd<u8, 32> = std.simd.u8x32.load(src, off + n - 32u64)
+        std.simd.u8x32.store(a, mut dst, pos)
+        std.simd.u8x32.store(b, mut dst, pos + n - 32u64)
+    } else if n >= 16u64 && n < 32u64 {
+        let a: simd<u8, 16> = std.simd.u8x16.load(src, off)
+        let b: simd<u8, 16> = std.simd.u8x16.load(src, off + n - 16u64)
+        std.simd.u8x16.store(a, mut dst, pos)
+        std.simd.u8x16.store(b, mut dst, pos + n - 16u64)
+    } else if n >= 8u64 && n < 16u64 {
+        let a: u64 = std.bytes.load_u64_le(src, off)
+        let b: u64 = std.bytes.load_u64_le(src, off + n - 8u64)
+        std.bytes.store_u64_le_slice(mut dst, pos, a)
+        std.bytes.store_u64_le_slice(mut dst, pos + n - 8u64, b)
+    } else {
+        eng_copy_bytes_slow(mut dst, pos, src, off, n)
+    }
+}
+
+/// Call-free inner gather loop for terminated records up to 128 bytes (including delimiter).
+/// Never passes `mut dst` to a callee, keeping `dst`'s pointer and length in registers with
+/// zero stack reloads per row. Returns `(next_index, next_pos)` at the first record that is
+/// longer than 128 bytes or too close to `data`/`dst` end.
+@overflow(wrap)
+priv fn eng_gather_fast(data: [u8], rows: [LineRec], mut dst: [u8], start_i: u64, start_pos: u64) -> (u64, u64) {
+    let row_n: u64 = rows.len()
+    let data_n: u64 = data.len()
+    let dst_n: u64 = dst.len()
+    if start_i >= row_n || start_pos > dst_n || data_n < 32u64 || dst_n < 32u64 {
+        return (start_i, start_pos)
+    }
+    let data_s32: u64 = data_n - 32u64
+    let dst_s32: u64 = dst_n - 32u64
+    let i: u64 = start_i
+    let pos: u64 = start_pos
+    while i < row_n {
+        let r: LineRec = rows[i]
+        let len: u64 = r.len.to_u64()
+        let off: u64 = r.off.to_u64()
+        let total: u64 = len + 1u64
+        if len < 31u64 {
+            if off > data_s32 || pos > dst_s32 { break }
+            let a: simd<u8, 32> = std.simd.u8x32.load(data, off)
+            std.simd.u8x32.store(a, mut dst, pos)
+            pos += total
+            i += 1u64
+        } else if len <= 63u64 {
+            if data_n < 64u64 || dst_n < 64u64 || off > data_n - 64u64 || pos > dst_n - 64u64 {
+                let extra: u64 = len - 31u64
+                let tail_off: u64 = off + extra
+                let tail_pos: u64 = pos + extra
+                if tail_off > data_s32 || pos > dst_s32 || tail_pos > dst_s32 { break }
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, off)
+                let b: simd<u8, 32> = std.simd.u8x32.load(data, tail_off)
+                std.simd.u8x32.store(a, mut dst, pos)
+                std.simd.u8x32.store(b, mut dst, tail_pos)
+            } else {
+                let extra: u64 = len - 31u64
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, off)
+                let b: simd<u8, 32> = std.simd.u8x32.load(data, off + extra)
+                std.simd.u8x32.store(a, mut dst, pos)
+                std.simd.u8x32.store(b, mut dst, pos + extra)
+            }
+            pos += total
+            i += 1u64
+        } else if len <= 127u64 {
+            let extra: u64 = len - 63u64
+            let tail_off: u64 = off + (len - 31u64)
+            let tail_pos: u64 = pos + (len - 31u64)
+            if off > data_s32 || tail_off > data_s32 || pos > dst_s32 || tail_pos > dst_s32 || tail_pos < pos { break }
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, off)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, off + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(data, off + extra)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(data, tail_off)
+            std.simd.u8x32.store(v0, mut dst, pos)
+            std.simd.u8x32.store(v1, mut dst, pos + 32u64)
+            std.simd.u8x32.store(v2, mut dst, pos + extra)
+            std.simd.u8x32.store(v3, mut dst, tail_pos)
+            pos += total
+            i += 1u64
+        } else if len <= 255u64 {
+            let tail: u64 = total - 128u64
+            let tail_off: u64 = off + tail
+            let tail_pos: u64 = pos + tail
+            if data_n < 128u64 || dst_n < 128u64 || off > data_n - 128u64 || tail_off > data_n - 128u64 || pos > dst_n - 128u64 || tail_pos > dst_n - 128u64 || tail_pos < pos { break }
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, off)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, off + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(data, off + 64u64)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(data, off + 96u64)
+            let t0: simd<u8, 32> = std.simd.u8x32.load(data, tail_off)
+            let t1: simd<u8, 32> = std.simd.u8x32.load(data, tail_off + 32u64)
+            let t2: simd<u8, 32> = std.simd.u8x32.load(data, tail_off + 64u64)
+            let t3: simd<u8, 32> = std.simd.u8x32.load(data, tail_off + 96u64)
+            std.simd.u8x32.store(v0, mut dst, pos)
+            std.simd.u8x32.store(v1, mut dst, pos + 32u64)
+            std.simd.u8x32.store(v2, mut dst, pos + 64u64)
+            std.simd.u8x32.store(v3, mut dst, pos + 96u64)
+            std.simd.u8x32.store(t0, mut dst, tail_pos)
+            std.simd.u8x32.store(t1, mut dst, tail_pos + 32u64)
+            std.simd.u8x32.store(t2, mut dst, tail_pos + 64u64)
+            std.simd.u8x32.store(t3, mut dst, tail_pos + 96u64)
+            pos += total
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    (i, pos)
+}
+
+/// Call-free reverse gather across 64-byte SIMD blocks for records up to 64 bytes
+/// (including delimiter). Stops at the first block containing a record outside the fast
+/// path and returns `(blk, remaining_mask, end, pos)` so the caller drains that block safely.
+@overflow(wrap)
+priv fn eng_gather_rev_fast(data: [u8], lo: u64, at_in: u64, end_in: u64, delim: u8, mut dst: [u8], pos_in: u64) -> (u64, u64, u64, u64) {
+    let data_n: u64 = data.len()
+    let dst_n: u64 = dst.len()
+    if lo > at_in || at_in > data_n || end_in >= data_n || at_in > end_in || data_n < 64u64 || dst_n < 32u64 || pos_in > dst_n {
+        return (at_in, 0u64, end_in, pos_in)
+    }
+    let data_s32: u64 = data_n - 32u64
+    let dst_s32: u64 = dst_n - 32u64
+    let at: u64 = at_in
+    let end: u64 = end_in
+    let pos: u64 = pos_in
+    while at - lo >= 64u64 {
+        let blk: u64 = at - 64u64
+        let v0: simd<u8, 32> = std.simd.u8x32.load(data, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(data, blk + 32u64)
+        let m: u64 = (v0 == delim).bitmask().to_u64() | ((v1 == delim).bitmask().to_u64() << 32u64)
+        while m != 0u64 {
+            let bit: u64 = 63u64 - m.leading_zeros()
+            let d: u64 = blk + bit
+            let start: u64 = d + 1u64
+            let total: u64 = end - start + 1u64
+            if total == 0u64 || total > 64u64 {
+                return (blk, m, end, pos)
+            }
+            if dst_n >= 64u64 && start <= data_n - 64u64 && pos <= dst_n - 64u64 {
+                let extra: u64 = if total >= 32u64 { total - 32u64 } else { 0u64 }
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, start)
+                let b: simd<u8, 32> = std.simd.u8x32.load(data, start + extra)
+                std.simd.u8x32.store(a, mut dst, pos)
+                std.simd.u8x32.store(b, mut dst, pos + extra)
+            } else if total < 32u64 && start <= data_s32 && pos <= dst_s32 {
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, start)
+                std.simd.u8x32.store(a, mut dst, pos)
+            } else {
+                return (blk, m, end, pos)
+            }
+            pos += total
+            end = d
+            m ^= 1u64 << bit
+        }
+        at = blk
+    }
+    (at, 0u64, end, pos)
+}
+
+@overflow(wrap)
+priv fn eng_gather_rev_into(data: [u8], lo: u64, hi: u64, delim: u8, mut dst: [u8]) -> u64 {
+    if lo >= hi { return 0u64 }
+    let pos: u64 = 0u64
+    let end: u64 = hi - 1u64
+    if data[end] != delim {
+        let start = rdx_prev_line_start(data, lo, hi, delim)
+        let len = hi - start
+        if len > 0u64 {
+            eng_copy_bytes(mut dst, pos, data, start, len)
+            pos += len
+        }
+        dst[pos] = delim
+        pos += 1u64
+        if start <= lo { return pos }
+        end = start - 1u64
+    }
+    // `end` is the index of the delimiter terminating the record currently waiting to be emitted.
+    let at: u64 = end
+    while at - lo >= 64u64 {
+        let (nat, rem_m, nend, npos): (u64, u64, u64, u64) = eng_gather_rev_fast(data, lo, at, end, delim, mut dst, pos)
+        at = nat
+        end = nend
+        pos = npos
+        if rem_m == 0u64 { break }
+        let m: u64 = rem_m
+        while m != 0u64 {
+            let bit: u64 = 63u64 - m.leading_zeros()
+            let d: u64 = at + bit
+            let start: u64 = d + 1u64
+            let total: u64 = end - start + 1u64
+            eng_copy_bytes(mut dst, pos, data, start, total)
+            pos += total
+            end = d
+            m ^= 1u64 << bit
+        }
+    }
+    while at > lo {
+        at -= 1u64
+        if data[at] == delim {
+            let start: u64 = at + 1u64
+            let total: u64 = end - start + 1u64
+            eng_copy_bytes(mut dst, pos, data, start, total)
+            pos += total
+            end = at
+        }
+    }
+    let total: u64 = end - lo + 1u64
+    eng_copy_bytes(mut dst, pos, data, lo, total)
+    pos + total
+}
+
+/// Single-pass 1T tile gather: fills up to `tile_cap` bytes (or up to `tile_cap + 32` when the
+/// fast path copies a trailing `<= 255` B record; `dst` must carry `ENG_GATHER_SLOP` trailing
+/// scratch bytes) directly from `rows[start_at..]` without a prior `eng_tile_end` scan.
+/// Returns `(next_at, written)`, or `(start_at, 0)` if `rows[start_at]` alone does not fit.
+@overflow(wrap)
+priv fn eng_gather_fill_1t(data: [u8], rows: [LineRec], start_at: u64, delim: u8, tile_cap: u64, mut dst: [u8]) -> (u64, u64) {
+    let row_n: u64 = rows.len()
+    let data_n: u64 = data.len()
+    let dst_n: u64 = dst.len()
+    if start_at >= row_n || tile_cap == 0u64 || tile_cap > dst_n || dst_n - tile_cap < ENG_GATHER_SLOP {
+        return (start_at, 0u64)
+    }
+    let i: u64 = start_at
+    let pos: u64 = 0u64
+    let safe_lim: u64 = tile_cap + 32u64
+    while i < row_n {
+        if rows[i].len <= 255u32 {
+            let (ni, np): (u64, u64) = eng_gather_fast(data, rows, mut dst[0u64..safe_lim], i, pos)
+            i = ni
+            pos = np
+            if i >= row_n { break }
+        }
+        let r: LineRec = rows[i]
+        let off: u64 = r.off.to_u64()
+        let len: u64 = r.len.to_u64()
+        if off > data_n || len > data_n - off || pos >= tile_cap || len >= tile_cap - pos { break }
+        let end: u64 = off + len
+        if end < data_n {
+            let total: u64 = len + 1u64
+            eng_copy_bytes(mut dst, pos, data, off, total)
+            pos += total
+        } else {
+            if len > 0u64 {
+                eng_copy_bytes(mut dst, pos, data, off, len)
+                pos += len
+            }
+            dst[pos] = delim
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    (i, pos)
+}
+
+@inline
+priv fn eng_plain_disorder(prev: [u8], line: [u8], reverse: bool, unique: bool) -> bool {
+    let ord = cmp_bytes_fast(prev, line)
+    if ord is std.Ordering.Equal { return unique }
+    if reverse { ord is std.Ordering.Less } else { ord is std.Ordering.Greater }
+}
