@@ -22,6 +22,7 @@ Copied, though GNU's sed does otherwise: once any range has ended, every `c` wri
 - `for (key in array)` goes through the keys in the order they were added. In omp the order is that of a hash table; neither is promised by `awk`.
 - A program nested deeper than 400 is refused with "program is nested too deeply". omp overflows its stack and dies.
 - The last digits of `sin`, `cos`, `atan2`, `exp`, `log` and `^` come from Blood's library and may differ from omp's with more than 12 digits.
+- A `/` in a list such as `/[/]/` belongs to the regex, as in gawk and in omp since `353ea35a88` (19.8.13). 19.8.11 ends the regex there. The recorded answer to `/[/` has been changed by hand for it: the message of the later version.
 - The command of `command | getline` gets its standard output directly. omp passes the pipe as standard input and puts a line in front of the command that moves it.
 
 ## Tests
