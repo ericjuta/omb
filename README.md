@@ -23,7 +23,7 @@ A model can come from:
 
 - a provider with an API key, from its usual variable (such as `ANTHROPIC_API_KEY`), from `models.yml` or stored by `omb login`
 - a server of your own that speaks a provider's protocol, such as codex-lb, entered in `models.yml`; `packages/omb/README.md` has an example
-- the other logins that omp has stored, except those of Claude subscriptions
+- a login, such as that of a Claude or ChatGPT subscription: `omb login` signs in, and omb also uses the logins that omp has stored
 
 In the interactive mode tools run without a question, as in omp. `--approval-mode always-ask` makes omb ask first. Before omb starts an MCP server or an extension that a project's own files name, it asks you on the screen; with `-p` it leaves out the servers that you have not allowed. It also asks once for each project before it starts language servers, because they run code of the project; `lsp.projectServers: own` in your own settings starts those that you have installed unasked. Other settings of the project it follows without asking. **Use this version only in projects you trust.**
 
@@ -31,7 +31,6 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 - Parts of what extensions and hooks can use ([packages/ca_exthost/PARITY.md](packages/ca_exthost/PARITY.md) lists them), and custom tools and commands in TypeScript or JavaScript that are not part of an extension.
 - The tools `debug`, `github` and others, and parts of `eval` ([packages/ca_eval/PARITY.md](packages/ca_eval/PARITY.md)). omb has `read`, `write`, `edit`, `grep`, `glob`, `find` when a judge model is available, `ast_grep`, `ast_edit`, `bash`, `eval` with Python and JavaScript, `web_search`, `lsp`, `task`, `wait`, `todo`, `ask`, the tools of MCP servers, and with their settings `checkpoint` and `rewind` (`checkpoint.enabled`), `context_notes` and `new_context` (`compaction.experimentalContextManagement`), `manage_skill` and `learn` (`autolearn.enabled`), `recall`, `retain`, `reflect` and `memory_edit` (`memory.backend: mnemopi`).
-- The login of a Claude subscription. omb neither makes nor uses one, because only Anthropic's own programs may.
 - Many of omp's commands and flags, and the modes `rpc` and `acp`. omb names what it lacks when you use it.
 - For an unsupported command such as `omb bench`, omb stops rather than sending the command as a prompt.
 
@@ -43,22 +42,12 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 `omb toks README.md` compares token counts by encoding. `omb toks --json "hello world"` counts literal text unless it names a file. Estimates are marked separately. Neither command needs a login or starts a session.
 
-
 ## Keys, logins and saved resets
 
 - `omb secrets add NAME` asks for a secret and hides what you type. `omb secrets` lists the names.
 - `omb token PROVIDER | program` gives a key or a token to a program. `omb auth export > FILE` and `omb auth import FILE` take your keys and logins to another machine, and `omb auth key` shows the key that encrypts them. On a terminal, `token`, `auth export` and `auth key` print only with `--reveal`. A token of a Claude subscription is never given out.
 - `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
-- `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one after a question. A spent reset is gone.
-
-None of these commands runs in the shell of an agent or in its `eval` cells.
-
-## Keys, logins and saved resets
-
-- `omb secrets add NAME` asks for a secret and hides what you type. `omb secrets` lists the names.
-- `omb token PROVIDER | program` gives a key or a token to a program. `omb auth export > FILE` and `omb auth import FILE` take your keys and logins to another machine, and `omb auth key` shows the key that encrypts them. On a terminal, `token`, `auth export` and `auth key` print only with `--reveal`. A token of a Claude subscription is never given out.
-- `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
-- `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one after a question. A spent reset is gone.
+- `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one. It asks first, because a spent reset is gone; in a script `--yes` with the full name answers for you.
 
 None of these commands runs in the shell of an agent or in its `eval` cells.
 
