@@ -71,6 +71,7 @@ pub fn run_whoami(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 
 - Once the utility is cancelled or its reader has gone, its messages are dropped and its status is settled for it. Do not handle either case.
 - A trap in a utility ends all of omb, the session with it. Take every index, slice, conversion and sum that depends on an operand, a variable or a file as reachable: check the range first, and use saturating or checked arithmetic. Test each utility with broken input: empty operands, bytes that are not UTF-8, numbers at and beyond their limits, files cut short.
 - A loop that neither reads nor calls `flush_output` asks `host.is_cancelled()`.
+- A utility that writes while it reads says so: `Input.open(..)?.feeding(out)`, or `feed(out)` on `Input` and `Lines`, for every input it reads meanwhile. Then its lines go out together before the next read. Before it waits for anything else, it calls `out.catch_up()` or `out.flush()`. One that never waits calls `out.collect()` at its start. Without any of this each line is a write of its own, which is always right and slow. `testing.Ran.writes` counts the writes, and `testing.converse` proves that nobody waits in vain.
 - `OpenFile`, `StreamWriter`, `Stdin`, `Input` and `ShellPaths` are handles: `share` for a worker task, `release` for each. The compiler insists.
 
 ## Programs a utility starts itself
