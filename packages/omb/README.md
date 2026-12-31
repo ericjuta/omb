@@ -150,6 +150,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/handoff.py <empty scratch directory> <omb program>` makes the conversation smaller with `/handoff`, `/handoff --local` and `/compact <method>` on a terminal of its own, and looks at what the model gets afterwards.
 
+`oracle/typed_ahead.py <empty scratch directory> <omb program>` types a second message at many moments while a program of `bash` with `pty: true` opens and ends. Each must reach the model, or the screen must say that keys were not taken. A password that is typed beyond the end of its program may be nowhere.
+
 `oracle/own_words.py <empty scratch directory> <omb program>` checks that words of a file name no files.
 
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
