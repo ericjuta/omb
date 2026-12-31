@@ -312,7 +312,8 @@ def turned_off(d):
 def no_daemon_possible(d):
     replay.fresh(d, files())
     # The daemon refuses a directory that others may enter, so none can start.
-    os.makedirs(d + "/open", mode=0o755)
+    os.makedirs(d + "/open")
+    os.chmod(d + "/open", 0o755)
     a = Session(d, "a", {"OMB_DAEMON_DIR": d + "/open"})
     until(a.waits, 60)
     check("no daemon: the session has the server", not daemons(d) and [parent(p) for p in servers(d)] == [a.omb.pid], processes(d))
