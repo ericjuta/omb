@@ -36,6 +36,11 @@ Upstream loses work in these cases, or fails.
 - **Patches** that touch a `.git` directory are refused, as git does.
 - **`worktree_remove`** removes only what is registered at that path in this repository, with `force` too. It refuses the main worktree, directories inside a worktree, copied and moved worktrees, worktrees of other repositories, submodules and symbolic links, in git's words where git has any. Upstream deletes them, and with a copy also the registration of the original. git itself follows a link. A failed `worktree_add` cleans up after itself.
 - **`clone_repository`** that fails leaves a target alone that held files before. Upstream deletes it.
+- **Pinned clones** are those of 19.9.x, ahead of the pin: upstream `c520410e` takes a full commit id only and compares HEAD with it, because `git checkout <id>` prefers a branch of that name. Here the files of the tip are not written first either.
+- **What may be cloned** is narrower than upstream, which gives git any address and all variables:
+  - Only `https`, `ssh` and `git@host:path` count, also after a redirect or an `insteadOf` of the user's settings. An address with a password, a token or a query is refused.
+  - `GIT_*` variables from outside are left out, because a project can set them in the shell that starts omb. That includes harmless ones: what `GIT_SSH_COMMAND` or `GIT_SSL_CAINFO` said belongs in git's settings (`core.sshCommand`, `http.sslCAInfo`).
+  - No hook runs, submodules stay empty, and LFS files stay pointers.
 - **`detach_git_dir`** builds the new directory beside the old one and then swaps them.
 - **Signing** a commit in another user's repository fails as in git. Upstream turns that check off.
 - Every change of the index holds `index.lock` from the start.
@@ -72,7 +77,7 @@ The formats are those of jj-lib 0.47. Another kind of store or working copy is r
 
 ## Tests
 
-All 167 upstream tests are ported. `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path` is “staging a decomposed name keeps the composed index spelling” in `mutate_tests.blood` on macOS.
+All 167 upstream tests are ported, and the three of `c520410e` about pinned clones. `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path` is “staging a decomposed name keeps the composed index spelling” in `mutate_tests.blood` on macOS.
 
 The rest cover what upstream leaves to its libraries: the formats of index, objects, operation log and views, interrupted operations, repositories of other users, and conflicts.
 

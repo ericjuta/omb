@@ -59,6 +59,16 @@ The repository with the deeper root wins. Where git and jj share a root, `detect
 
 `blood show omb_vcs.GitRepo.<name>` prints a signature with its doc comment.
 
+### Clones
+
+`clone_repository(url, dir, CloneOptions { ref_name, sha }, cancel)` is for repositories that nobody has looked at yet, such as plugins.
+
+- Addresses: `https://`, `ssh://` and `git@host:path`, without a password, a token or a query. `local_for_tests` also allows repositories of this machine; only tests set it.
+- `sha` is a full commit id of 40 digits, or 64 in a SHA-256 repository. The clone fails unless HEAD is that commit, whatever branches and tags the server has.
+- Submodules stay empty, and files of Git LFS stay pointers. No hook runs, the user's own included.
+- git gets no `GIT_*` variable from outside. The user's settings files, credential helper and ssh agent work as usual.
+- A failed clone leaves nothing behind.
+
 ## JjWorkspace
 
 Each call loads the repository anew. `diff_text` and `changed_files` take a `snapshot` flag, and `numstat` always takes a snapshot: it puts the files on disk into the working-copy commit first, as every `jj` command does. The other calls answer what was recorded last.
