@@ -32,7 +32,7 @@ Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
   cd "$HOME/.cache/omb"
   archive=blood-0.0.28-macos-arm64.tar.gz
   curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive"
-  printf '%s  %s\n' d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 "$archive" | shasum -a 256 -c -
+  printf '%s  %s\n' 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 "$archive" | shasum -a 256 -c -
   tar -xzf "$archive"
 )
 ```
