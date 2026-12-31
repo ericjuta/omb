@@ -20,7 +20,27 @@ Two other recorders run sequences of commands and compare each result, each erro
 | `marketplace.jsonl` (`oracle/marketplace.ts`) | 45, 50 random | marketplaces, plugins from them, upgrades, and about 1,400 comparisons of versions |
 | `plugin_manager.jsonl` (`oracle/plugin_manager.ts`) | 25 | npm packages, repositories, linked directories, settings, `doctor`, and about 780 addresses |
 
-Git, Bun and the network are stand-ins in both, so nothing here has installed a package from npm. A test of its own runs the real Git on local repositories, and a script in the place of Bun.
+Git, Bun and the network are stand-ins in both, so nothing here has installed a package from npm. `plugin_pipeline_tests.blood` runs the real Git on local repositories, and other tests a script in the place of Bun.
+
+omb changes plugins in its own way, so these two recordings are compared without what differs in every sequence: the `+omb.<digest>` in the names of copies, omb's own files, the order of members and lists, Bun's `bun.lock` and the log of its arguments, an empty `node_modules` or `package.json`, and advice at the end of messages. A package is a link to its copy here, and what is in the copy is compared. The user of the tests says yes to every question. What is still not the same on purpose stands in tables at the head of `marketplace_tests.blood` and `plugin_manager_tests.blood`:
+
+| Sequence | What is not compared | Why |
+|---|---|---|
+| `old catalogs` | all | omp refreshes catalogs by itself; omb does not |
+| `broken marketplaces.json` 0 to 4, `broken installed_plugins.json` 0 to 2, `omp-plugins.lock.json` 0 to 2 | all after the first error | a broken file stops omb and stays as it is, which is checked. omp takes it for empty |
+| `plugins from Git` | two operations and the files at the end | one plugin has a link to `/`, which omb refuses |
+| `a package changes its name` | the files at the end | user and project share one directory in omp; here each content has its own |
+| `another project uses the cache` | the files at the end | the list of projects is broken, so omb deletes no copy |
+| npm: `an update of a repository that fails` | all | it is about `bun update` and `bun pm cache`, which omb does not use |
+| npm: `package.json` 2 and 4, `omp-plugins.lock.json` 0 and 1 | all after the first error | as above |
+| npm: `omp-plugins.lock.json 3` | the files at the end | omb keeps a member that it does not know |
+| npm: `life of a package`, operation 29 | the answer | uninstalling what is not installed is an error |
+| npm: `dry runs and bad names` | words of errors, and four specifiers | omb takes repositories and versions with characters that omp refuses for the sake of a shell, and `../x` is a folder. What is good is tested in `plugin_sources_tests.blood` |
+| npm: `failures leave all as before`, `a first install that fails` | an answer each, and a version in `package.json` | omb has written nothing when an install fails. omp leaves an empty `package.json`, or the version of the update that failed |
+| npm: `repositories` | two answers | an address with a login is refused; Git's words instead of Bun's |
+| npm: `entries that are there twice` | an answer and the files at the end | `npm:one@1.0.0` works. omp removes an entry `one@0.5.0` for the same package; omb leaves it, and does not list it |
+| npm: `project before user` | an answer | the user's package counts before the project's |
+| npm: `doctor`, `doctor and marketplaces` | four answers and the files at the end | `--fix` fetches nothing, and restores a link only to files that the user has approved |
 
 The recorder sorts directory listings, since omp takes the order of the file system for hooks and packages of tools. Hashes in the names of data directories are left out of the comparison, because they depend on the machine's paths; a test of its own checks one.
 
@@ -28,7 +48,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 
 ## Missing
 
-- Trying the extensions of an npm plugin while it is installed needs the extension host. `ExtensionTrial.Missing` refuses such plugins with an error that names `omb_ca_exthost`.
+- The layers of `PluginConsent` and `ExtensionTrial` that ask the user and try extensions, and with them every command. Without them no plugin changes, and a plugin with extensions is refused with an error that names `omb_ca_exthost`.
 - The parts of `inventory` that belong to the screen or to a running session, and the guard that keeps extension modules from ending the program (`extensibility/utils.ts`), which the host needs in JavaScript.
 - The choice of the small model for routing hints (`createSkillDescriptionCompressor`): the session gives a `HintModel`.
 - The bundled `/init` belongs to the package for agents; `load_file_commands` takes it as an argument.
@@ -58,16 +78,28 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | `null` in `plugin-overrides.json` | npm plugins are not loaded | taken as missing, with a warning |
 | A feature's entries as one text | one entry for each character | none |
 | Extensions of one session | an async scope around its start | `LoadOptions.extension_roots` |
-| Uninstalling or upgrading a plugin of a marketplace | removes the directory that the registry names, wherever it is | only a directory in the plugin cache; any other stays, with a warning |
-| A failed install or repair whose old copy cannot be put back either | the backup of an npm plugin is removed all the same; for a marketplace plugin the old copy stays, and nothing says where | the old copy stays, and the error names it |
+| Installing, updating, linking, turning on something with code, adding a marketplace | done at once | a question first, which says what the plugin brings and what is new; without a yes nothing changes and nothing of it runs. Nothing is asked again for the same files from the same place |
+| Where nobody can be asked | the same | no plugin changes at all, and nothing is fetched |
+| Extensions of a new plugin | tried in their final place, only for npm packages | tried after the yes in a copy that nothing uses yet, also for plugins of marketplaces and linked directories, since one that does not load stops omb |
+| `marketplace.autoUpdate` | refreshes old catalogs at the start; `auto` installs updates | `updates_to_tell` reads the catalogs that are there. `auto` means `notify` |
+| A tag that names another commit than before | no word | the question says that it has moved |
+| Repositories and npm packages | Bun puts them into `node_modules`, and `bun.lock` pins them | omb clones repositories itself, and `node_modules/<package>` is a link to a checked copy in the cache; the receipt has the commit. omb leaves `bun.lock` alone. When omp runs Bun there afterwards, Bun keeps the link, or with a newer version in the registry puts a directory of its own in its place, which omb then shows as not checked; the copy stays as it is (seen with Bun 1.5.0) |
+| Links that lead out of a plugin, and its `.git` | copied | refused, and left out |
+| Uninstalling a plugin | removes the directory that the registry names, wherever it is | deletes a copy that lies directly in the plugin cache, by its real path, when nothing uses it. Any other directory stays |
+| Uninstalling an npm package | runs `bun uninstall` | removes the link and the records. Packages that Bun has put beside it for omp stay until omp runs Bun |
+| Uninstalling an npm package that is not there | done | an error |
+| Replacing an installed plugin | the old directory goes aside and comes back after a failure | the new one gets a directory of its own, and the old one goes when all is done |
 | `node_modules` that is a link out of the plugin directory | written through | refused |
+| A marketplace that calls itself like one of Anthropic's own | added | refused, unless it comes from `github.com/anthropics` or from a directory that the user has typed. For other names that sound official the question says that the marketplace has chosen its name |
+| `PluginManager.plugin` when user and project have a package of one name | the project's | the user's, on or off |
 | Pipes, sockets and devices in a plugin | copying a pipe fails, some others are copied | refused |
 | A project that names a plugin with the id of one of the user's | the project's hides the user's, even when its directory is not there, and counts when the user's is off | the user's stays, on or off; the project's is left out with a warning, and marked in the list of installed plugins |
 | A package in the `node_modules` of a project's `.omp/plugins` | replaces the user's of the same name; can link to any directory | never replaces one, on or off; it must lie in the project or be a plugin that counts. Any other is left out, with a warning in the log |
 | `installPath` in the registry of a project | any directory | one in the project, or the copy of just this plugin in the user's cache, both compared without links. Any other is left out with a warning, and is not found as a package either |
 | `.omp` or `.omp/plugins` of a project that is a link | read and written behind the link | the project has no plugins and gets none, with a warning |
-| `.lsp.json` and `.dap.json` from a catalog | written after the new copy is in its place | written before, so a failure keeps the old copy |
-| `doctor --fix` for packages of marketplace plugins | runs Bun wherever a registry says | only in the plugin cache |
+| `.lsp.json` and `.dap.json` from a catalog | written after the new copy is in its place | written before the question, so that it has them |
+| `doctor` | looks at versions and links | also says whether the files are those that the user has approved, or "not checked by omb" |
+| `doctor --fix` | runs Bun for missing packages, wherever a registry says | runs nothing and fetches nothing: it forgets states and features that are gone, and restores links to approved copies. For the rest it names the command |
 | `omp-plugins.lock.json` | read once for each manager | read for every change, so changes of another program stay |
 | A package specifier that starts with `-` | passed to Bun, which takes it for an option | refused |
 | Addresses of marketplaces and of plugins in a catalog | also `http://`, `git://`, folders of this machine and helper programs of Git (`ext::`) | `https://`, `ssh://` and `git@host:path`; a folder only when the user types it as a marketplace |
@@ -82,7 +114,6 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | Scripts of an npm plugin and its packages | those on Bun's own list run | none run |
 | Linking a directory that holds the plugin directory | done | refused |
 | A name that npm does not allow, as in `omp plugin uninstall a@1` | Bun runs first | refused at once |
-| A `bun.lock` that cannot be read | an upgrade fails | only `changed` cannot be told from it |
 | Order of plugins in `Kept settings; cannot verify runtime names for ..` | that in which files were read | sorted |
 | Errors about broken `package.json` files | the words of a JavaScript engine | the path and that it cannot be parsed; the replay only checks that both fail |
 | Members of `marketplaces.json` that omp does not know | in the list too | they stay in the file, but are not in the list |
@@ -91,10 +122,9 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 
 The replay of omp's trees knows the differences for projects: 28 of the random trees have the plugins of the project inside of it, three of them lose the user's entry of the same id, and "a project's plugin hides the user's" is skipped. `project_plugins_tests.blood` has omb's own rules.
 
-Three files are omb's own and have nothing in omp to compare with. `plugin_tree.blood` checks and copies the files of a plugin and gives them one digest; `plugin_powers.blood` says what a plugin brings and what an update adds; `plugin_bun.blood` fetches packages from npm. Installing does not use them yet, nor `classify_install_target`: until then `marketplace.blood`, `plugin_manager.blood` and `plugin_doctor.blood` still start Bun in the folder of a plugin, as omp does, and no command reaches them. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
+Six files are omb's own and have nothing in omp to compare with: `plugin_pipeline.blood` is the way in which every plugin changes, `plugin_consent.blood` the question, `plugin_tree.blood` checks and copies files and gives them one digest, `plugin_powers.blood` says what a plugin brings, `plugin_bun.blood` fetches packages from npm, and `plugin_store.blood` writes what is installed. No command reaches them yet. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
 
-What Bun does was looked at with Bun 1.5.0 and a registry on this machine, without a network: it writes no `bun.lock` with `--production`; it fetches an archive that a package deeper down names, and says so only in its lock file; it works in a folder further up when a `package.json` there has a list of `workspaces` that fits, and looks no further than the first list. The tests here use a script in the place of Bun.
-Three files are omb's own and have nothing in omp to compare with. `plugin_tree.blood` checks and copies the files of a plugin and gives them one digest; `plugin_powers.blood` says what a plugin brings and what an update adds; `plugin_store.blood` changes what is installed. Installing does not use them yet. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
+What Bun does was looked at with Bun 1.5.0 and a registry on this machine, without a network: it writes no `bun.lock` with `--production`; it fetches an archive that a package deeper down names, and says so only in its lock file; it works in a folder further up when a `package.json` there has a list of `workspaces` that fits, looks no further than the first list, and with a `--cache-dir` writes nothing into the home directory. The tests here use a script in the place of Bun.
 
 What `plugin_store.blood` does in another way than omp, which writes the same files:
 
@@ -138,6 +168,7 @@ Dropped from these files:
 | `loadSkillPromptBody` in a plugin | the body is already substituted when the skill is loaded |
 | `substitute-plugin-root.test.ts` | the function works on single texts here; the recorded trees cover it |
 | `git-url.test.ts`, `plugin-install-git.test.ts`, `plugin-install-npm-dedupe.test.ts`, `plugin-install-validation.test.ts`, `plugin-doctor-version-drift.test.ts`, `marketplace/{cache,fetcher,manager,registry,source-resolver}.test.ts`, `slash-command-argument-hint.test.ts`, `skill-description-full.test.ts` | ported: as recorded sequences or in `plugin_safety_tests.blood`, `skill_refresh_tests.blood` and `routing_hints_tests.blood`, except the next lines |
+| Bun's cache of repositories, backups and putting them back (`plugin-install-git`, `plugin-install-validation`, `marketplace/cache`) | omb clones repositories itself and never replaces a directory; `plugin_pipeline_tests.blood` stops an update after each step instead |
 | pipes that fill up while Bun runs, simultaneous clones, no file left by a failed clone | tested in `omb_vcs`, which runs the programs |
 | commands of `omp plugin` (`plugin-install-local`, `plugin-config*`, `plugin-dry-run`, `plugin-uninstall-dry-run`, `plugin-upgrade-multiple`, `plugin-command`, `slash-commands/plugins`, `marketplace/{cli,slash-install-parser}`) | need the command line; what they call is compared above. `classifyInstallTarget` of `marketplace/cli.test.ts` is ported in `plugin_sources_tests.blood`, but for the case in which an unknown marketplace means npm |
 | `skill-url-plugin-upgrade.test.ts` through sessions, `skill://` and RPC (most of its 24 cases) | need these; the search for a replaced skill is tested here |
