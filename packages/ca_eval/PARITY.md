@@ -25,7 +25,7 @@ Ahead of the pin: the runner and the preludes are those of 19.9.1, for Python an
 - A tool that has failed gives an object with `isError`, which was called `hasError` before. In Python the attribute `isError` is `False` for one that has not. The record of a cell (the status events) keeps `hasError`, as in omp.
 - `wait()` that runs out of time keeps the results of those that had ended. With `raise_errors=False` a handle that nobody knows takes its own place as an error, and the cell waits for the rest.
 - `sh(timeout=5)` may take its five seconds in a cell that has less. Without a limit of its own, or with 0, the time of the cell counts.
-- A task that goes on after its cell can still `write()`, and hears why it can call no tool. `write()` keeps the line ends also in Python 3.9.
+- A task that goes on after its cell hears why it can call no tool. That `write()` goes on without asking then is not taken over: see "What a call may do".
 - `commit.draft()` says where the cell is, and is refused when that makes its repository unclear. For JavaScript, omp's worker offers `__omp_process_cwd__`; here `js_kernel` defines it. The rest about `commit` is in `omb_ca_commit`.
 - The description of the tool has no example any more; `help://eval/helpers` has it.
 
@@ -84,10 +84,11 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 
 **What a call may do.**
 - `sh()` and `write()` meet the same approval as the tools `bash` and `write`, and fail when the session does not have the tool. omp runs `sh()` without a question of its own.
+- When a cell has ended or was stopped nobody can be asked any more, so a `write()` that comes then, from a task that it has left behind or from a `finally:`, is refused and says so; nothing is written. In omp 19.9.1 the kernel writes the file itself, without a question and without a line in the journal. `kernel/bridge.py` puts the refusal in the place of the prelude's `_write_in_place`. What a cell writes with `open()` is, as ever, allowed with the cell.
 - The question names the cell: `Called by: the Python cell "Title"`. When the cell is stopped, the question closes.
 - For a cell that is only `%load`, the question shows the text of the file, and that text runs. omp shows the command and reads the file after the answer. A `%load` further down, or in a loaded file, is read by the runner while the cell runs, as in omp.
 - `%load` takes a regular file of at most 4 MB, because it is read before the question. omp reads anything.
-- `commit()` asks as `bash` would for the same `git commit`, with the message and the paths, and by the same rules; without the tool `bash` it is refused. omp commits with the approval of the cell. The question names the files of which only some lines are committed. When something else is chosen while the question is open, or an extension changes the command, the commit is refused.
+- `commit()` asks as `bash` would for the same `git commit`, with the message and the paths, and by the same rules; without the tool `bash` it is refused. omp commits with the approval of the cell. The question names the files of which only some lines are committed. For an amend it names the commit that goes away, with id and subject, and a remote-tracking branch that contains it. When something else is chosen while the question is open, or an extension changes the command, the commit is refused.
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 
@@ -121,7 +122,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 | `kernel-restart-notice`, `python-eval-state`, `eval-timeout`, `eval-status`, `eval-display-text`, `input` | recorded cells take their place |
 | `kernel-process-group`, `runner-parent-watchdog`, `kernel-spawn`, `deleted-session-cwd` | `eval_tests`; `linked_process_tests` of `omb_natives_sys`. A session directory that is gone is not tested |
 | `session-tool-timeout`, `bridge-timeout`, `eval-hung-host-call`, `shell-helper` | `eval_tests`: the clock stops for tools and questions; answers of any length; `sh`, with and without a limit of its own |
-| `runner-*`, `py/prelude` | test Python code that is the same here. What is new in 19.9.1 is in `eval_tests` and `handles_tests`, with real kernels: `write()` as in Python 3.9 and after a stop, a write that fails, results that are kept, an unknown handle that is asked for again |
+| `runner-*`, `py/prelude` | test Python code that is the same here. What is new in 19.9.1 is in `eval_tests` and `handles_tests`, with real kernels: a `write()` after its cell or after a stop, which is refused here, a write that fails, results that are kept, an unknown handle that is asked for again |
 | `prelude-agent`, `prelude-runtime`, the new cases of `agent-bridge-policy` | the same in JavaScript: `eval_tests`, `handles_tests` |
 | `handle-bridge-progress` | `handles_tests`. How an agent is doing while a cell waits is not reported to the cell's record, so its cases about that are not ported |
 | `worker-core`: a close that comes before the worker is ready | omb never sends one: it ends the process |

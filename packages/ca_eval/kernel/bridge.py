@@ -128,9 +128,18 @@ def __omb_setup():
         def __repr__(self):
             return f"<{self.__name}: omb does not have it yet>"
 
+    def refuse_write(path, _content):
+        # The prelude of omp writes by itself when it cannot ask: from a task that goes on after its cell, or after a stop.
+        # In omb a write() asks where the tool would, so without a cell there is none.
+        why = sys.exc_info()[1]
+        raise RuntimeError(
+            f"write() to {path} was refused and nothing was written: only a cell that is still running can write ({why})"
+        ) from None
+
     flush = record_changes()
     space = globals()
     space["_BRIDGE_OPENER"] = Opener()
+    space["_write_in_place"] = refuse_write
     for name in (
         "archive", "browser", "budget", "computer", "dsm", "ratchet", "torbox",
     ):
