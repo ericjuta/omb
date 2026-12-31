@@ -2,6 +2,7 @@
 
 Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken over early from 19.9.x:
 
+- `9c77e1e69e`, `95556b7f86`, `4c2c1a0454`: a stop sends `TERM` only to omb's shell when that is the main process of the service, on pipes or on a terminal. The shell tells everything that it runs, once, and stays until that has ended. When the time of the stop is up, everything that is left gets `KILL`.
 - `78f22f26`: the claim of a start names the started daemon and holds until that one has opened its door or has ended. The error for a daemon that does not answer names the process.
 
 | Upstream | Here |
@@ -49,6 +50,8 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 - A service that starts an omb of its own can be ended by others, but not by that omb.
 - A stop that ends nothing gives up after ten times `KILL` with an error, and the unit is shown as running. Upstream shows it as exited.
 - A stop that a killed daemon had not finished is not finished for a detached service. Upstream ends it.
+- When the shell of a service has gone before what it ran, the daemon sends those a `TERM`. If the shell was killed after it had told them, they get a second one. Upstream lets them run until the time is up, and sends nobody a signal when the shell had ended before the stop.
+- What the killed shell of a service on pipes has left is ended by a stop or a new service with the name, although the service counts as failed. Upstream leaves it.
 - A request with something wrong in it is refused before the service that it replaces is stopped.
 - `describe` answers no variables.
 - New input is refused while the service has not read the earlier one. Upstream lets it wait.
@@ -63,6 +66,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 ## Not proven
 
 - Holding services again after a connection was lost while the daemon went on.
+- A stop with omb's real shell. The tests here have a script in its place, and those of `omb_shell_host` have no daemon. Only a built omb has both: the check belongs in `packages/omb/oracle/services.py`.
 
 ## Tests of upstream
 
@@ -73,7 +77,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 | `store.test.ts`: a crash and a restart | `unit_found_tests` |
 | `build.test.ts` | dropped: no daemon is replaced |
 | `proc-units`, `proc-adopt`, `unit-lifecycle` | ported in `units_tests` and `unit_found_tests` without a server; the idle exit is in `daemon_server_tests` |
-| `test/bash-tool-commands`: a named service gets one `TERM` and the time for its cleanup (19.9.x, `9c77e1e69e`) | the daemon's part is in `units_tests`; what the shell process of a service does with the signal belongs to `omb_shell_host` |
+| `test/bash-tool-commands`: a named service gets one `TERM` and the time for its cleanup (19.9.x, `9c77e1e69e`) | the daemon's part is in `units_tests`, with a script in the place of the shell; what the shell does with the signal is in `omb_shell_host` |
 | `test/launch/terminal-lines`, `terminal-output` | ported in `terminal_tests` |
 | `launch`, `client`, `open-after-disconnect`, `board-register` | not ported one by one; tunnels, claims, starts that fail or hang, and lost connections are in `daemon_server_tests` and `units_tests` |
 | `reexec`, `touch`, `lsp-*` and `*-module` | those parts are missing |
