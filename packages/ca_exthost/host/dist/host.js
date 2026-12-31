@@ -7054,7 +7054,7 @@ Install the missing dependency with %bun add (select %environment project only t
 		if (typeof data !== "string") throw new TypeError(\`write() to \${path} expects string data\`);
 		const res = await globalThis.__omp_call_tool__("write", { path, content: data });
 		// A failed write (an agent that cannot take the message, a read-only scheme) is a result, not a throw.
-		if (res && typeof res === "object" && res.hasError) throw new Error(\`write() to \${path} failed: \${res.text}\`);
+		if (res && typeof res === "object" && res.isError) throw new Error(\`write() to \${path} failed: \${res.text}\`);
 		return path;
 	};
 	const env = (key, value) => callHelper("env", key, value);
@@ -7249,6 +7249,7 @@ Install the missing dependency with %bun add (select %environment project only t
 			this.id = id;
 			this._schema = schema;
 			this._result = HANDLE_UNSET;
+			this._error = HANDLE_UNSET;
 		}
 
 		async status() {
@@ -7263,6 +7264,7 @@ Install the missing dependency with %bun add (select %environment project only t
 		}
 
 		async wait(opts, ...rest) {
+			if (this._error !== HANDLE_UNSET) throw this._error;
 			if (this._result !== HANDLE_UNSET) return this._result;
 			const options = optionsArg("AgentHandle.wait", opts, rest, ["timeout"], "{ timeout }");
 			return (await wait([this], options))[0];
@@ -7371,16 +7373,28 @@ Install the missing dependency with %bun add (select %environment project only t
 	}
 
 	const resolveHandleSnapshot = (handle, snapshot) => {
-		const status = snapshot?.status ?? "failed";
+		const isObject = snapshot !== null && typeof snapshot === "object";
+		const rawStatus = isObject ? snapshot.status : undefined;
+		const status = rawStatus ?? "failed";
 		if (status === "running") throw timeoutError(\`\${handle.kind} handle \${handle.id} is still running\`);
 		if (status === "failed" || status === "cancelled") {
-			throw new Error(snapshot?.error || \`\${handle.kind} handle \${handle.id} failed\`);
+			const error = new Error((isObject && snapshot.error) || \`\${handle.kind} handle \${handle.id} failed\`);
+			if ((rawStatus === "failed" || rawStatus === "cancelled") && !snapshot.unresolved) {
+				handle._error = error;
+			}
+			throw error;
 		}
-		const value = hasOwn(snapshot ?? {}, "data")
-			? snapshot.data
-			: handle._schema !== undefined
-				? JSON.parse(snapshot?.text ?? "")
-				: (snapshot?.text ?? "");
+		let value;
+		try {
+			value = hasOwn(snapshot, "data")
+				? snapshot.data
+				: handle._schema !== undefined
+					? JSON.parse(snapshot.text ?? "")
+					: (snapshot.text ?? "");
+		} catch (error) {
+			handle._error = error instanceof Error ? error : new Error(String(error));
+			throw handle._error;
+		}
 		handle._result = value;
 		return value;
 	};
@@ -7406,28 +7420,36 @@ Install the missing dependency with %bun add (select %environment project only t
 		const pendingIndexes = [];
 		for (let index = 0; index < items.length; index++) {
 			const handle = items[index];
-			if (handle._result === HANDLE_UNSET) {
+			if (handle._error !== HANDLE_UNSET) {
+				results[index] = handle._error;
+			} else if (handle._result !== HANDLE_UNSET) {
+				results[index] = handle._result;
+			} else {
 				pending.push({ kind: handle.kind, id: handle.id });
 				pendingIndexes.push(index);
-			} else {
-				results[index] = handle._result;
 			}
 		}
 		if (pending.length > 0) {
 			const args = { items: pending };
 			if (timeout !== undefined) args.timeoutMs = Math.max(0, Number(timeout) * 1000);
+			if (!raiseErrors) args.raiseErrors = false;
 			const response = await globalThis.__omp_call_tool__("__wait__", args);
 			const snapshots = Array.isArray(response?.items) ? response.items : [];
 			if (snapshots.length !== pending.length) throw new Error("wait() returned an incomplete handle result");
+			let timeoutError;
 			for (let offset = 0; offset < pendingIndexes.length; offset++) {
 				const index = pendingIndexes[offset];
 				try {
 					results[index] = resolveHandleSnapshot(items[index], snapshots[offset]);
 				} catch (error) {
-					if (error?.name === "TimeoutError") throw error;
-					results[index] = error instanceof Error ? error : new Error(String(error));
+					if (error?.name === "TimeoutError") {
+						timeoutError ??= error;
+					} else {
+						results[index] = error instanceof Error ? error : new Error(String(error));
+					}
 				}
 			}
+			if (timeoutError !== undefined) throw timeoutError;
 		}
 		if (raiseErrors) {
 			const failure = results.find(value => value instanceof Error);

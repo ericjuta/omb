@@ -16,11 +16,18 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/workpool-bridge.ts` | `pools`; the pools are in `omb_ca_task` | `pools_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
-| `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text with one later fix, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
+| `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
 | `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, with the names and places from `omb_ca_exec`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
 | `prompts/tools/eval.md`, `eval-agents.md`, `eval-judge.md`, `eval-helpers.md`, `eval-doc-topics.ts` | `EVAL_PROMPT` and `eval_docs`, without what omb lacks. A page also says what sets the number of agents, and how to wait for a pool | `pieces_tests`; `help_tests` of `omb_ca_builder` |
 
-Ahead of the pin, from 19.9.x: `commit.draft()` says where the cell is, and is refused when that makes its repository unclear (`2db98d39`, `64d8eac6`, `9a0c6243`; the sentence in the document is `def829f6`). `kernel/embed.py` puts the change into the pinned preludes. For JavaScript, omp's worker offers `__omp_process_cwd__`; here `js_kernel` defines it. Both go once the pin has them.
+Ahead of the pin: the runner and the preludes are those of 19.9.1, for Python and `commit` in `sources.blood`, for JavaScript in `host.js` of `omb_ca_exthost`. With them:
+
+- A tool that has failed gives an object with `isError`, which was called `hasError` before. In Python the attribute `isError` is `False` for one that has not. The record of a cell (the status events) keeps `hasError`, as in omp.
+- `wait()` that runs out of time keeps the results of those that had ended. With `raise_errors=False` a handle that nobody knows takes its own place as an error, and the cell waits for the rest.
+- `sh(timeout=5)` may take its five seconds in a cell that has less. Without a limit of its own, or with 0, the time of the cell counts.
+- A task that goes on after its cell can still `write()`, and hears why it can call no tool. `write()` keeps the line ends also in Python 3.9.
+- `commit.draft()` says where the cell is, and is refused when that makes its repository unclear. For JavaScript, omp's worker offers `__omp_process_cwd__`; here `js_kernel` defines it. The rest about `commit` is in `omb_ca_commit`.
+- The description of the tool has no example any more; `help://eval/helpers` has it.
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
 
@@ -44,6 +51,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The line on the screen that shows how far a `judge_batch()` is. `proc://` and `wait` say it.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
 - Cards for the files that a cell changed (`details.changes`), and the progress that an MCP server reports for a call.
+- The names of the commands in the background that a cell has started (`details.backgroundJobs`), and the note that a shell has lost output: no shell of omb hands commands over as jobs, or loses output so.
 - The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.
 
 ## Different on purpose
@@ -112,13 +120,18 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 |---|---|
 | `kernel-restart-notice`, `python-eval-state`, `eval-timeout`, `eval-status`, `eval-display-text`, `input` | recorded cells take their place |
 | `kernel-process-group`, `runner-parent-watchdog`, `kernel-spawn`, `deleted-session-cwd` | `eval_tests`; `linked_process_tests` of `omb_natives_sys`. A session directory that is gone is not tested |
-| `session-tool-timeout`, `bridge-timeout`, `eval-hung-host-call`, `shell-helper` | `eval_tests`: the clock stops for tools and questions; answers of any length; `sh` |
-| `runner-*`, `prelude` | test Python code that is the same here |
+| `session-tool-timeout`, `bridge-timeout`, `eval-hung-host-call`, `shell-helper` | `eval_tests`: the clock stops for tools and questions; answers of any length; `sh`, with and without a limit of its own |
+| `runner-*`, `py/prelude` | test Python code that is the same here. What is new in 19.9.1 is in `eval_tests` and `handles_tests`, with real kernels: `write()` as in Python 3.9 and after a stop, a write that fails, results that are kept, an unknown handle that is asked for again |
+| `prelude-agent`, `prelude-runtime`, the new cases of `agent-bridge-policy` | the same in JavaScript: `eval_tests`, `handles_tests` |
+| `handle-bridge-progress` | `handles_tests`. How an agent is doing while a cell waits is not reported to the cell's record, so its cases about that are not ported |
+| `worker-core`: a close that comes before the worker is ready | omb never sends one: it ends the process |
+| `windows-kernel-queue`, the named pipes of `touch-hook` | Windows |
+| `eval-preludes`: secrets in the question | omb has no question for a prelude: that of `commit` is one of `bash`, through `ToolDispatch` |
 | `eval-availability-contract`, `eval-description`, `eval-timeout-contract` | `pieces_tests`; the others are about helpers that omb lacks |
 | `eval-display-format`, `eval-streaming-output` | not ported: the screen draws from the details |
 | `completion-bridge`, `judgment-bridge`, `judgment-batch-bridge` | `completion_tests`, `judging_tests` |
 | `eval-auto-background` | `cell_jobs_tests` |
 | `js-*` | `js_tests` for state, errors, tools, stopping; the rest tests code that is the same here |
-| `commit-selective-prelude` | `commit_tests`, with the later test about moving into another repository. Its case of two JavaScript cells at the same time is not played |
+| `commit-selective-prelude` | `commit_tests`, with the tests of 19.9.1: moving into another repository, what a draft shows after a commit, amending the message alone. Its case of two JavaScript cells at the same time is not played |
 | `workpool-*` | `pools_tests`; the rest in `omb_ca_task` |
-| `agent-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
+| the rest of `agent-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |

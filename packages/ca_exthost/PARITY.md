@@ -1,7 +1,8 @@
 # Parity: extension host
 
 Upstream: oh-my-pi 19.8.11 (`6259f679`), Bun 1.5.0. `host/dist/host.js` runs upstream's extension loader, runner, tool wrappers,
-JavaScript evaluator and page driver; the parts below differ.
+JavaScript evaluator and page driver; the parts below differ. The prelude of its evaluator, the functions that a cell of JavaScript has, is already
+that of 19.9.1 (`LATER_TEXTS` in `host/build/rules.ts`): `omb_ca_eval` says what is new in it.
 
 ## In a session
 

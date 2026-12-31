@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { classMembers } from "./members";
 import { pruneModule } from "./prune";
 import { PROVIDER_MODULES_LEFT_OUT } from "./provider-rules";
-import { DOCUMENTED_SUBPATHS, LIVE_CLASSES, MODULE_REPLACEMENTS, PRUNE } from "./rules";
+import { DOCUMENTED_SUBPATHS, LATER_TEXTS, LIVE_CLASSES, MODULE_REPLACEMENTS, PRUNE } from "./rules";
 
 /** What the build left out; written to dist/exports.json. */
 export interface Report {
@@ -54,6 +54,8 @@ export async function bundlePlugins(
 		Object.entries(MODULE_REPLACEMENTS).map(([file, target]) => [path.join(packages, file), path.join(src, target)]),
 	);
 	for (const file of replacements.keys()) if (!fs.existsSync(file)) throw new Error(`rules.ts replaces a missing file: ${file}`);
+	const texts = new Map(Object.entries(LATER_TEXTS).map(([file, target]) => [path.join(packages, file), path.join(src, target)]));
+	for (const file of texts.keys()) if (!fs.existsSync(file)) throw new Error(`rules.ts replaces a missing text: ${file}`);
 	const prunes = new Map(
 		Object.entries(PRUNE)
 			.filter(([file]) => !options.ownObjects || !Object.values(LIVE_CLASSES).includes(file))
@@ -131,6 +133,10 @@ export async function bundlePlugins(
 					namespace: "omb-empty",
 				}));
 				build.onLoad({ filter: /.*/, namespace: "omb-empty" }, () => ({ loader: "js", contents: 'export default "";' }));
+				build.onLoad({ filter: /\.txt$/ }, args => {
+					const text = texts.get(args.path);
+					return text ? { loader: "text", contents: fs.readFileSync(text, "utf8") } : undefined;
+				});
 				build.onLoad({ filter: /\.json$/ }, args => {
 					const asset = assets.get(args.path);
 					if (!asset) return undefined;

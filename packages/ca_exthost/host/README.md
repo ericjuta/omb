@@ -35,6 +35,7 @@ for it before the first screen.
 ## A new upstream version
 
 1. Change commit, version and hashes in `upstream.json`; copy the commit's `bun.lock` here. `packages/catalog` must carry the
-   same `models.json` and `rules.json`, or the host refuses to start.
+   same `models.json` and `rules.json`, or the host refuses to start. Take out of `LATER_TEXTS` in `build/rules.ts` what the commit has itself.
 2. `bun build/build.ts`. A rule that no longer matches upstream's text stops the build and names the file.
-3. Run both test commands. Raise `PROTOCOL` in `src/protocol.ts` when a message changed.
+3. `bun build/blood.ts` packs the result for the program.
+4. Run both test commands. Raise `PROTOCOL` in `src/protocol.ts` when a message changed.

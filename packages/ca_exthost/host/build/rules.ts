@@ -22,6 +22,11 @@ export const LIVE_CLASSES: Readonly<Record<string, string>> = {
 
 const ENGINE = "starts or drives omp's own engine";
 
+/** Texts that are ahead of the pinned commit: a file under src/ has the one of 19.9.1. They go when the pin moves. */
+export const LATER_TEXTS: Readonly<Record<string, string>> = {
+	[`${CA}/eval/js/shared/prelude.txt`]: "replace/eval-prelude.txt",
+};
+
 /** Files whose tool classes become proxies of omb's tools; their schemas, details and helpers stay. */
 const TOOL_FILES = [
 	"edit/index",

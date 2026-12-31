@@ -13,6 +13,12 @@ Port of `commit/selective/` in `packages/coding-agent`: `attribution.ts`, `patch
 
 Ahead of the pin, from 19.9.x (`2db98d39`, `64d8eac6`, `9a0c6243`): when a cell has gone into another repository, a draft without an absolute `repo` is refused and names both. A bare `/` for `repo` is the session's directory, as in omp.
 
+And from 19.9.1:
+
+- `amend` without anything chosen changes only the message. It is refused while the draft has something under `Review:`, or has no journal, unless `allow_empty` says that this is meant. The answer says `message only, no changes added`. The user is asked for `git commit --amend -m .. --only`.
+- The writes that HEAD has already are not replayed, so a draft keeps its authors when older contents of the journal are gone. When git would store what a write left in another form than HEAD has it (an attribute that came later, CRLF that stays), all are replayed.
+- After a choice or a commit the draft shows its summary alone, without what the last call said.
+
 A commit whose question was asked needs that answer: see "What a call may do" in `omb_ca_eval`.
 
 ## As in omp, and worth knowing
@@ -32,4 +38,15 @@ The journal has a hash of the content after each write, not of the change itself
 
 `drafts_tests.blood` plays 75 stories with the `git` of the machine and compares each answer with `fixtures/drafts.json`: summaries, hunks, patches, refusals, the outcome of commits, and what git then says about the tree, the index and the status. 45 of them are made up by dice: several agents and a user who also stages and commits. `attribution_tests.blood` compares 1200 made-up histories: the steps, the author of each line and what it replaced, the hunks, the status with its reason, and the content of two choices; and 192 patches.
 
-Of `commit-selective-flow.test.ts` these are not among the stories: a shared index that somebody has locked, sparse checkouts and linked worktrees. That a checkout shared with Jujutsu is refused has a test of its own.
+`amend_tests.blood` has what `commit-selective-flow.test.ts` has got in 19.9.1: amending the message alone, also beside work that others have staged or changed, and the two tests about line ends. It also has commits that fail halfway, at a hook or because another git holds the shared index: HEAD, the index, the files and the git directory are then as before. The refusals after a conflict and during a merge in a linked worktree are there too.
+
+Of upstream's tests these are missing here:
+
+| Tests | Why |
+|---|---|
+| `commit-selective-preview` | there is no `preview.ts` yet |
+| `commit-selective-shell` | what commands write is not recorded: `omb_ca_journal` |
+| `commit-selective-flow`: hooks in a sparse checkout, a lock that is let go in time | not played as a story; the first is a test of `omb_vcs`, the second is that of its index lock |
+| `commit-selective-flow`: `core.fileMode` and `core.symlinks` on Windows | the same settings are among the stories on this system |
+
+That a checkout shared with Jujutsu is refused has a test of its own.

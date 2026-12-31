@@ -78,7 +78,7 @@ hub.release()
 - A cell that waits behind another one in the kernel can be stopped without ending the kernel. `KernelDesk.waits_for_another` tells the two cases apart.
 - An interrupted cell gets no answers for a moment (`REFUSE_AFTER_MS`). With both at once the cell may be over before the interrupt comes, and then that ends the kernel.
 - The kernels read a file before and after each write of a cell, at the write and never later, because others write into the same files. Where they cannot tell whose a content is, they say nothing: `commit` then shows it as unrecorded. They must not change what a cell sees.
-- After a change in `kernel/`, run `python3 kernel/embed.py <upstream>/packages/coding-agent/src/eval/py`.
+- After a change in `kernel/`, run `python3 kernel/embed.py <omp 19.9.1>/packages/coding-agent/src/eval/py`.
 
 ## Tests
 

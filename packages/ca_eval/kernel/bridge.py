@@ -54,7 +54,7 @@ def __omb_setup():
         def open(self, request):
             if getpid() != kernel:
                 raise RuntimeError("only the kernel's own process can call tools, not a process that a cell has forked")
-            flush(runner["_CURRENT_RID"].get() or runner["_STATE"].capture_rid)
+            flush(runner["_current_run_id"]())
             number = next(numbers)
             box = [threading.Event(), None]
             with guard:
