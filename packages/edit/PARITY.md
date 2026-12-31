@@ -37,12 +37,14 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 Later than 19.8.11:
 
 - In the body of an `apply_patch`, every row that begins with a blank, `+` or `-` is content (`8edad2109`, `6d1a4ec08`), also when it reads `--- x` or `+++ x`, as rows of Markdown, Lua or SQL do. 19.8.11 takes such rows for file headers and drops them without a word.
+- The rows that a hunk leaves unchanged keep every byte they have in the file, however loosely they matched, in the modes `apply_patch` and `patch` (`aa565d9c`, `d19c7613`). 19.8.11 can write the patch's spelling in their place, or another line. One gap stays, as upstream: when `patch` finds a hunk only after it has collapsed repeated rows, the ones left are adapted as before.
 - The description of the mode `sloppy` says that files in another repository need their own call (`912419108`); `omb_ca_files` refuses the others.
 - When a find of several lines misses, the suggested retry corrects each of its lines, or there is none (`a68762c1`, `17edf827`). 19.8.11 puts the one closest line in place of all of them, so the retry loses or repeats the others. One case goes beyond upstream: a blank first row of the find never takes in the text of the line above it.
 
 Kept from upstream, though you may not expect it:
 
 - A file with both `\r\n` and `\n` is written with the kind that comes first.
+- A file without a final newline gets none, and no blank rows at its end either: a patch that deletes its last row takes the blank ones before it along.
 - A notebook loses its byte order mark and final newline.
 - When a write in a call with several files fails, the files before it stay written.
 
@@ -52,6 +54,6 @@ Kept from upstream, though you may not expect it:
 
 Added: `disk_writer_tests.blood` lets calls of the filesystem fail or change the file in between. `oracle_tests.blood` runs 300 generated edits, 60 for each mode, of which upstream refuses 132, and compares previews, replies, refusals and files with those of upstream. `fixtures/oracle.rs` made them. With `OMB_EDIT_ORACLE` it runs a longer file; 15,000 edits had no difference.
 
-`fixtures/oracle.jsonl` was recorded from 19.8.11. Cases 98 and 118 hold by hand what the later retry of a missed find says.
+`fixtures/oracle.jsonl` was recorded from 19.8.11. Four cases were changed by hand to what the later code does: 98 and 118 for the retry of a missed find, 203 and 208 for unchanged rows.
 
 `fixtures/apply_patch/scenarios` is from OpenAI Codex, under Apache-2.0; its licence is beside it.
