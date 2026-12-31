@@ -118,6 +118,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/crowd.py <empty scratch directory> <omb program>` starts twelve agents, more than can run at once, and looks that none is refused and all end well. How they meet differs from run to run, so play it several times.
 
+`oracle/one_tool.py <empty scratch directory> <omb program>` runs `omb read`, `find`, `search` and `render-system` without a login and with a judge that is played on 127.0.0.1: what they print, their status, when MCP servers start, that secrets stay hidden, and that no session is left.
+
 `oracle/search_cap.py <empty scratch directory> <omb program>` looks that a web search with a key is refused at the cost limit, and that one without a key is sent all the same.
 
 `oracle/project_rules.py <empty scratch directory> <omb program>` plays a project whose settings loosen the user's rules: the question at 80 columns, a no, a yes, a changed value, and the line that a run with `-p` writes.

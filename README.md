@@ -43,6 +43,19 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 `omb toks README.md` compares token counts by encoding. `omb toks --json "hello world"` counts literal text unless it names a file. Estimates are marked separately. Neither command needs a login or starts a session.
 
+
+## Run one tool yourself
+
+`omb read src/a.ts:1-40` shows what the agent's tool `read` gives for a file, an archive member, a web page or an address such as `skill://name`. A local file needs no login and no model.
+
+`omb find "where is the retry budget computed?" src` searches by meaning with your `judge` model. Without one it shows the lines with the words and ends with status 1. `--json` prints everything, `--no-judge` asks nobody.
+
+`omb search --recency week "blood language"` searches the web with the model of the role `web`, or with the one that `--model` names.
+
+`omb render-system` prints the system prompt that a new session here would send, and `--tool bash` what the model reads about one tool. Nothing is sent.
+
+These commands keep no session. Secrets are hidden as they are from a model, and what a request has cost is printed on stderr. The setting `session.maxCost` holds.
+
 ## Status
 
 omb tracks omp 19.8.11. Linux x86_64 is the reference platform. [macOS arm64](docs/macos.md) is experimental.
