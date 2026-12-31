@@ -14,7 +14,8 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 | `compact` tells nothing about the size of what stays | `CompactionResult.tokens_after` |
 | protection by a function | `ProtectedTool`; `ReadOf` is for the plan file |
 | 19.8.11 spares loaded skills only | answers to `ask` too, in every kind of trimming, as in omp since `5c3086f4e`: they are the user's own words, and a model that loses one asks again |
-| `thinkingSavings` in the configuration | an argument of `plan_shake` |
+| `thinkingSavings` in the configuration | an argument of `plan_shake`. For a reply that the provider keeps in its own form omp gives `undefined`; here it is 0, and `plan_shake` sees `provider_payload` itself |
+| 19.8.11 leaves reasoning that saves nothing, such as a signature without text | it goes with any change of its reply, a deliberate pick from omp 19.9.x (`47aec2ed5`, #23979): some hosts answer HTTP 500 to a signature whose reply has changed |
 | places in a text in UTF-16 units | in bytes |
 | failures of a native compaction: class `NativeCompactionError` with `transportRetried` | `is_native_compaction_error` and `was_retried` |
 | `prepareCompaction` without a model can go on from any compaction | only from one in words |
