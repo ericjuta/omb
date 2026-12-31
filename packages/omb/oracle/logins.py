@@ -461,6 +461,13 @@ def sealed():
     h.settings("auth:\n  encrypt: true\n")
     got = h.run(*SAY, "--model", CODEX, "hi")
     check("auth.encrypt without a keyring: omb stops before it asks for a token", got[0] == 1 and "auth.encrypt" in got[2] and h.world.count("auth.openai.com") == 0, (got, h.world.log))
+    with open(h.dir + "/note.txt", "w") as f:
+        f.write("a local line\n")
+    before = h.sql("SELECT id, data, salt FROM auth_credentials")
+    got = h.run("read", h.dir + "/note.txt")
+    check("omb read of a local file needs no login, and touches none", got[0] == 0 and "a local line" in got[1] and h.sql("SELECT id, data, salt FROM auth_credentials") == before and h.world.count("auth.openai.com") == 0, got)
+    got = h.run("read", "https://example.invalid/")
+    check("an address may need one, so there omb stops", got[0] == 1 and "auth.encrypt" in got[2], got)
     env = {"NODE_ENV": "production", "LD_LIBRARY_PATH": lib, "TEST_KEYRING": h.dir + "/keyring-entry"}
     got = h.run(*SAY, "--model", CODEX, "hi", **env)
     row = h.sql("SELECT data, salt FROM auth_credentials WHERE provider = 'openai-codex' AND disabled_cause IS NULL")[0]
