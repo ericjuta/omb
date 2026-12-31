@@ -388,8 +388,8 @@ static int child_main(void *arg) {
     install_fds(c, pairs);
     for (int i = 0; i < p->closed; i++) close(closed[i]);
     umask((mode_t)p->umask);
-    // It is never less than 0, and raising it needs no right.
-    if (p->nice > 0) (void)!nice(p->nice);
+    // Without the right to a higher priority it keeps the one it has, as behind GNU's `nice`.
+    if (p->nice != 0) (void)!nice(p->nice);
 #if !defined(__APPLE__)
     if (p->raise_oom) raise_oom_score();
 #endif

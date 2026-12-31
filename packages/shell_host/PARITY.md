@@ -89,7 +89,7 @@ The built-in uses the current invocation after redirections, as for a numbered o
 - A shell whose command ends waits up to 1.3 seconds for programs that ignore `TERM`, so that none is left when the caller goes on. Upstream does it in the background.
 - `exec 5>file` and the like last from command to command, as upstream; so do traps, but for `EXIT`, which ends with the command it was set in.
 - `nohup --version` and `setsid --version` name omp's version.
-- `nice` is one of the shell's own commands; omp runs the program. It starts the program of that name, never a function or a utility of the shell, whose work would keep the shell's priority. Without a command, with a negative number, which needs a right, and with what GNU refuses, the `nice` on `PATH` runs. A command that the caller judges, such as `git`, is asked about behind `nice` too.
+- `nice` is one of the shell's own commands; omp runs the program. It starts the program of that name, never a function or a utility of the shell, whose work would keep the shell's priority. Without a command, with a negative number, which needs a right, and with what GNU refuses, the `nice` on `PATH` runs. A command that the caller judges, such as `git`, is asked about behind every form of `nice`, also with `nohup`, `setsid` or a utility like `env` and `xargs` between them. The shell starts it then, without GNU's warning when a higher priority was not allowed.
 - At most 64 shells at a time.
 - Options of the host that nobody uses here are not there: decoding of output in other character sets, speech.
 
