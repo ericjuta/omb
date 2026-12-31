@@ -73,6 +73,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 | `store.test.ts`: a crash and a restart | `unit_found_tests` |
 | `build.test.ts` | dropped: no daemon is replaced |
 | `proc-units`, `proc-adopt`, `unit-lifecycle` | ported in `units_tests` and `unit_found_tests` without a server; the idle exit is in `daemon_server_tests` |
+| `test/bash-tool-commands`: a named service gets one `TERM` and the time for its cleanup (19.9.x, `9c77e1e69e`) | the daemon's part is in `units_tests`; what the shell process of a service does with the signal belongs to `omb_shell_host` |
 | `test/launch/terminal-lines`, `terminal-output` | ported in `terminal_tests` |
 | `launch`, `client`, `open-after-disconnect`, `board-register` | not ported one by one; tunnels, claims, starts that fail or hang, and lost connections are in `daemon_server_tests` and `units_tests` |
 | `reexec`, `touch`, `lsp-*` and `*-module` | those parts are missing |
