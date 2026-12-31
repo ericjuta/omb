@@ -14,6 +14,8 @@ fn preview(svg: [u8]) -> Vec<u8> needs { omb_fonts.SystemFonts } fails { omb_nat
 - `system_fonts()` looks through the font directories, which takes much longer than drawing. A program that draws more than once uses the service `SvgPainter` with its layer `Live()`: it looks once, and gives each picture its own `Fonts`.
 - SVG and SVGZ are told apart by their first bytes.
 - The picture is drawn at `scale` times its own size and shrunk to fit the limits. The limits together may not exceed 16,777,216 pixels.
+- All SVG files of a picture, those in `data:` links included, share one `SvgBudget`. `rasterize_svg_within` takes one from you: call its `stop()` from another task when the time is up or nobody waits any more, and the drawing fails at its next step. `SvgOptions.work` limits the steps of drawing; with fewer, no single step lasts long.
+- Whoever changes the reader or the drawing: charge before the work, by the bytes that are read or kept (`svg/budget.blood`). Read attributes through `Doc.own` and `Doc.attr_span`, go through siblings with `Doc.next`; these pay by themselves, and find nothing any more once the budget is over.
 - With `cell` the limits round down to whole cells, and the canvas has transparent pixels to the right and below up to whole cells.
 - No file is read but fonts. Pictures inside count only as `data:` links.
 - `draw_svg` gives the same picture as a `Surface` in place of a PNG.

@@ -34,7 +34,12 @@ Limits that upstream lacks. Beyond them the file is refused with an error, unles
 
 | What | Limit |
 | --- | --- |
-| SVGZ, unpacked | 256 MiB |
+| SVG files of a picture together, unpacked | 64 MiB |
+| Nodes of all these files: read, repeated and drawn | 3,000,000 |
+| Steps of reading and converting all of them | 1,000,000,000 (a byte of a value each time it is read, an element on the way to one, a rule that is tested, a quarter of a point) |
+| Bytes of the lists that are made for all of them | 1 GiB: texts, nodes, attributes, paths, letters, fonts that are read. What is freed again counts too |
+| Names of namespaces and entities | 256 bytes |
+| Attributes of one element | 65,536 |
 | Text that entities make | 32 MiB |
 | Elements; of these repeated by `use` | 1,000,000; 100,000 |
 | Namespace bindings at one place | 1000 |
@@ -44,11 +49,14 @@ Limits that upstream lacks. Beyond them the file is refused with an error, unles
 | Points of a path that is filled; stroked | 4,000,000; 1,000,000 |
 | Characters shaped, each font anew | 20,000,000 |
 | Fonts asked for missing characters | 40,000 times for each `Fonts`, 32 for each piece of text; then the box for missing glyphs |
-| SVG files in each other | 6, the inner one is left out |
+| SVG files in each other | 6, the inner one is left out. The other limits of this table count for each file, the first four for all of them together |
 | Pixels of a picture inside | 32,000,000, it is left out |
 | Pixels of layers, masks and pictures at one time | 100,000,000 |
-| Steps of drawing | 1,000,000,000 (a pixel is one, or an eighth in a plain colour; a path at least 500, a layer 1000) |
+| Steps of drawing | 1,000,000,000 (a pixel is one, or an eighth in a plain colour; one of a picture inside eight, by its header; a point sixteen, on a stroke eighty; a path at least 500, a layer 1000) |
+| Dashes of a path and pieces of its curves | 4,000,000, then it has none |
 | Octaves of `feTurbulence` | 24; more add less than one step of a colour |
+
+What the worst file that is allowed costs, by reading the code and not measured: the two counts of steps, with 1 to 5 nanoseconds for most of them, so 2 to 10 seconds on one core; and 1 GiB of lists, up to twice that while they grow, with 400 MB of pixels beside them, 130 MB for the picture that is being unpacked, and up to eight times the length of the one value that is being read. An ordinary element costs a few hundred steps and less than 1500 bytes, so refusals begin near 750,000 elements.
 
 Frames:
 
@@ -77,7 +85,7 @@ All but a handful are the same byte for byte, those with text among them. The re
 
 Measured once and not recorded: 1500 random shapes and strokes, 645 more charts and the cases above, 2614 pictures in all, of which 2602 were the same and 46 of 67,928,079 pixels differed by more than 8. With the fonts of one machine (61 faces) `SystemFonts.Host` found the same faces and generic families as fontdb, and a line of text that needs other fonts came out the same.
 
-`fixtures/errors.txt` holds usvg's answers to 61 broken files. `damaged_tests` draws 5712 damaged cases, 998 runs of random bytes, and 24 files made to take without end; for the latter the steps of drawing are cut to a tenth, because the test build is slow. With all steps, in a release build on a machine with six times more work than cores, the slowest took 12 seconds.
+`fixtures/errors.txt` holds usvg's answers to 61 broken files. `damaged_tests` draws 5712 damaged cases, 998 runs of random bytes, and 26 files made to take without end; for the latter the steps of drawing are cut to a tenth, because the test build is slow. With all steps, in a release build on a machine with six times more work than cores, the slowest took 12 seconds.
 
 A chart of `ca_charts` at 960 x 720 pixels, the least of 100 runs on the same busy machine in a release build: bars 6.5 ms to draw and 16.6 ms with the PNG, against 6.1 and 24.3 ms upstream; a treemap 11.1 and 18.8 against 9.9 and 24.1; a scorecard 6.6 and 17.3 against 4.3 and 22.7.
 
