@@ -5,7 +5,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 ## Missing
 
 - All other tools of upstream; `MISSING_TOOL_NAMES` has their names.
-- Of `ask`: pictures and diagrams (their words are shown instead), notes on an option, pasted pictures in answers, speech, the notification `ask.notify`, and what was already filled in when a message of the user closes the form.
+- Of `ask`: diagrams (their source is shown instead), pasted pictures in answers, speech, the notification `ask.notify`, and what was already filled in when a message of the user closes the form.
 - After `manage_skill` and `learn` the list of skills in the prompt stays as it was until the next start. `skill://<name>` finds a new skill at once.
 - Of `todo`: a list that is made with the first message (`todo.eager`), and other places for the list (`todo.backend`).
 - The rules of `toolInterceptor`: while `toolInterceptor.enabled` is on, every call is refused. omb says so once when it starts; the agent only reads that the user has turned it on.

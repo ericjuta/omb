@@ -110,7 +110,7 @@ def main():
         s.pump(3)
         check("a stopped agent asks its model nothing more", len(requests("BRAVO:")) == before, requests("BRAVO:")[before:])
 
-        check("the model reads who stopped it, and not to start it again", until(lambda: main_reads("The user stopped this agent. Do not start it or its work again"), 15), text())
+        check("a stop of the user makes the main agent ask its model nothing", not main_reads("The user stopped this agent."), text())
 
         choose("Alpha")
         s.send("\r")
@@ -123,7 +123,16 @@ def main():
         s.settle()
         check("x and r are letters there", row("Alpha") != "" and "stopped" not in row("Alpha"), text())
 
-        check("a message of the model does not wake it", until(lambda: main_reads("The user has stopped agent Bravo; only he can make it go on"), 30) and "stopped" in row("Bravo") and len(requests("BRAVO:")) == before, text())
+        s.send("\x1b")
+        s.settle()
+        type_("And now?")
+        check("with the next prompt the model reads who stopped it, and not to start it again", until(lambda: main_reads("The user stopped this agent. Do not start it or its work again"), 15), text())
+        woke = until(lambda: main_reads("The user has stopped agent Bravo; only he can make it go on"), 30)
+        s.settle()
+        type_("/hub")
+        until(lambda: row("Bravo") != "", 15)
+        s.settle()
+        check("a message of the model does not wake it", woke and "stopped" in row("Bravo") and len(requests("BRAVO:")) == before, text())
 
         choose("Bravo")
         s.send("r")

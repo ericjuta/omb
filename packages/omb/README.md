@@ -162,6 +162,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/extension_command.py <empty scratch directory> <omb program>` runs a command of an extension while the agent rests, while it works and after a turn, and looks how soon its effects are there.
 
+`oracle/extension_dialogs.py <empty scratch directory> <omb program>` has an extension ask with a list, a field for a secret and a time, from a command, a tool and the start of the session, and shows its widget.
+
 `oracle/nexus.py <empty scratch directory> <omb program>` plays Fireworks Nexus: keys and their sources, old model names, a wrong model that answers, the end of a sign-in and `/usage`. With `PLUGIN=<checkout of omp-fireworks-nexus>` it also checks how that plugin is turned off.
 
 `oracle/server_redirects.py <empty scratch directory> <omb program>` has MCP servers redirect to another address, which must get no header, login, argument or refresh token.

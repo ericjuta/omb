@@ -334,14 +334,20 @@ def native_console(s):
     s.dump("native console and status")
     s.send("\x1b")
     s.until("the composer after closing the console", field)
+    # For a moment after a console no key counts, so that none meant for the program does something here.
+    s.pump(2)
 
 
 def native_hotkeys(s):
     s.start(s.spec["args"])
     if not s.until("the composer", field): return
     s.send("/hotkeys\r")
-    if not s.until("native hotkey groups", lambda name, n: n["k"] == "col" and n["p"].get("role") == "omp.hotkeys"): return
-    s.until("shortcut description", lambda _, n: n["k"] == "text" and "Toggle tool output expansion" in str(n["p"]))
+    if not s.until("the sheet of the keys", role("omp.overlay.report")): return
+    s.until("shortcut description", lambda _, n: "Toggle tool output expansion" in str(n["p"]))
+    s.pump(0.6)
+    s.send("\x1b")
+    s.until("the composer after closing the sheet", field)
+    s.pump(0.6)
     s.send("/help\r")
     s.until("help command group", lambda _, n: n["k"] == "text" and "Commands" in str(n["p"]))
     s.dump("native hotkeys and help")

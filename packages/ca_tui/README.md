@@ -13,15 +13,24 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `complete.blood` | the task that finds files |
 | `picker.blood` | lists to choose from |
 | `login.blood` | the form of a login |
-| `form.blood` | forms of `ask` and of MCP servers: keys, drawing, and what is read of a server's |
+| `form.blood` | forms of `ask`, of MCP servers and of extensions: keys, drawing, and what is read of a server's |
 | `ask_form.blood` | the form of the tool `ask`: made from the model's HTML, and its answers |
+| `form_edit.blood` | the texts that somebody types into a form, with their carets, and notes |
+| `form_deck.blood` | the cards of a `<booldeck>` |
+| `form_pictures.blood` | pictures in a form: where they come from, and how they are drawn |
+| `form_tern.blood`, `deck_tern.blood` | the same forms and cards in Tern, and what a click in them does |
+| `dialog_time.blood` | the time after which a question of an extension closes by itself |
+| `widgets.blood` | the lines of extensions above and below the message box |
 | `todo.blood` | the list of the tool `todo` above the prompt, and `/todo` |
 | `settings.blood` | the frame of `/settings`, whose screen is `omb_ca_settings_view` |
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
+| `console_dock.blood` | consoles that are put away, and going from one to the next |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
 | `view.blood` | the screen as nodes, and the look of each role |
 | `composer.blood` | for Tern: the working line, the messages that wait, the message box with its bar, and what comes back from them |
 | `question_tern.blood` | the question about a call for Tern, and what a click on it does |
+| `turn.blood` | thoughts that fold, tries that failed, summaries, small rows, and the way back to a prompt |
+| `turn_tern.blood` | the same for Tern, with the buttons of prompts, answers and errors |
 | `card.blood` | calls of tools |
 | `eval_card.blood` | calls of `eval` |
 | `approval.blood` | the question whether a call may run |
@@ -69,6 +78,7 @@ With `tui.native` the same `App` is described to Tern instead of being painted. 
 - The screen gets rows of text with colors, always only the newest picture. So the program cannot set the title, the clipboard, mouse or paste modes or the alternate screen of the real terminal, and there is nothing to give back after it.
 - Keys and pastes go to the program through the desk and nowhere else: not into a wish, the history of prompts, the session or the log.
 - The console in front has the whole keyboard; Escape ends the program. A question that comes meanwhile waits, and a program that starts while a question about a call of the session, a list, a login or a form has the keyboard waits for that. The question of an agent goes behind it.
+- A console that is put away (`ConsoleKeys.away`) gets no key and does not come to the front by itself. Its program runs on.
 - After the end the console stays until no key came for half a second, so that the rest of a password does not land in the field.
 
 

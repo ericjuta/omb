@@ -37,6 +37,7 @@ The command line of omb, and the one place where all services of the program mee
 | `commit_command.blood` | `/commit`, which asks the agent to commit its own changes |
 | `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |
+| `form_pictures.blood` | pictures for a form of `ask`: files that no restricted folder has, and addresses that the user has clicked on |
 
 ## Stages
 
