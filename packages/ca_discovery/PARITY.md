@@ -70,6 +70,16 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | `doctor --fix` for packages of marketplace plugins | runs Bun wherever a registry says | only in the plugin cache |
 | `omp-plugins.lock.json` | read once for each manager | read for every change, so changes of another program stay |
 | A package specifier that starts with `-` | passed to Bun, which takes it for an option | refused |
+| Addresses of marketplaces and of plugins in a catalog | also `http://`, `git://`, folders of this machine and helper programs of Git (`ext::`) | `https://`, `ssh://` and `git@host:path`; a folder only when the user types it as a marketplace |
+| Addresses with a login, a query or a `#` part, and archives | fetched; the address of a marketplace is stored with its login | refused before anything is fetched, and the message leaves the login out. This also goes for a marketplace that omp has stored |
+| A catalog whose server redirects | followed anywhere | only to `https://`, without a login |
+| `name@word` when no marketplace is called `word` (`classify_install_target`) | the npm package `name` with the tag `word`, which anybody can publish | an error; `npm:name@word` means the package. Versions and usual tags such as `latest` still mean npm |
+| `name@latest` or `name@2.0` when a marketplace is called so | the npm package | an error, because it can be both |
+| The packages of a plugin (`add_plugin_packages`) | Bun works in the plugin's folder with all variables, so the plugin's `.npmrc`, `bunfig.toml`, `.env`, `bun.lock` and `overrides` count | Bun works in a folder of omb's own with a `package.json` that omb wrote, without omb's keys. Nothing of the plugin but names and versions counts |
+| Dependencies from repositories, archives, addresses and folders, also those of other packages | fetched | refused by name |
+| A plugin that brings a `node_modules` | Bun fetches what is missing | kept when all that it needs is there, refused when only a part is |
+| `peerDependencies` of a plugin itself | fetched along with others | left out, since they are for its host; those of its packages are fetched |
+| Scripts of an npm plugin and its packages | those on Bun's own list run | none run |
 | Linking a directory that holds the plugin directory | done | refused |
 | A name that npm does not allow, as in `omp plugin uninstall a@1` | Bun runs first | refused at once |
 | A `bun.lock` that cannot be read | an upgrade fails | only `changed` cannot be told from it |
@@ -81,6 +91,9 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 
 The replay of omp's trees knows the differences for projects: 28 of the random trees have the plugins of the project inside of it, three of them lose the user's entry of the same id, and "a project's plugin hides the user's" is skipped. `project_plugins_tests.blood` has omb's own rules.
 
+Three files are omb's own and have nothing in omp to compare with. `plugin_tree.blood` checks and copies the files of a plugin and gives them one digest; `plugin_powers.blood` says what a plugin brings and what an update adds; `plugin_bun.blood` fetches packages from npm. Installing does not use them yet, nor `classify_install_target`: until then `marketplace.blood`, `plugin_manager.blood` and `plugin_doctor.blood` still start Bun in the folder of a plugin, as omp does, and no command reaches them. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
+
+What Bun does was looked at with Bun 1.5.0 and a registry on this machine, without a network: it writes no `bun.lock` with `--production`; it fetches an archive that a package deeper down names, and says so only in its lock file; it works in a folder further up when a `package.json` there has a list of `workspaces` that fits, and looks no further than the first list. The tests here use a script in the place of Bun.
 Three files are omb's own and have nothing in omp to compare with. `plugin_tree.blood` checks and copies the files of a plugin and gives them one digest; `plugin_powers.blood` says what a plugin brings and what an update adds; `plugin_store.blood` changes what is installed. Installing does not use them yet. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
 
 What `plugin_store.blood` does in another way than omp, which writes the same files:
@@ -126,6 +139,6 @@ Dropped from these files:
 | `substitute-plugin-root.test.ts` | the function works on single texts here; the recorded trees cover it |
 | `git-url.test.ts`, `plugin-install-git.test.ts`, `plugin-install-npm-dedupe.test.ts`, `plugin-install-validation.test.ts`, `plugin-doctor-version-drift.test.ts`, `marketplace/{cache,fetcher,manager,registry,source-resolver}.test.ts`, `slash-command-argument-hint.test.ts`, `skill-description-full.test.ts` | ported: as recorded sequences or in `plugin_safety_tests.blood`, `skill_refresh_tests.blood` and `routing_hints_tests.blood`, except the next lines |
 | pipes that fill up while Bun runs, simultaneous clones, no file left by a failed clone | tested in `omb_vcs`, which runs the programs |
-| commands of `omp plugin` (`plugin-install-local`, `plugin-config*`, `plugin-dry-run`, `plugin-uninstall-dry-run`, `plugin-upgrade-multiple`, `plugin-command`, `slash-commands/plugins`, `marketplace/{cli,slash-install-parser}`) | need the command line; what they call is compared above |
+| commands of `omp plugin` (`plugin-install-local`, `plugin-config*`, `plugin-dry-run`, `plugin-uninstall-dry-run`, `plugin-upgrade-multiple`, `plugin-command`, `slash-commands/plugins`, `marketplace/{cli,slash-install-parser}`) | need the command line; what they call is compared above. `classifyInstallTarget` of `marketplace/cli.test.ts` is ported in `plugin_sources_tests.blood`, but for the case in which an unknown marketplace means npm |
 | `skill-url-plugin-upgrade.test.ts` through sessions, `skill://` and RPC (most of its 24 cases) | need these; the search for a replaced skill is tested here |
 | `skill-descriptions-xdg.test.ts`: choice of the model (5), activity row (2), cost gate, end of a session with answers under way | belong to the session and its `HintModel` |

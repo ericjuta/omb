@@ -44,7 +44,7 @@ A session with extensions of its own gives them in `LoadOptions.extension_roots`
 `MarketplacePaths` and its functions install plugins of marketplaces for the user or the project, `PluginManager` npm packages, Git repositories and linked directories:
 
 ```blood
-provide { omb_ca_discovery.PluginTools.Live(bun_program), omb_ca_discovery.ExtensionTrial.Missing } {
+provide { omb_ca_discovery.PluginTools.Live(bun_program, secrets), omb_ca_discovery.ExtensionTrial.Missing } {
     let p = omb_ca_discovery.MarketplacePaths.usual(cwd, true)
     let _ = omb_ca_discovery.add_marketplace(p, "owner/repo")?
     let _ = omb_ca_discovery.install_plugin(p, "name", "marketplace", omb_ca_discovery.InstallOptions {})?
@@ -55,7 +55,7 @@ provide { omb_ca_discovery.PluginTools.Live(bun_program), omb_ca_discovery.Exten
 }
 ```
 
-`PluginTools` runs Git and Bun and fetches catalogs. `ExtensionTrial` loads the extensions of a new npm plugin to see whether they work; the program that has the extension host gives a layer for it. `auto_update(cwd, mode)` is for the start of omb, in a task of its own.
+`PluginTools` runs Git and Bun and fetches catalogs. `secrets` are the names of the variables with omb's own keys, which neither gets. `ExtensionTrial` loads the extensions of a new npm plugin to see whether they work; the program that has the extension host gives a layer for it. `auto_update(cwd, mode)` is for the start of omb, in a task of its own.
 
 Before a plugin may be used, these say what it is. None of them runs anything of it:
 
@@ -65,6 +65,18 @@ Before a plugin may be used, these say what it is. None of them runs anything of
 | `read_plugin_tree(dir)` | the same digest of a copy, to see whether somebody has changed it |
 | `plugin_powers(dir, form)` | what a session gets from it: code, MCP and language servers with their commands, hooks, tools, commands, skills, rules and prompts. Ask for the copy, not for a clone with its `.git` |
 | `compare_powers(before, after)` | what an update makes new, changes and removes |
+
+Where a plugin and its packages come from is decided by these. Installing does not use them yet:
+
+| Call | Result |
+|---|---|
+| `classify_install_target(typed, marketplaces)` | what a user has asked for: a folder, a plugin of a configured marketplace, a repository, or an npm package. `name@word` without a marketplace `word` is an error; `npm:name@word` means the package |
+| `fetch_npm_plugin(name, version, to, work)` | puts an npm package into the new folder `to`, without what it needs |
+| `add_plugin_packages(dir, work)` | fetches what the copy of a plugin needs from npm into its `node_modules`, and lists it with versions and checksums |
+
+Bun never works in a plugin's folder: a plugin's `.npmrc`, `bunfig.toml`, `.env` or linked `node_modules` would tell it where to send keys, what to run and where to write. It gets a folder in `work` with a `package.json` that omb wrote, and what it leaves is taken back with `copy_plugin_tree`. `work` is a folder that only the user may enter; use one for each install, and remove it afterwards. Repositories, archives, addresses and folders are refused as dependencies, also deeper down.
+
+Addresses of repositories and catalogs must be `https://`, `ssh://` or `git@host:path`, without a login, a query or a `#` part, and no archive. Only a folder that the user has typed may be on this machine.
 
 `PluginStore` changes what is installed, all of a change or nothing. Nothing calls it yet:
 
