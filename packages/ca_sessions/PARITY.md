@@ -56,6 +56,7 @@ What this version cannot read is refused with an error that says so. It is never
   - A line without its end, from a process that was killed, does not take the next one with it.
 - A session file called `..jsonl` or `...jsonl` has no directory. In upstream its directory is the folder of all sessions of the project, or the one above it, and deleting the session deletes that.
 - A write never creates a session file that is missing: it is written anew from memory as a whole. Upstream opens it for appending first.
+- A session that was deleted together with its directory, as those of agents are with the session above them, stays deleted whatever comes next: an entry, a rewrite, a name. It goes on in memory without a word, and a move or a new session is saved again. In omp this holds only while the file is open for appending; the first entry after opening or rewriting it makes the directory and a file without a header.
 - The title is written over an existing title slot only, never over other bytes at the start of a file.
 - A new `history.db`, with its `-wal` and `-shm`, is for the user only (0600). omp makes it with the permissions of the umask, and one that is there keeps its own.
 - Deleting a session deletes its directory only if the path ends in `.jsonl`.
@@ -112,6 +113,7 @@ These are ported by what they check:
 | `session-manager/migration` | 2 | 2 | |
 | `session-manager/move-to` | 27 | 5 | writes during a move, which cannot happen here; pausing other processes. Merging two directories in full (607-743): one test has the case of a taken name |
 | `session-manager/new-session-boundary` | 5 | 2 | other terminals and other projects |
+| `session-manager-atomic-rewrite-race` | 19 | 6 | writes and groups of entries that overlap, which cannot happen here (12); a writer that races every retry |
 | `session-manager/save-entry` | 1 | 1 | |
 | `session-manager/session-id` | 3 | 2 | the form of new ids |
 | `session-manager/session-on-disk` | 1 | 1 | |
