@@ -51,7 +51,7 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 - `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
 - `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one after a question. A spent reset is gone.
 
-None of these commands runs in the shell of an agent.
+None of these commands runs in the shell of an agent or in its `eval` cells.
 
 ## Keys, logins and saved resets
 
@@ -60,7 +60,7 @@ None of these commands runs in the shell of an agent.
 - `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
 - `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one after a question. A spent reset is gone.
 
-None of these commands runs in the shell of an agent.
+None of these commands runs in the shell of an agent or in its `eval` cells.
 
 ## Run one tool yourself
 
