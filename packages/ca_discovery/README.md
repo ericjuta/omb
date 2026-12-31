@@ -57,6 +57,15 @@ provide { omb_ca_discovery.PluginTools.Live(bun_program), omb_ca_discovery.Exten
 
 `PluginTools` runs Git and Bun and fetches catalogs. `ExtensionTrial` loads the extensions of a new npm plugin to see whether they work; the program that has the extension host gives a layer for it. `auto_update(cwd, mode)` is for the start of omb, in a task of its own.
 
+Before a plugin may be used, these say what it is. None of them runs anything of it:
+
+| Call | Result |
+|---|---|
+| `copy_plugin_tree(from, to)` | copies a plugin without `.git`, and refuses links that lead out of it, link loops, pipes, sockets, devices, and more than 20,000 files or 256 MiB; the digest covers every path, mode and content |
+| `read_plugin_tree(dir)` | the same digest of a copy, to see whether somebody has changed it |
+| `plugin_powers(dir, form)` | what a session gets from it: code, MCP and language servers with their commands, hooks, tools, commands, skills, rules and prompts. Ask for the copy, not for a clone with its `.git` |
+| `compare_powers(before, after)` | what an update makes new, changes and removes |
+
 A plugin that a project names counts only when its directory lies in the project or is the copy in the user's cache, and never in the place of one that the user has. `ListedRoots.warnings` has the reason for each that is left out.
 
 What is written and removed: `marketplaces.json`, and below `~/.omp/plugins` and the project's `.omp/plugins` the registries, `package.json`, `bun.lock`, `omp-plugins.lock.json`, `node_modules/<package>` and the two caches. A registry can come with a repository, so a path in one never makes anything outside of the cache go. `plugin_files.blood` has the only functions that remove something.

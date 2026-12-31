@@ -80,6 +80,8 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 
 The replay of omp's trees knows the differences for projects: 28 of the random trees have the plugins of the project inside of it, three of them lose the user's entry of the same id, and "a project's plugin hides the user's" is skipped. `project_plugins_tests.blood` has omb's own rules.
 
+Two files are omb's own and have nothing in omp to compare with. `plugin_tree.blood` checks and copies the files of a plugin and gives them one digest; `plugin_powers.blood` says what a plugin brings and what an update adds. Installing does not use them yet. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
+
 MCP servers of plugins in Claude Code's format, on purpose: `${CLAUDE_PLUGIN_ROOT}` and `${OMP_PLUGIN_ROOT}` are filled in in the address, the headers and the login too, as in omp's own plugins. omp fills those in without them. A server that is the same as one of omp's own plugins with that is left out as a duplicate.
 
 MCP servers of `opencode.json`, on purpose: `{env:NAME}` and `{file:path}` are filled in only within the texts of an entry. OpenCode and omp fill in the whole file before they read it, so a reference in a name or a comment, or a value with a quote in it, could turn an entry into another one than the user has allowed. A file that is JSON only after it was filled in names no servers here.
