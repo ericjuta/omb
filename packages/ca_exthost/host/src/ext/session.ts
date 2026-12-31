@@ -36,7 +36,7 @@ import { allowFiles, chooseFile, watchLoading } from "./guard";
 import { messageOf } from "./exposed";
 import { jobManager } from "./jobs";
 import { type ProviderRegistration, toWireRegistration } from "./provider";
-import { createSessionUi, type SessionUi, type UiFeatures } from "./ui";
+import { createSessionUi, isSilent, type SessionUi, type UiFeatures } from "./ui";
 
 /** The root of the project, by its real path. */
 export interface ProjectPlace {
@@ -189,6 +189,9 @@ export class HostSession {
 				open: request => call("annotations.open", { session, request }),
 			}),
 		);
+		// A guard that asks nobody without an interface has to see that an agent has none.
+		const hasUI = this.runner.hasUI.bind(this.runner);
+		this.runner.hasUI = () => hasUI() && !isSilent();
 		// Approvals are gated in omb, which therefore also knows the open ones.
 		Object.defineProperty(this.runner, "approvalBroker", {
 			value: {

@@ -17,7 +17,7 @@ forbid or change an agent, what you type or a command of yours. The line then sa
 |---|---|
 | events and hooks (`pi.on`) that a session does not tell yet: all but those in `TOLD_KINDS` and `ASKED_KINDS` of `omb_ca_session` (`extension_feed.blood`); shortcuts, renderers, todo backends, file fallbacks | leave the extension out, or stop the start |
 | `shellEnv` and `onSession` of a tool | the same |
-| `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage`, `appendEntry`, `abort` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` but for the list of models | fail at the call |
+| `ctx.ui` but for `notify`, `setStatus`, `select`, `confirm`, `input`, `editor`, `searchSelect` and widgets of plain lines (`custom`, a view of its own, is refused before anything of it runs; a drawn widget is refused once in words; the others, such as `setTitle`, are refused once in the conversation); `pi.sendMessage` and all other calls into the session but for `sendUserMessage`, `appendEntry`, `abort` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` but for the list of models | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | custom tools and commands in TypeScript or JavaScript that are no extensions (`.omp/tools/`, `.omp/commands/<name>/index.ts`) | the start names their files and leaves them out |
 
@@ -47,7 +47,7 @@ forbid or change an agent, what you type or a command of yours. The line then sa
     lets them through.
   - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model.
 - **Another session** (`/new`, `/clear`, `/resume`, `/fork`) begins with a new process, so extensions hear `session_shutdown` and `session_start`, and never `session_switch`, `session_clear` or `session_branch`.
-- **Agents** of a session, however deep, go past `tool_call` and `tool_result` of the session's extensions, with the session's `ctx`. The other events, the tools and the commands of extensions are not there for them; in omp they are. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
+- **Agents** of a session, however deep, go past `tool_call` and `tool_result` of the session's extensions, with the session's `ctx`. As in omp they have no interface: `ctx.hasUI` is false then, and a dialog is answered at once as if it was closed, so no agent waits for the user there. The other events, the tools and the commands of extensions are not there for them; in omp they are. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
 - **Tools turned on or off** with `pi.setActiveTools` change with the next prompt; in omp with the next request.
 - **Commands** (`pi.registerCommand`) run at once, also while the agent works. omb's own commands and the user's files come first. Not yet: completions of their arguments, and commands in a prompt of `-p`.
 - **A changed `content` of `tool_result` that omb cannot read**: the model is told that the result was left out, and the user is told why. omp sends what the extension gave, whatever it is. In both the model never gets the original then. When a handler throws or takes too long, the original goes on, as in omp.
@@ -59,7 +59,15 @@ forbid or change an agent, what you type or a command of yours. The line then sa
 - **`tool_result`** hears of a result without secrets, and what it makes of it is cleaned again. Once the call was stopped nobody waits for it, and the model gets only a line that the output is left out; in omp the handler still hears of it and the call waits. Neither program shows it what comes on another way: updates while a tool runs, which only the screen gets, and what a job in the background or an agent says when it is done, which comes as a message. `context` has those.
 - **`input`** runs in the interactive mode only, as in omp, but also before a message to the working agent. A text that an extension has changed goes to the agent as it stands, with a line that says so. It calls no skill and no command but one of an
   extension, and takes only files of the project along; in omp it counts as typed. An extension that fails there refuses the text, which goes back to the prompt; omp goes on without it.
-- **Dialogs and notices** say which extension they are from.
+- **Dialogs, notices and widgets** say which extension they are from.
+- **Questions of extensions** (`ctx.ui.select`, `confirm`, `input`, `editor`):
+  - Closed, stopped by their signal or without a screen they have no answer, as in omp. omb also ends them with the call of a tool or the event that asks: when the user stops the run, the question goes away. In omp one without a `signal` of its own stays.
+  - `timeout` counts as in omp from when it is the turn of the question, each key begins it anew, and `onTimeout` is called. A list then gives the chosen line or its first one. For `confirm` omp answers yes then, because Yes stands first; omb answers no. A list that never was on the screen has no answer.
+  - Not there: `onTimeoutStart`, `onTimeoutReset`, `onLeft`, `onRight`, `onExternalEditor`, the marks of `selectionMarker`, `icon`, and what the user had pointed at in a list without choosing it.
+  - `searchSelect` is what omp does where a list cannot change while it is open: a list with "Load more…" and "Search…", and a field.
+- **Widgets** (`setWidget`): lines without colors, at most ten of each as in omp, and all together at most a quarter of the screen. They are not there while a question, a form, a list or a login is open, and go when the host ends.
+  Changes within a tenth of a second are shown as one.
+- **`setHeader` and `setFooter`** do nothing, as in omp's terminal.
 - **`pi.sendUserMessage`** gives the agent a message of the extension, with its name on the screen and in the session; in omp it looks like the user's. Text only.
 - **`pi.setActiveTools`** cannot turn on a tool that `--tools` or the definition of an agent left out.
 - **Programs that an extension starts** (`pi.exec`) run without a question and without the variables that extensions do not see. They end with the session; one that must go on has to be started detached, in a session of its own.
@@ -186,7 +194,7 @@ bundle is built from, with the native addon and built-in tools in another proces
   providers in the other process, with a `fetch` the test supplies.
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
 - One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
-- 83 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- 86 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
 - `oracle_tests.blood` loads the small extensions of `oracle/cases.ts` and compares with what omp's own loader, runner and tool adapter made of them
   (`fixtures/tools.json`): 23 tools, 6 files that do not load, 49 calls with arguments, approval, reports, results and errors. The words of
   every error are the same. Not in it: what the agent loop does before and after a call, which `omb_agent` compares itself.

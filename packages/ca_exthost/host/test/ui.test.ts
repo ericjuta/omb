@@ -13,7 +13,7 @@ async function session(body: string, options: SessionOptions = {}): Promise<Test
 	const started = await openSession({
 		files: { "ext.ts": `export default pi => pi.registerCommand("go", { handler: async (args, ctx) => {\n${body}\n} });` },
 		extensions: ["ext.ts"],
-		initialize: { mode: "tui", ui: { composer: true, searchSelect: true, supportsEditor: true }, features: { commands: true } },
+		initialize: { mode: "tui", ui: { composer: true, searchSelect: true, supportsEditor: true, drawing: true }, features: { commands: true } },
 		...options,
 	});
 	open.push(started);
@@ -62,18 +62,72 @@ test("a handler of an event asks under the name of its extension, and a command'
 	expect(await told(s, "notify")).toMatchObject({ message: "an event", extension: s.opened.extensions[0].resolvedPath });
 });
 
-test("aborting a dialog's signal cancels it in omb and rejects in the extension", async () => {
+test("aborting a dialog's signal cancels it in omb, and the extension gets no answer", async () => {
 	const never = Promise.withResolvers<Json>();
 	const s = await session(
-		`const c = new AbortController(); const asked = ctx.ui.confirm("t", "m", { signal: c.signal }); setTimeout(() => c.abort(new Error("changed my mind")), 0);
-		try { await asked; } catch (error) { pi.appendEntry("e", error.message); }`,
+		`const c = new AbortController(); const asked = ctx.ui.select("t", ["a"], { signal: c.signal }); setTimeout(() => c.abort(new Error("changed my mind")), 0);
+		pi.appendEntry("e", [typeof await asked, await ctx.ui.confirm("t", "m", { signal: c.signal })]);`,
 		{ handlers: { "ui.request": () => never.promise } },
 	);
 	const run = go(s);
 	await s.omb.until(() => s.omb.log.some(m => m.method === "$/abort"));
-	never.reject(new Error("changed my mind"));
+	never.resolve(undefined);
 	await run;
-	expect(entries(s)).toEqual(["changed my mind"]);
+	expect(entries(s)).toEqual([["undefined", false]]);
+	expect(s.omb.log.filter(m => m.method === "ui.request")).toHaveLength(1);
+});
+
+test("a dialog belongs to the call that asks: a stopped tool waits for none, and an agent's call asks nobody", async () => {
+	const s = await session("", {
+		files: {
+			"ext.ts": `export default pi => {
+				pi.registerCommand("go", { handler() {} });
+				pi.registerTool({ name: "t", label: "T", description: "d", parameters: pi.zod.object({}), async execute(id, params, signal, onUpdate, ctx) {
+					return { content: [{ type: "text", text: String(await ctx.ui.input("Name")) }] };
+				} });
+				pi.on("tool_call", async (_event, ctx) => ({ block: true, reason: [ctx.hasUI, await ctx.ui.confirm("Sure?", "x")].join() }));
+			}`,
+		},
+		handlers: { "ui.request": ({ kind }) => (kind === "confirm" ? true : new Promise(() => {})) },
+	});
+	const call = { toolCallId: "1", toolName: "bash", input: {} };
+	expect((await s.emit("tool_call", call)).result.reason).toBe("true,true");
+	expect((await s.emit("tool_call", call, { ui: false })).result.reason).toBe("false,false");
+	expect(s.omb.log.filter(m => m.method === "ui.request")).toHaveLength(1);
+	const signal = s.omb.signal();
+	void s.omb.request("tool.run", { session: s.id, tool: "t", toolCallId: "1", params: {}, signal: signal.tag, hasUI: true }).catch(() => {});
+	await s.omb.until(() => s.omb.log.some(m => m.method === "ui.request" && m.params.kind === "input"));
+	// omb ends the question itself, by the signal that it knows.
+	expect(s.omb.log.findLast(m => m.method === "ui.request").params.signal).toMatchObject({ __rpc: "back", id: signal.tag.id });
+});
+
+test("without a list that omb can change, searchSelect asks with a list and a field", async () => {
+	const s = await session(
+		`const found = { "": [{ label: "one", value: { n: 1 } }], tw: [{ label: "two", value: { n: 2 } }] };
+		pi.appendEntry("p", await ctx.ui.searchSelect("Pick", { noun: "things", search: async query => ({ items: found[query] }) }));`,
+		{
+			initialize: { mode: "tui", ui: {}, features: { commands: true } },
+			handlers: { "ui.request": ({ kind, items }) => (kind === "input" ? "tw" : items.includes("two") ? "two" : "Search things…") },
+		},
+	);
+	await go(s);
+	expect(entries(s)).toEqual([{ n: 2 }]);
+});
+
+test("an omb that draws nothing refuses custom at once, and a drawn widget once in words", async () => {
+	const s = await session(
+		`try { await ctx.ui.custom(() => { pi.appendEntry("ran", true); return { render: () => ["x"] }; }); } catch (error) { pi.appendEntry("e", error.message); }
+		ctx.ui.setFooter(() => ({ render: () => ["foot"] }));
+		ctx.ui.setWidget("w", ["plain"]);
+		for (let n = 0; n < 20; n++) ctx.ui.setWidget("w", () => ({ render: () => ["n" + n] }));`,
+		{ initialize: { mode: "tui", ui: {}, features: { commands: true } } },
+	);
+	await go(s);
+	expect(entries(s)).toEqual([expect.stringContaining("omb does not offer extensions `ui.custom` yet")]);
+	expect(await told(s, "notify")).toMatchObject({ type: "warning", message: expect.stringContaining("plain lines only"), extension: s.opened.extensions[0].resolvedPath });
+	const kinds = s.omb.notes.filter(n => n.method === "ui.tell").map(n => n.params.kind);
+	expect(kinds.filter(kind => kind === "notify")).toHaveLength(1);
+	expect(new Set(kinds)).toEqual(new Set(["lines", "unmount", "notify"]));
 });
 
 test("a custom view gets keys, asks to be drawn again and ends with its result", async () => {

@@ -1,4 +1,5 @@
 /** `ctx.ui` of one session: dialogs and notices are omb's, views and their callbacks stay here. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type {
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
@@ -6,6 +7,7 @@ import type {
 	ExtensionUiHost,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { ExtensionHostUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { searchSelect } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/search-select";
 import type { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { extensionTheme } from "@oh-my-pi/pi-coding-agent/ui/extensions/render-output";
 import { createRoot, signal } from "@oh-my-pi/pi-tui/reactive";
@@ -26,6 +28,26 @@ export interface UiFeatures {
 	readonly composer?: boolean;
 	readonly supportsEditor?: boolean;
 	readonly timeoutStartsOnPresentation?: boolean;
+	/** omb shows views that an extension draws. Without it `custom` fails at once, and a drawn widget is refused in words. */
+	readonly drawing?: boolean;
+}
+
+/** For whom extension code runs now. */
+interface DialogScope {
+	/** The call that it works on: once that is stopped, nobody waits for its questions any more. */
+	readonly signal?: AbortSignal;
+	/** An agent has no interface, so nobody is asked. */
+	readonly silent?: boolean;
+}
+const dialogScope = new AsyncLocalStorage<DialogScope>();
+
+export function withDialogs<T>(scope: DialogScope, run: () => T): T {
+	return dialogScope.run(scope, run);
+}
+
+/** Whether extension code runs for an agent, which has no interface. */
+export function isSilent(): boolean {
+	return dialogScope.getStore()?.silent === true;
 }
 
 /** A theme as it crosses: the theme file and what the terminal can draw. */
@@ -62,10 +84,19 @@ export function createSessionUi(
 	report: (event: string, error: unknown, owner?: string) => void,
 ): SessionUi {
 	const tell = (kind: string, params: Params = {}): void => notify("ui.tell", { session, kind, ...params });
-	const ask = (kind: string, params: Params, options?: object): Promise<any> => {
-		const { signal: abort, ...rest } = (options ?? {}) as { signal?: AbortSignal };
-		abort?.throwIfAborted();
-		return call("ui.request", { session, kind, ...params, options: rest, signal: abort });
+	/** As upstream, a question that was stopped has no answer, and is no error. */
+	const ask = async (kind: string, params: Params, options?: object): Promise<any> => {
+		const { signal: own, ...rest } = (options ?? {}) as { signal?: AbortSignal };
+		const scope = dialogScope.getStore();
+		if (scope?.silent) return undefined;
+		const abort = own && scope?.signal ? AbortSignal.any([own, scope.signal]) : (own ?? scope?.signal);
+		if (abort?.aborted) return undefined;
+		try {
+			return await call("ui.request", { session, kind, ...params, options: rest, signal: abort });
+		} catch (error) {
+			if (abort?.aborted) return undefined;
+			throw error;
+		}
 	};
 	const read = (name: string): any => callSync("ui.get", { session, name });
 
@@ -94,11 +125,23 @@ export function createSessionUi(
 			}
 		},
 	});
+	/** Places that got words instead of a view: an extension may set one many times a second. */
+	const refused = new Set<string>();
+	const refuse = (place: string, params: Params, why: string): void => {
+		tell("unmount", params);
+		if (refused.has(place)) return;
+		refused.add(place);
+		tell("notify", { extension: params.owner, type: "warning", message: `The widget "${params.key}" is not shown: ${why}` });
+	};
 	const mount = (place: string, factory: ExtensionUiFactory | readonly string[] | undefined, params: Params): void => {
+		// Upstream's terminal shows no header and no footer of extensions either.
+		if (!features.drawing && params.place !== "widget") return;
 		const previous = mounted.get(place);
 		mounted.delete(place);
-		if (factory === undefined) tell("unmount", params);
-		else if (typeof factory !== "function") tell("lines", { ...params, lines: [...factory] });
+		if (factory === undefined || factory === null) tell("unmount", params);
+		else if (Array.isArray(factory)) tell("lines", { ...params, lines: [...factory] });
+		else if (typeof factory !== "function") refuse(place, params, "widget content must be a string array or a render function");
+		else if (!features.drawing) refuse(place, params, "omb shows widgets of plain lines only, and does not draw those of an extension yet");
 		else {
 			let component: Component | undefined;
 			const onError: ReportError = error => report(place, error, params.owner as string | undefined);
@@ -111,6 +154,8 @@ export function createSessionUi(
 
 	const customs = new Map<number, (reason: unknown) => void>();
 	const custom = async <T>(factory: ExtensionCustomFactory<T>, options: ExtensionCustomOptions = {}): Promise<T> => {
+		if (isSilent()) return undefined as never;
+		if (!features.drawing) throw new Error("omb does not offer extensions `ui.custom` yet: it cannot draw a view of an extension");
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		let component: Component | undefined;
 		let disposeOwner: (() => void) | undefined;
@@ -185,10 +230,15 @@ export function createSessionUi(
 	const dialogs = (extension?: string) => {
 		const named = (params: Params): Params => (extension === undefined ? params : { ...params, extension });
 		const askAs = (kind: string, params: Params, options?: object) => ask(kind, named(params), options);
-		return {
+		const basic = {
 			select: (title, options, dialog) => askAs("select", { title, items: options }, dialog),
-			confirm: async (title, message, dialog) => (await askAs("confirm", { title, message }, dialog)) === true,
 			input: (title, placeholder, dialog) => askAs("input", { title, placeholder }, dialog),
+			notify: (message, type) => tell("notify", named({ message, type })),
+			setStatus: (key, text) => tell("status", named({ key, text })),
+		} satisfies Partial<ExtensionHostUIContext>;
+		return {
+			...basic,
+			confirm: async (title, message, dialog) => (await askAs("confirm", { title, message }, dialog)) === true,
 			editor: (title, prefill, dialog, editor) => askAs("editor", { title, prefill, editor }, dialog),
 			askDialog: optional(features.askDialog, (questions, dialog) => askAs("ask", { questions }, dialog)),
 			formDialog: optional(features.formDialog, (html, dialog) => askAs("form", { html }, dialog)),
@@ -197,7 +247,9 @@ export function createSessionUi(
 			),
 			approve: optional(features.approve, (prompt, dialog) => askAs("approve", { prompt }, dialog)),
 			openTerminal: optional(features.openTerminal, request => askAs("openTerminal", { request })),
-			searchSelect: optional(features.searchSelect, async (title, source, dialog) => {
+			searchSelect: async (title, source, dialog) => {
+				// Without a list that omb can change while it is open: upstream's way for such interfaces, a list and a field in turn.
+				if (!features.searchSelect) return searchSelect(basic, title, source, dialog);
 				// Values may be anything; only their number crosses.
 				const values: unknown[] = [];
 				const numbered = (items: readonly { value: unknown }[]) => items.map(item => ({ ...item, value: values.push(item.value) - 1 }));
@@ -218,9 +270,7 @@ export function createSessionUi(
 					dialog,
 				);
 				return typeof picked === "number" ? (values[picked] as never) : undefined;
-			}),
-			notify: (message, type) => tell("notify", named({ message, type })),
-			setStatus: (key, text) => tell("status", named({ key, text })),
+			},
 		} satisfies Partial<ExtensionHostUIContext>;
 	};
 

@@ -16,7 +16,7 @@ import { keepToBundle } from "./guard";
 import { exposed, messageOf } from "./exposed";
 import { importLiveObjects } from "./objects";
 import { allSessions, forgetModules, HostSession, sessionById } from "./session";
-import { applyTheme, setTerminalSize, type WireTheme } from "./ui";
+import { applyTheme, setTerminalSize, type WireTheme, withDialogs } from "./ui";
 
 interface InitParams {
 	readonly cwd: string;
@@ -116,8 +116,8 @@ export function start(): void {
 		forgetModules();
 	});
 
-	serve("ext.emit", params => emit(sessionById(params.session), params));
-	serve("ext.context", params => emitContext(sessionById(params.session), params));
+	serve("ext.emit", params => withDialogs({ signal: params.signal, silent: params.ui === false }, () => emit(sessionById(params.session), params)));
+	serve("ext.context", params => withDialogs({ signal: params.signal }, () => emitContext(sessionById(params.session), params)));
 	link.onNotify("bus.emit", ({ session, channel, data }) => sessionById(session).events.emit(channel, data));
 	serve("bus.watch", ({ session, channel, listener }) => {
 		const stop = sessionById(session).events.on(channel, data => void listener(data));
@@ -168,8 +168,10 @@ function serveTools(): void {
 			addAdditionalContext: (text: string) => additionalContext.push(text),
 		} as unknown as AgentToolContext;
 		const update = onUpdate && ((partial: unknown) => void Promise.resolve(onUpdate(partial)).catch(() => {}));
-		const result = await runner.runScoped(() =>
-			new RegisteredToolAdapter(registered(session, tool), runner).execute(toolCallId, params, signal, update, context),
+		const result = await withDialogs({ signal }, () =>
+			runner.runScoped(() =>
+				new RegisteredToolAdapter(registered(session, tool), runner).execute(toolCallId, params, signal, update, context),
+			),
 		);
 		return { result, additionalContext };
 	});

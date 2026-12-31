@@ -134,15 +134,18 @@ calls `sink(event)` with the events of section 8, "Model requests". omb cancels 
 
 `session.initialize` runs before the first event. `ui` lists what the interface can do (`askDialog`, `formDialog`,
 `declinableFormDialog`, `approve`, `searchSelect`, `openTerminal`, `composer`, `supportsEditor`,
-`timeoutStartsOnPresentation`); without `ui`, `ctx.hasUI` is false. `features` (`commands`, `sessionModes`, `ephemeralTurns`,
+`timeoutStartsOnPresentation`, `drawing`: views that an extension draws); without `ui`, `ctx.hasUI` is false. Without `drawing` the host
+refuses `ctx.ui.custom` itself, says once in words that a drawn widget is not shown, and leaves out header and footer. Without `searchSelect` it asks with
+`select` and `input` in turn, as upstream does then. `features` (`commands`, `sessionModes`, `ephemeralTurns`,
 `live`) names the optional members `ctx` has.
 
 Notifications from omb: `theme {json, options}`, `terminal {columns, rows}`, `bus.emit {session, channel, data}`.
 
 ## 6. `ext`: work
 
-**Events.** `ext.emit {session, event, signal, agent, model}` runs the handlers of `event.type` in order, with upstream's rules for chaining,
-blocking and timeouts, and answers `{result, changes}`. `result` is what upstream's runner returns for that event. `changes` holds
+**Events.** `ext.emit {session, event, signal, agent, model, ui}` runs the handlers of `event.type` in order, with upstream's rules for chaining,
+blocking and timeouts, and answers `{result, changes}`. `ui: false` says that the event is that of an agent without an interface: its handlers see `ctx.hasUI`
+as false, and their dialogs answer at once. `result` is what upstream's runner returns for that event. `changes` holds
 fields of the event that handlers changed in place, with their new values: omb must apply them (`tool_call` uses this for
 `input`). `agent` is another agent that shares the session's extensions; `model` is the model of a provider request. A handler
 that fails does not fail the call; it is reported with `ext.error {session, extensionPath, event, error, stack}`.
@@ -260,6 +263,8 @@ A stream function an extension registers with pi-ai's `registerCustomApi` runs i
 `openTerminal {request}` or `searchSelect {title, source}` (answer the item's number). (b) `ui.get {session, name}` with `name`
 `linkClicksAvailable`, `editorText`, `vimState`, `toolsExpanded` or `focused {component}`. `ui.themes`, `ui.loadTheme {name}`, `ui.setTheme
 {name}`. `ui.suspend` and `ui.resume` frame a time in which the extension owns the terminal.
+`signal` is that of the dialog's options, of the call that asks (`tool.run`, `ext.emit`, `ext.context`), or of both: a dialog ends with its call. One that has ended without an answer
+is answered `undefined`. When the time of `options.timeout` is over, omb calls `options.onTimeout` first.
 
 Notification `ui.tell {session, extension, kind, ...}`: `notify {message, type}`, `status {key, text}`, `workingMessage {message}`, `title {title}`,
 `editorText {text}`, `paste {text}`, `toolsExpanded {expanded}`, `rerenderMessage {timestamp}`, `refreshTranscript {ids}`, `composerShape {id,
