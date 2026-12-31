@@ -2,7 +2,8 @@
 //! for `oracle_tests.blood`. Usage: `edit-oracle <seed> <cases per mode> [mode]`.
 //!
 //! It needs a crate with path dependencies on `crates/edit` and `crates/ast` of oh-my-pi, `async-trait`,
-//! `serde_json` with `float_roundtrip`, and `tokio` with `rt` and `macros`.
+//! `serde_json` with `float_roundtrip`, and `tokio` with `rt` and `macros`. The crate `stencil-diff` that 19.9.1
+//! depends on can be a few lines that give the functions of `crates/diff` of 19.8.11 their new names.
 //! Start it with `scripts/offline`, and with HOME and the XDG directories in a scratch directory.
 use async_trait::async_trait;
 use omp_edit::{ApplyRequest, EditError, EditMode, EditResult, EditStore, EditWriter, FileOp, PathPolicy, Session, WriteRequest, WriteResponse, session::SessionConfig};
@@ -242,15 +243,21 @@ async fn run(case: &mut Value, dir: &PathBuf) {
 	case["early"] = early; case["late"] = late; case["result"] = result; case["changed"] = json!(changed); case["gone"] = json!(gone);
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() {
 	assert!(std::process::Command::new(std::env::var_os("OMB_OFFLINE").expect("start this with scripts/offline")).arg("--check").status().is_ok_and(|s| s.success()));
 	let a: Vec<String> = std::env::args().collect();
 	let (seed, count): (u64, usize) = (a[1].parse().unwrap(), a[2].parse().unwrap());
 	let dir = std::env::temp_dir().join(format!("edit-oracle-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap(); let dir = dir.canonicalize().unwrap();
+	let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 	for (k, mode) in ["hashline", "sloppy", "replace", "patch", "apply_patch"].into_iter().enumerate() {
 		if a.len() > 3 && a[3] != mode { continue; }
-		for i in 0..count { let mut r = Rng(seed.wrapping_mul(1_000_003).wrapping_add((k * 100_000_000 + i) as u64)); let mut c = generate(&mut r, mode); run(&mut c, &dir).await; println!("{c}"); }
+		for i in 0..count {
+			let mut r = Rng(seed.wrapping_mul(1_000_003).wrapping_add((k * 100_000_000 + i) as u64)); let mut c = generate(&mut r, mode);
+			// Upstream panics on some hunks. Such a case has no record, so it goes to standard error.
+			let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run(&mut c, &dir))));
+			if ran.is_err() { eprintln!("{c}"); continue; }
+			println!("{c}");
+		}
 	}
 	let _ = std::fs::remove_dir_all(dir);
 }

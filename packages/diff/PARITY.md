@@ -2,6 +2,8 @@
 
 Ports upstream `crates/diff` (`omp-diff`) at 19.8.11. Nothing is missing.
 
+omp 19.9.1 has no `crates/diff` any more. It takes the same functions, under some other names, from the crate `stencil-diff` of another repository, whose source was not at hand here. Its callers, the results that their tests expect and the characters that count as parts of words are the same as before. One difference shows in the callers: `crates/natives/src/diff.rs`, here `omb_natives_text`, compares texts exactly only up to 5,120 added and removed lines and uses a cheaper diff above that.
+
 ## API differences
 
 | omp-diff | omb_diff |

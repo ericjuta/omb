@@ -1,6 +1,6 @@
 # omb_edit parity
 
-Port of `crates/edit` (omp 19.8.11) for Linux: the modes `replace`, `patch`, `apply_patch`, `hashline` and `sloppy`, previews of arguments that are still arriving, snapshots and tags, the path policy, notebooks, prompts and grammars.
+Port of `crates/edit` (omp 19.9.1) for Linux: the modes `replace`, `patch`, `apply_patch`, `hashline` and `sloppy`, previews of arguments that are still arriving, snapshots and tags, the path policy, notebooks, prompts and grammars.
 
 ## Missing
 
@@ -30,32 +30,38 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 
 ## Behaviour
 
+An edit changes only what it was asked to change. `exact_bytes_tests.blood` checks this for all modes with tabs, blanks at the end of rows, both line endings, a byte order mark and a missing last newline. For that, omb differs from upstream:
+
+- In a file with both `\r\n` and `\n`, every line that an edit leaves alone keeps its ending. A new line gets that of the line whose place it takes, or of the one above. Upstream writes the whole file with the kind that comes first.
+- A hunk that only removes rows removes them with their line break. In the mode `patch`, without context, upstream leaves a blank row in their place, and one line break when nothing else is left of the file.
+- When a patch removes the last row of a file without a final newline, the blank rows above it stay. Upstream removes them too.
+- When `patch` finds a hunk only after it has collapsed repeated rows, the unchanged ones left keep the text of the file too. Upstream adapts them to the patch.
+- A notebook keeps its byte order mark, its line endings and its final newline. Upstream drops the first and the last and writes `\n`.
+
+Other differences:
+
+- A hunk of the mode `patch` that would match beyond the last line is refused. Upstream panics, which only ends the call there; in omb it would end the program.
 - `MV` of the hashline mode refuses a destination that exists, as the patch modes do. Upstream overwrites it.
 - An unchanged notebook cell keeps its numbers beyond the precision of a double, and its `\r\n`. Upstream rounds and rewrites them.
 - Arguments in JSON nested deeper than 256 levels are not repaired while they arrive.
 - In the modes `apply_patch` and `patch`, an added row that has the text of an old row at another indentation keeps the indentation of the patch, also when the hunk matched only loosely. Upstream then gives it the indentation of the old line, so a hunk that moves a line in or out can leave it where it was.
 - In the mode `patch`, a hunk is refused when one of its removed blank rows would fall on a line with text. When the file lacks the blank line, upstream deletes the line next to the hunk, or joins it to the new text if the hunk has no context.
-
-Later than 19.8.11:
-
-- In the body of an `apply_patch`, every row that begins with a blank, `+` or `-` is content (`8edad2109`, `6d1a4ec08`), also when it reads `--- x` or `+++ x`, as rows of Markdown, Lua or SQL do. 19.8.11 takes such rows for file headers and drops them without a word. The one exception is the file header of a git diff before the first hunk (`3dfdf34f`, `1d8c7027`, `febfe80f`, and from `15fdb1a1` that a bare `@@` may follow when the header names the file).
-- The rows that a hunk leaves unchanged keep every byte they have in the file, however loosely they matched, in the modes `apply_patch` and `patch` (`aa565d9c`, `d19c7613`). 19.8.11 can write the patch's spelling in their place, or another line. One gap stays, as upstream: when `patch` finds a hunk only after it has collapsed repeated rows, the ones left are adapted as before.
-- The description of the mode `sloppy` says that files in another repository need their own call (`912419108`); `omb_ca_files` refuses the others.
-- When a find of several lines misses, the suggested retry corrects each of its lines, or there is none (`a68762c1`, `17edf827`). 19.8.11 puts the one closest line in place of all of them, so the retry loses or repeats the others. One case goes beyond upstream: a blank first row of the find never takes in the text of the line above it.
+- In the retry that `sloppy` suggests for a missed find of several lines, a blank first row never takes in the text of the line above it.
 
 Kept from upstream, though you may not expect it:
 
-- A file with both `\r\n` and `\n` is written with the kind that comes first.
-- A file without a final newline gets none, and no blank rows at its end either: a patch that deletes its last row takes the blank ones before it along.
-- A notebook loses its byte order mark and final newline.
+- Blank rows that a patch adds at the end of a file without a final newline are left out.
+- `sloppy` removes the text of a last row without a final newline, but not the line break above it.
+- A notebook is written with an indentation of one space, as Jupyter does, whatever it had.
+- Without context, a hunk of the mode `patch` may match a part of a line, and then changes only that part.
 - When a write in a call with several files fails, the files before it stay written.
 
 ## Tests
 
-507 upstream, 505 here, some of them joined into one test. Left out: `plain_prefix_rebuilds_only_disk_and_unc_verbatim_prefixes` (Windows) and `snapshot_lookups_share_seen_line_provenance` (whether two results are the same `Arc`).
+All tests of upstream are here, some of them joined into one, but for three: `plain_prefix_rebuilds_only_disk_and_unc_verbatim_prefixes` and `resolves_tmp_under_the_temp_dir` (Windows), and `snapshot_lookups_share_seen_line_provenance` (whether two results are the same `Arc`).
 
-Added: `disk_writer_tests.blood` lets calls of the filesystem fail or change the file in between. `oracle_tests.blood` runs 300 generated edits, 60 for each mode, of which upstream refuses 132, and compares previews, replies, refusals and files with those of upstream. `fixtures/oracle.rs` made them. With `OMB_EDIT_ORACLE` it runs a longer file; 15,000 edits had no difference.
+Added: `disk_writer_tests.blood` lets calls of the filesystem fail or change the file in between. `oracle_tests.blood` runs 300 generated edits, 60 for each mode, of which upstream refuses 132, and compares previews, replies, refusals and files with those of upstream. `fixtures/oracle.rs` made them. With `OMB_EDIT_ORACLE` it runs a longer file.
 
-`fixtures/oracle.jsonl` was recorded from 19.8.11. Four cases were changed by hand to what the later code does: 98 and 118 for the retry of a missed find, 203 and 208 for unchanged rows.
+`fixtures/oracle.jsonl` was recorded from `crates/edit` of 19.9.1, but with `crates/diff` and the other crates of 19.8.11: 19.9.1 takes its diff from `stencil-diff`, which is in another repository and was not at hand. Case 221 was changed by hand, because omb leaves no blank row there. Of 15,000 further edits, 80 differed, each for a reason named under "Behaviour".
 
 `fixtures/apply_patch/scenarios` is from OpenAI Codex, under Apache-2.0; its licence is beside it.
