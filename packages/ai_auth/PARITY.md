@@ -57,6 +57,7 @@ The store:
 - A disabled login that cannot be opened stays when a login without an identity replaces all others; upstream deletes it.
 - `delete_cache_prefix` counts the prefix in characters, so a prefix with an emoji works.
 - A master key of more than 4096 bytes in the keyring is an error.
+- Changing the master key (`rekey`, for `omb auth key -`): the previous key is on the disk in `agent.db.previous-key`, or `-2` and so on, before the keyring gets the new one, and omb never deletes the file. A change that was stopped is finished by doing it again, because rows may also open with a key that such a file has. omp has the previous key only in memory. omb refuses while the store of another profile has rows that the new key does not open; omp leaves them unreadable. Stores that only a `PI_CODING_AGENT_DIR` names are not found.
 
 Moving logins (`transfer.blood`, from `commands/auth.ts`):
 

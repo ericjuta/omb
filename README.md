@@ -45,7 +45,7 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 ## Keys, logins and saved resets
 
 - `omb secrets add NAME` asks for a secret and hides what you type. `omb secrets` lists the names.
-- `omb token PROVIDER | program` gives a key or a token to a program. `omb auth export > FILE` and `omb auth import FILE` take your keys and logins to another machine, and `omb auth key` shows the key that encrypts them. On a terminal, `token`, `auth export` and `auth key` print only with `--reveal`. A token of a Claude subscription is never given out.
+- `omb token PROVIDER | program` gives a key or a token to a program. `omb auth export > FILE` and `omb auth import FILE` take your keys and logins to another machine, and `omb auth key` shows the key that encrypts them. `omb auth key -` takes a new one from stdin: close every omb and omp before that. It keeps the previous key in a file beside `agent.db` and names it, because other profiles, backups and a session that is still open may need it. On a terminal, `token`, `auth export` and `auth key` print only with `--reveal`. A token of a Claude subscription is never given out.
 - `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
 - `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one. It asks first, because a spent reset is gone; in a script `--yes` with the full name answers for you.
 
