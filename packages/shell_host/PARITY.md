@@ -107,6 +107,8 @@ The built-in uses the current invocation after redirections, as for a numbered o
 
 The scripts of upstream's `session.rs` and `shell/tests/{session,env_cwd,process_control}.rs` that concern what is here are in `hall_tests`, joined to stories: streams for each command, higher descriptors, state and `exit`, `set -e`, variables of one command, a directory for a command, jobs between commands and their status, `nohup` and `setsid`, stopping (a running program, one that ignores `TERM`, a trap, a busy loop, older jobs), stopped jobs, whom `kill` may reach, copies and adoption. `tools_tests` has those of `nohup.rs` and `setsid.rs`.
 
+Tests that signal a program or look at one first wait until it is there: its group, its trap, its variables or its stop.
+
 Not ported, with the parts above: those about units, traces, pipe taps, tools in the process (`ps`, `top`, `pkill`, `jq`, `diff`, `tail`, `xargs`), addresses and the minimizer. Of `shell-process-worker.test.ts` the cases about URL paths and omp's utilities are missing; the others are in `oracle/shell_process.py`, and those of `shell-process-protocol.test.ts` in `process_tests`. Dropped: Windows and macOS, tokio's runtimes, and abort tokens.
 
 ## Shells in processes of their own
