@@ -73,6 +73,7 @@ The layer only asks, so that it stays small. When this omb ends, its connection 
 - A stop always ends: with a unit that has ended, or with an error that names what still runs. A stop looks at the whole tree again and again, but a process that starts, leaves its session and loses its parent between two looks (25 to 100 ms) is not found.
 - What a killed daemon left is ended only when it is a session's service and its mark is right. Detached services go on.
 - The environment of a service is that of its request, and nothing else.
+- Only one daemon is started at a time. While it runs and has not opened its door (`starting.json` names it), nobody starts another one, however long that takes. Nobody ends it either: the error names the process, and the user decides.
 - The daemon gets the variables in `DAEMON_VARIABLES` from the omb that starts it, and no others. A key never belongs in that list.
 - The omb that starts the daemon gives its process number and start as an argument. The daemon looks for itself whether they fit, and never ends that omb or what it runs in.
 - A connection gets nothing before its first line has shown the secret: 10 seconds, 64 KB, and one of 32 places. Who the client is says the kernel, not the client.

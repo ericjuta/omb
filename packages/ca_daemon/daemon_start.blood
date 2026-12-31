@@ -11,13 +11,14 @@ pub const DAEMON_VARIABLES: [str; 7] = ["HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"
 /// How long a daemon has to answer after its start, and how long the next look at it waits.
 priv const START_MS: u64 = 10_000
 priv const DIAL_AGAIN_MS: i64 = 50
-/// When nothing answers this long after a start, somebody may start another one.
+/// When nothing answers this long after a start and that daemon has ended, somebody may start another one: it may have
+/// found the place taken by one that was still ending.
 const START_AGAIN_MS: u64 = 1000
 /// How many daemons may be started in [[STARTS_WITHIN_MS]] by all clients together, not counting those that ended as they
 /// should. So one that dies again and again is not started for ever.
 const MOST_STARTS: u64 = 5
 priv const STARTS_WITHIN_MS: f64 = 60_000.0
-/// How long a daemon that has ended tries to say so.
+/// How long a daemon tries to note in the claim that it has started or ended.
 priv const FORGET_MS: u64 = 500
 /// The pause after a failed start, which doubles with each that fails for the same reason.
 priv const RETRY_BASE_MS: f64 = 5000.0
@@ -25,6 +26,8 @@ priv const RETRY_MOST_MS: f64 = 600_000.0
 
 priv fn DaemonPlace.claim_file(p: DaemonPlace) -> str { omb_utils.posix.join(p.dir, "launch-claim") }
 priv fn DaemonPlace.failure_file(p: DaemonPlace) -> str { omb_utils.posix.join(p.dir, "start-failure.json") }
+/// Which process was started as the daemon and has not opened its door yet.
+priv fn DaemonPlace.starting_file(p: DaemonPlace) -> str { omb_utils.posix.join(p.dir, "starting.json") }
 
 pub bundle StarterParts = {
     omb_natives_sys.NativeSys, omb_shell_sys.Procs, omb_shell_sys.Sys, omb_utils.Env, omb_utils.Os, omb_utils.process_table.ProcessSys, omb_vfs.Host, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks,
@@ -60,9 +63,12 @@ pub fn starter_of(argument: str) -> Option<ProcessMark> needs { omb_shell_sys.Pr
 }
 
 /// Makes sure that a daemon answers in `place`, and starts `program` as one if none does.
-pub fn ensure_daemon(place: DaemonPlace, program: str, signal: omb_utils.Signal) needs { StarterParts } fails { omb_utils.Error } {
+pub fn ensure_daemon(place: DaemonPlace, program: str, signal: omb_utils.Signal) needs { StarterParts } fails { omb_utils.Error } { bring_up(place, program, signal, START_MS)? }
+
+/// The same, for no longer than `patience_ms`.
+fn bring_up(place: DaemonPlace, program: str, signal: omb_utils.Signal, patience_ms: u64) needs { StarterParts } fails { omb_utils.Error } {
     place.prepare()?
-    let until = std.sys.Clock.now() + START_MS * 1_000_000
+    let until = std.sys.Clock.now() + patience_ms * 1_000_000
     let tried: Option<u64> = .None
     let last: str = "nothing listens there"
     loop {
@@ -80,17 +86,16 @@ pub fn ensure_daemon(place: DaemonPlace, program: str, signal: omb_utils.Signal)
         }
         if signal.is_aborted() { fail omb_utils.Error.new("Starting the omb daemon was cancelled") }
         let now = std.sys.Clock.now()
-        if now >= until { fail omb_utils.Error.new("The omb daemon did not answer in ${place.dir} within ${START_MS / 1000} seconds: $last") }
+        if now >= until {
+            let hung: str = if starting_daemon(place) is .Some(pid) { ". Process $pid was launched but has not started; no other is launched until it exits" } else { "" }
+            fail omb_utils.Error.new("The omb daemon did not answer in ${place.dir} within ${patience_ms / 1000} seconds: $last$hung")
+        }
         if tried is .None || (tried is .Some(at) && now - at >= START_AGAIN_MS * 1_000_000) {
             tried = .Some(now)
             if read_start_failure(place) is .Some(f) && wall_ms() < f.retry_at() { fail f.backoff(place) }
-            match claim_start(place, START_AGAIN_MS) {
-                .Taken => if (try start_daemon(place, program)) is .Err(e) {
-                    // There never was one, so nothing has died.
-                    forget_start(place)
-                    fail e.clone()
-                },
-                .Busy => {},
+            let claim = start_claimed(place, program, START_AGAIN_MS)?
+            match claim {
+                .Taken | .Busy => {},
                 // One that was started a moment ago may still answer, and gets as long as any other.
                 .UsedUp { seconds, last_ms } => if last_ms >= START_MS.to_f64() { fail omb_utils.Error.new("The omb daemon has died $MOST_STARTS times within a minute. The next try is possible in ${omb_utils.js.number_text(seconds)} seconds") },
             }
@@ -104,39 +109,112 @@ priv fn wall_ms() -> f64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clo
 @derive(Copy, std.Eq, std.Show)
 enum StartClaim {
     Taken,
-    /// Somebody else is starting it.
+    /// Somebody else is starting it, or it was started and is not ready yet.
     Busy,
     /// Too many have died. Another one may be started after so long, and the last start was `last_ms` ago.
     UsedUp { seconds: f64, last_ms: f64 },
 }
 
-/// The right to start the daemon, which one client at a time has for `hold_ms`. So of many that find none, one starts
-/// it. When the files for this cannot be used, everybody may: only one daemon can get the lock in any case.
+bundle ClaimParts = { omb_shell_sys.Procs, omb_shell_sys.Sys, omb_utils.Os, omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs }
+
+/// Starts `program` as the daemon if this client may. Of many that find none, one starts it, and nobody starts another
+/// for `hold_ms`, nor as long as that daemon runs without having opened its door.
+///
+/// The claim stays locked until the new daemon is named in the files. So nobody can start a second one in between,
+/// however long this process is held up there, and the lock ends with it if it dies.
+fn start_claimed(place: DaemonPlace, program: str, hold_ms: u64) -> StartClaim needs { ClaimParts, omb_natives_sys.NativeSys, omb_utils.Env } fails { omb_utils.Error } {
+    let held = try omb_utils.try_acquire_file_lock(place.claim_file())
+    match move held {
+        .Ok(.Some(lock)) => {
+            let done = try start_with_claim(place, program, hold_ms)
+            lock.release()
+            done?
+        },
+        // Somebody else claims or starts it right now.
+        .Ok(.None) => .Busy,
+        // When the files for this cannot be used, everybody may: only one daemon can get its lock in any case.
+        .Err(_) => {
+            if starting_daemon(place) is .Some(_) { return .Busy }
+            let _ = start_daemon(place, program)?
+            .Taken
+        },
+    }
+}
+priv fn start_with_claim(place: DaemonPlace, program: str, hold_ms: u64) -> StartClaim needs { ClaimParts, omb_natives_sys.NativeSys, omb_utils.Env } fails { omb_utils.Error } {
+    let claim = take_claim(place, hold_ms)
+    if claim != .Taken { return claim }
+    match (try start_daemon(place, program)) {
+        .Ok(pid) => name_starting(place, pid),
+        .Err(e) => {
+            // There never was one, so nothing has died.
+            strike_start(place)
+            fail e.clone()
+        },
+    }
+    claim
+}
+
+/// What the files allow now; a start that they allow is noted at once. Call it with the claim locked.
 ///
 /// The file has the time of each start in the last minute. One whose daemon has ended as it should, or never was, is
 /// marked: it still holds the others back for `hold_ms`, but does not count among [[MOST_STARTS]].
-fn claim_start(place: DaemonPlace, hold_ms: u64) -> StartClaim needs { omb_utils.Os, omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs } {
+fn take_claim(place: DaemonPlace, hold_ms: u64) -> StartClaim needs { ClaimParts } {
     let path = place.claim_file()
-    let held = try omb_utils.try_acquire_file_lock(path)
-    let lock = match move held {
-        .Ok(.Some(l)) => move l,
-        // Somebody else is claiming it right now.
-        .Ok(.None) => return .Busy,
-        .Err(_) => return .Taken,
-    }
     let now = wall_ms()
     let starts = recent_starts(path, now)
+    if starts.any({ s => now - s.at < hold_ms.to_f64() }) { return .Busy }
+    // One that hangs is not helped by another that hangs, and may still go on.
+    if starting_daemon(place) is .Some(_) { return .Busy }
+    // This one has opened its door since the client looked, or is ending. Another would only leave again.
+    if place.is_taken() { return .Busy }
     let counted: Vec<f64> = [s.at for s in starts if !s.ended]
-    let claim: StartClaim = if starts.any({ s => now - s.at < hold_ms.to_f64() }) { .Busy } else if counted.len() >= MOST_STARTS {
-        .UsedUp { seconds: std.f64.ceil(std.num.max(counted[0] + STARTS_WITHIN_MS - now, 0.0) / 1000.0), last_ms: now - counted[counted.len() - 1] }
-    } else { .Taken }
-    if claim == .Taken {
-        starts.push(DaemonStart { at: now, ended: false })
-        write_starts(path, starts)
+    if counted.len() >= MOST_STARTS {
+        return .UsedUp { seconds: std.f64.ceil(std.num.max(counted[0] + STARTS_WITHIN_MS - now, 0.0) / 1000.0), last_ms: now - counted[counted.len() - 1] }
     }
-    lock.release()
-    claim
+    starts.push(DaemonStart { at: now, ended: false })
+    write_starts(path, starts)
+    .Taken
 }
+
+/// Names the daemon that was just started. Call it with the claim locked. Without a name the claim holds for its second
+/// only: that is so for one that has ended already, and for one that could not be told from the next process with its
+/// number.
+fn name_starting(place: DaemonPlace, pid: i32) needs { omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Fs } {
+    if ProcessMark.of(pid, boot_id()) is .Some(mark) { replace_private(place.starting_file(), omb_wire.encode(mark)) }
+}
+/// The number of the daemon that was started, still runs, and has not opened its door yet.
+fn starting_daemon(place: DaemonPlace) -> Option<i32> needs { omb_shell_sys.Procs, omb_shell_sys.Sys, std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(place.starting_file())
+    let named: Result<ProcessMark, omb_wire.WireError> = try omb_wire.decode(read ?? "")
+    // What names nobody holds nobody back.
+    let .Ok(mark) = named else { return .None }
+    if mark.find(boot_id()) is .Some(p) { .Some(p.pid) } else { .None }
+}
+/// This process is the daemon and has opened its door. The name of another one stays: that one may hang all the same.
+fn forget_starting(place: DaemonPlace) needs { ClaimParts } {
+    // Whoever has started this one may be about to write the name.
+    let locked = wait_for_claim(place)
+    let .Some(lock) = move locked else { return }
+    if starting_daemon(place) == .Some(omb_shell_sys.own_pid()) { let _ = try std.sys.Fs.remove(place.starting_file()) }
+    lock.release()
+}
+
+/// The lock of the claim. The others hold it only for a look at the files or for one start, so it comes soon. `None`
+/// when it does not, or when the files cannot be used.
+fn wait_for_claim(place: DaemonPlace) -> Option<omb_utils.FileLock> needs { omb_utils.Os, omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + FORGET_MS * 1_000_000
+    loop {
+        let held = try omb_utils.try_acquire_file_lock(place.claim_file())
+        match move held {
+            .Ok(.Some(lock)) => return .Some(move lock),
+            .Ok(.None) => {},
+            .Err(_) => return .None,
+        }
+        if std.sys.Clock.now() >= until { return .None }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct DaemonStart { at: f64, ended: bool }
 priv const ENDED_MARK: str = ":ended"
@@ -156,31 +234,23 @@ priv fn write_starts(path: str, starts: Vec<DaemonStart>) needs { std.sys.Fs } {
     let _ = try write_private(path, std.text.join(["${omb_utils.js.number_text(s.at)}${if s.ended { ENDED_MARK } else { "" }}" for s in starts], " "))
 }
 
-/// A daemon has ended as it should, or could not even be started, so its start counts no more: the last one that does.
+/// A daemon has ended as it should, so its start counts no more: the last one that does.
 fn forget_start(place: DaemonPlace) needs { omb_utils.Os, omb_utils.process_table.ProcessSys, std.sys.Clock, std.sys.Fs } {
+    let locked = wait_for_claim(place)
+    // It counts too much then, for a minute.
+    let .Some(lock) = move locked else { return }
+    strike_start(place)
+    lock.release()
+}
+/// The same for whoever has the claim locked.
+priv fn strike_start(place: DaemonPlace) needs { std.sys.Clock, std.sys.Fs } {
     let path = place.claim_file()
-    let until = std.sys.Clock.now() + FORGET_MS * 1_000_000
-    loop {
-        let held = try omb_utils.try_acquire_file_lock(path)
-        match move held {
-            .Ok(.Some(lock)) => {
-                let starts = recent_starts(path, wall_ms())
-                let last: Option<u64> = .None
-                for i in 0..starts.len() { if !starts[i].ended { last = .Some(i) } }
-                if last is .Some(i) {
-                    starts[i] = DaemonStart { at: starts[i].at, ended: true }
-                    write_starts(path, starts)
-                }
-                lock.release()
-                return
-            },
-            // Others claim at this moment. Each holds it only for one look at the file.
-            .Ok(.None) => {},
-            .Err(_) => return,
-        }
-        // It counts too much then, for a minute.
-        if std.sys.Clock.now() >= until { return }
-        std.sys.Clock.sleep(std.time.millis(10))
+    let starts = recent_starts(path, wall_ms())
+    let last: Option<u64> = .None
+    for i in 0..starts.len() { if !starts[i].ended { last = .Some(i) } }
+    if last is .Some(i) {
+        starts[i] = DaemonStart { at: starts[i].at, ended: true }
+        write_starts(path, starts)
     }
 }
 
@@ -210,9 +280,13 @@ fn record_start_failure(place: DaemonPlace, message: str) needs { std.sys.Clock,
         f.first_at = before.first_at
         f.attempts = before.attempts + 1.0
     }
-    let fresh = "${place.failure_file()}.new"
+    replace_private(place.failure_file(), omb_wire.encode(f))
+}
+/// Writes a file that only this user can read in the place of an old one, of which nobody sees a half.
+priv fn replace_private(path: str, text: str) needs { std.sys.Fs } {
+    let fresh = "$path.new"
     let _ = try std.sys.Fs.remove(fresh)
-    if (try write_private(fresh, omb_wire.encode(f))) is .Ok(_) { let _ = try std.sys.Fs.rename(fresh, place.failure_file()) }
+    if (try write_private(fresh, text)) is .Ok(_) { let _ = try std.sys.Fs.rename(fresh, path) }
 }
 fn forget_start_failure(place: DaemonPlace) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(place.failure_file()) }
 

@@ -1,6 +1,8 @@
 # Parity of omb_ca_daemon
 
-Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
+Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken over early from 19.9.x:
+
+- `78f22f26`: the claim of a start names the started daemon and holds until that one has opened its door or has ended. The error for a daemon that does not answer names the process.
 
 | Upstream | Here |
 |---|---|
@@ -40,6 +42,8 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 - A client learns of new completions within 100 ms, not at once.
 - A failed start is remembered without its error code.
 - At most five daemons are started in a minute by all clients together, not counting those that ended as they should. omp has no such limit.
+- The name of a daemon that starts is in a file of its own, `starting.json`, and is a `ProcessMark`. The claim stays locked from the look at it until the name is written, so a client that is held up in between holds the others back. Upstream names the daemon after its lock is free, and has a second for that.
+- No daemon is started while another one has the place, also when that one is ending. Upstream starts one each second, which finds the lock taken and leaves.
 - **A restart needs the daemon that started the service.** For one that was found again after a crash it is refused, and the message says why.
 - An adopted job is refused when an omb session runs in it or below it, and also later no stop ends it as long as that is so. Upstream ends the session with it. As upstream, the job is ended 15 seconds after its session unless it is persistent; the answer to `open` says so in `notice`, and names the processes.
 - A service that starts an omb of its own can be ended by others, but not by that omb.
@@ -70,5 +74,5 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11.
 | `build.test.ts` | dropped: no daemon is replaced |
 | `proc-units`, `proc-adopt`, `unit-lifecycle` | ported in `units_tests` and `unit_found_tests` without a server; the idle exit is in `daemon_server_tests` |
 | `test/launch/terminal-lines`, `terminal-output` | ported in `terminal_tests` |
-| `launch`, `client`, `open-after-disconnect`, `board-register` | not ported one by one; tunnels, claims, failed starts and lost connections are in `daemon_server_tests` and `units_tests` |
+| `launch`, `client`, `open-after-disconnect`, `board-register` | not ported one by one; tunnels, claims, starts that fail or hang, and lost connections are in `daemon_server_tests` and `units_tests` |
 | `reexec`, `touch`, `lsp-*` and `*-module` | those parts are missing |
