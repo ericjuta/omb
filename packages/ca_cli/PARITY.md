@@ -88,7 +88,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 ## Commands without a session
 
-`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill`, `usage` and of the commands in the sections below with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words becomes a prompt. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
+`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill`, `usage`, `secrets`, `token`, `auth`, `ssh` and of the commands in the sections below with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words becomes a prompt. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
 
 | Command | Differs from omp |
 |---|---|
@@ -101,7 +101,12 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 | `agents unpack` | replaces a link by a file with `--force`, and never writes to where it leads |
 | `session lease` | sees sessions of omp too. `pack`, `unpack`, `moved` and `import-claude` are refused: a session that has moved away would have to be forked when it is resumed, which omb does not do yet |
 | `skill list` | the other actions (`search`, `install`, `uninstall`, `update`, `publish`, `token`) are refused: omb does not use the registry |
-| `usage` | asks what `/usage` asks, so nothing about a Claude subscription. `usage reset` is refused, and the report shows how many saved resets there are and when the next one ends, but no warning before it ends |
+| `usage` | asks what `/usage` asks. The report shows how many saved resets there are and when the next one ends, but gives no warning before it ends |
+| `usage reset` | asks before it spends, and shows the account and the reset. Without a terminal it needs `--yes` and the full `<provider>/<account>:<reset>`; omp spends at once. The attempt is written down with its request id, so a lost answer never leads to a second reset, also from another process: after a minute omb asks for the same one again under the same id. omp then sends a new request. An answer with a status of 500 or more counts as lost, whatever code it has. Base URLs from `models.yml` are not used |
+| `secrets`, `token`, `auth`, `ssh`, `usage reset` | refused in the shell of an agent and in its `eval` cells, also when the command drops the mark of the shell, because omb looks at what the programs above it were started with. That stops accidents and is no security boundary: an agent's commands run as the user. macOS hides the environment of Apple's own programs, so omb sees less there |
+| `token`, `auth export`, `auth key` | print on a terminal only with `--reveal`, and make the file behind a `>` private first. A token of a Claude subscription is not printed, and is left out of an export with a line that says so |
+| `auth key -` | asks whether every omb and omp is closed, and needs `--yes` without a terminal. The previous key goes into `agent.db.previous-key` (then `-2` and so on), which only the user can read, before the keyring changes, and never to stdout. The output names every such file. The one with the key that is in use again goes once the keyring has shown that it has that key. omb refuses while another profile has credentials that the new key does not open; omp leaves them unreadable. What an open omp stores after the change stays under the previous key |
+| `ssh` | a port is digits only; omp also takes `22x` |
 | `usage --redact` | hides each known name also inside other texts, whatever its capitals: all metadata, notes, labels, the reason why a login was lost. omp hides it only where it is a whole field, so an address or a second field can still name the account. Without `--redact` too, JSON never has the login of an address |
 | `usage clients` | reads only this machine's store, because omb has no auth broker. `--redact` hides the machines and the ids of installations; omp ignores it there |
 
