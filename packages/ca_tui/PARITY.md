@@ -138,6 +138,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - A change to plugins counts from the next session or after `/reload`, and omb says so each time.
 - At the start omb only says which newer versions the catalogs on this machine have. omp fetches old catalogs again, and with `marketplace.autoUpdate: auto` installs what it finds.
 - Where omb marks a "no" from the start (before a plugin is changed, and when you leave plan mode without a plan), the no stands first and the arrow keys do not go round. So Up and Enter never say yes.
+- A value saved in `/settings` takes the place of what a flag or a command has set for the session, once it is saved. When another settings file would then allow the agent more, the session keeps to the saved value and the screen says so. Resetting a rule for the agent, such as `session.maxCost`, leaves the session's; in omp it goes too.
 
 ## Missing
 

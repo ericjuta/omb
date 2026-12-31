@@ -9,6 +9,8 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - `--no-title` reaches the approved-plan name in `plan_host.blood`. omb has no background title model or prewarming to suppress.
 - The extension host does not pass the SDK's full agent identity to extensions. The rule name is not a substitute for that interface.
 - The automatic restrictions for RPC, RPC UI and ACP in `main.ts` need those modes first. They remain errors, not aliases for print mode.
+- `--untrusted-project` is missing. The variable `OMP_UNTRUSTED_PROJECT=1` does the same: see `ca_settings/PARITY.md`. Relative paths of `--config`, `--extension`, `--hook`, `--skill` and `--plugin-dir` start in the agent directory then, and there are no language servers.
+- `--yolo` is the session's value of `tools.approvalMode` and nothing beside it. A mode that the user saves in `/settings` counts for the next call, also in running agents, and `/restart` does not bring the flag back. The same goes for `--max-cost`. `--approval-mode` wins over `--yolo`.
 
 ## Refused by name, status 2
 
@@ -249,6 +251,8 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - A new theme is drawn at once, and motion, shimmer, spinners and the frame rate change at once. Everything that omb reads anew for each call or each command, such as the approval mode, counts at once too. What a session reads when it starts, such as the default thinking level, retries, compaction and hidden thinking, counts from the next session on. omp applies more of it to the running session.
 - Missing: the preview of the status line, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
 - `/fork` closes the session, copies it and opens the copy, as `/resume` opens another session. omp goes on in the same process state. If the copy cannot be made, the session before is opened again. Jobs and agents in the background end with the closed session; in omp they go on. So `/fork` names their number, and only a second `/fork` right after it goes ahead.
+- **Settings that are gone** (`generate_image.enabled`, `speechgen.enabled`) are named once at the start of the interactive mode, with what `media.enabled` is now. omp says nothing.
+- `omb config list` has the settings of omp 19.9.1. `features.yieldToAsk` is `off`, where omp has `auto`. The recorded list was brought to 19.9.1 from the sources.
 
 ## The folders of a session
 
