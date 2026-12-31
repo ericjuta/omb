@@ -69,7 +69,7 @@ macOS has no `O_NOATIME`. Only APFS directory stamps are used for the cache ther
 
 Of `walk`, one test covers the three about stopping from inside, from around and by dropping. Not ported: a visitor that panics, a walk dropped before it starts or while it lists the root, the closing of its job queue, and the read-ahead of `Tree`.
 
-25 more tests are those of `grep-regex`. Others are for `exec.fed`, the environment, worktrees, `grep_searcher`, stopping a watch or a daemon's search, and the fixtures.
+25 more tests are those of `grep-regex`. Others are for `exec.fed`, the environment, worktrees, `grep_searcher`, stopping a watch or a daemon's search (once the daemon has the request), and the fixtures.
 
 `fixtures/` has answers of omp's own code for random globs, ignore files, selectors and searches. Larger sets were compared and gave no difference:
 
