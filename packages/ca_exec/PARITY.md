@@ -207,6 +207,7 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 - When two tasks ask for the same host and the first fails to connect, the second tries again. Upstream gives both the first error.
 - The directory of the sockets must be the user's own in every case. Upstream checks that only below `/tmp`.
 - `ssh.json` that is no object, or whose `hosts` is none, is an error and stays as it is.
+- `add_ssh_host` refuses an address or a user name that begins with `-`, which `ssh` would read as an option. omp writes it, and refuses it when it connects.
 - An answer longer than the file part that was asked for is an error.
 
 **Results.**
