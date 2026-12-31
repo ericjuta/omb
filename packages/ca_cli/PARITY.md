@@ -70,7 +70,20 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 - The mark also says on which machine, since which start of it and in which container the number of the process holds, since several can share a home. A copy from another machine or container is `unknown` and stays: its omb may run there. omp would take it for orphaned. Machines are told apart by `/etc/machine-id`: with a home that cloned machines with one id share, a copy in use on one of them can be shown as left on another.
 - `worktree.base` counts only from the user's own settings, for sessions too. omb warns when a project asks for another place. omp follows the project.
 - The list also says how old and how large each copy is and how many files the agent changed in it. For that omb reads no settings of git, so a file that a filter changes (Git LFS) counts as changed. With a repository inside, or a file whose name is not UTF-8, it says that it cannot tell.
-- Worktrees that omp made are not shown, and there is no `add`.
+- Worktrees that omp, `/wt` or `add` made are not shown, and `clear` never removes them.
+- `add` follows omp 19.9.1. A try that fails leaves no new branch behind, except with `-B`. omb says that it runs a `post-checkout` hook, unless `-q` is given, and what the hook prints cannot draw. `worktree.clone` counts only from your own settings.
+
+`/wt` and the settings of worktrees, `session_worktree.blood`:
+
+| Command or setting | omp 19.9.1 | omb |
+|---|---|---|
+| `/wt` | moves the running session; the hook runs after the move | goes there as with `/move`, with the same questions and hidden secrets; the hook runs first, in the form for waiting, and Escape stops it. Jobs, agents or an unsaved conversation that would be lost are asked about |
+| `/wt` again, when the screen stayed open | has no such case | goes to the one that is ready. It is compared with its source again, and omb asks first when it lacks something |
+| `worktree.cleanSource` | `reset --hard` and `clean`, without a question or a look at the copy | asks every time, only when the worktree has all changes by content, compared again on arrival. Files that have come since or that change meanwhile stay |
+| `worktree.onStart` | a dialog on the screen | asked on the terminal before the screen opens; No unless you say yes. Not with `--session-id`, also when that id is new |
+| `worktree.onExit` | asks on the screen; `force` removes everything | asks on the terminal after the session has ended, and without a terminal the worktree stays. `remove` and `force` still ask when something may be lost or is needed: uncommitted or hidden edits, submodules with something in them, commits that only a detached HEAD has, a program or session that works there, and an ovnfs checkout's own branches, tags, notes or stash. A signal or `/restart` removes nothing |
+| All `worktree.*` settings | a project can set them | only your own settings count; omb warns when a project asks for others |
+| `worktree.cleanSource: true`, and `worktree.onExit` with `remove` or `force`, in a file of `--config` | count | do not count, because the file can be the project's: the source is not cleaned, and at the end omb asks. Such a file can still turn the cleaning off, or name something milder for the end |
 
 
 ## Commands without a session
@@ -241,6 +254,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - `/record` (`record_host.blood`) hides more than omp does: also what the session has learned to be secret, and the entries of `secrets.yml` that are patterns. When `secrets.yml` cannot be read, the recording does not begin. While you answer a login, write a text for a setting, or type a slash command with something like a key in it, the recording keeps the picture from before. A secret that the session learns only after it was shown stays in what is already written.
 - `/stats` listens on `127.0.0.1` only and refuses another `--host`. Its page "Frustration" has no judge, as with `omb stats`. Without a browser on this machine the address goes to your clipboard, and omb says which `ssh` command to run on your own machine. `/trace` opens the same page at this session. The address on the screen does nothing without the key, which is never shown there.
 - A recording and the page of `/stats` end with the screen of the session, so also at `/new` and `/resume`. In omp they go on.
+- `/commit` without changes says so. omp pays for a turn that finds that out.
 
 ## /todo
 
