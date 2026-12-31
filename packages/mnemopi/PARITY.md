@@ -54,6 +54,7 @@ Not replayed:
 |---|---|
 | "preserves updated embeddings and skips deleted memories when a rebuild commits", "re-embeds an update when the original vector is ..." (2), "invalidates cached ranking exactly once after a vector commits" (2nd case) | act while a request is under way. The first three have tests of their own |
 | "rolls back its own transaction when a mid-update error occurs", "does not leak a fact insert when conflict recording fails", "retries a failed fact backfill on the next polyphonic recall" | replace methods; done here with triggers that fail |
+| "keeps a completed resume batch when the next batch times out and retries only missing memories" (19.9.1) | a test of its own. omb never had this fault: its jobs run one after another, and each is stored before the next one asks |
 | "invalidates an external commit during a cache hit" | replaces a method; done in `process_tests.blood` with a clock that writes |
 | "checks remote authorization on every ... request" (2), "recognizes only complete fastembed@3 models", "stdio skips notifications, ...", "drains pending embeddings on ... before closing the bank" (2), "registers the ... tool surface" | tests of their own |
 | "drains embeddings before closing a failing MCP handler's bank", "_serialized_write ...", "preserves proactive links in a caller transaction and later write rollback" | take callbacks that the port does not have |
