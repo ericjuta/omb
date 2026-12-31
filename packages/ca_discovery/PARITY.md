@@ -62,9 +62,10 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | A failed install or repair whose old copy cannot be put back either | the backup of an npm plugin is removed all the same; for a marketplace plugin the old copy stays, and nothing says where | the old copy stays, and the error names it |
 | `node_modules` that is a link out of the plugin directory | written through | refused |
 | Pipes, sockets and devices in a plugin | copying a pipe fails, some others are copied | refused |
-| A project that names a plugin with the id of one of the user's | the project's hides the user's, even when its directory is not there | the user's stays; the project's is left out, with a warning |
+| A project that names a plugin with the id of one of the user's | the project's hides the user's, even when its directory is not there, and counts when the user's is off | the user's stays, on or off; the project's is left out with a warning, and marked in the list of installed plugins |
+| A package in the `node_modules` of a project's `.omp/plugins` | replaces the user's of the same name; can link to any directory | never replaces one, on or off; it must lie in the project or be a plugin that counts. Any other is left out, with a warning in the log |
 | `installPath` in the registry of a project | any directory | one in the project, or the copy of just this plugin in the user's cache, both compared without links. Any other is left out with a warning, and is not found as a package either |
-| `.omp/plugins` of a project that is a link | read and written behind the link | the project has no plugins and gets none, with a warning |
+| `.omp` or `.omp/plugins` of a project that is a link | read and written behind the link | the project has no plugins and gets none, with a warning |
 | `.lsp.json` and `.dap.json` from a catalog | written after the new copy is in its place | written before, so a failure keeps the old copy |
 | `doctor --fix` for packages of marketplace plugins | runs Bun wherever a registry says | only in the plugin cache |
 | `omp-plugins.lock.json` | read once for each manager | read for every change, so changes of another program stay |
