@@ -87,6 +87,10 @@ There while the session has a goal that goes on, or while the agent asks for one
 
 As in omp, `read` and `grep` follow a link in a skill also to files outside of it: skills are often linked into place. Written paths (`..`, absolute ones, with percent codes too) never lead out. Two cases are strict: a skill of an Agent Plugin stays in the directory of its plugin with all links followed, and a walk with `contain_skill_paths` (`glob`) stays in the directory of the skill.
 
+## Tests of Cursor's server
+
+`cursor_tests.blood` stops a real command once it has written its process number, and looks that no process of that number is left.
+
 ## Tests of the prompt and of skill and rule addresses
 
 `oracle/prompt_context.py` starts omp 19.8.11 in 45 trees and keeps the system blocks of its first request. `prompt_context_tests.blood` makes the same trees and compares every line. `MISSING_LINES` and `MISSING_BLOCK` there name what omb lacks: addresses, and the paragraph about `report_issue`.
