@@ -14,6 +14,8 @@ An input is removed only when what it held is in a complete file under the name 
 - **An output that is the input is refused** with status 1, compared by device and inode: through a link, a hard link, a linked directory, standard input, as one of several inputs, and for `gzip -dNf y.gz` when the file inside is called `y.gz` too. gzip replaces the file through a link or a hard link; `zstd -f -o a < a` does too.
 - **Two inputs do not end in one file.** `gunzip -f x.gz x-gz` makes `x` from the first; the second is refused with status 1 and kept. The programs overwrite the first result, whose input is gone.
 - **An input that has changed since it was opened is not removed**, status 1.
+- **Every output is written under a name of its own** (`.pack-` and a number) in the same directory, and gets its name when it is complete. Without `-f` a file that another command has made there meanwhile stays, and the command ends with 1. A failure or a cancel removes only the command's own file.
+- **An input stays when the output's name leads to another file by then**, status 1.
 - **A device, a pipe or a link to one that has the output's name counts as an existing file.** The system's `zstd --rm a` with a link `a.zst` to `/dev/null` writes there and removes `a`. Only the name behind `-o` may be a device or a pipe, and `--rm` does not remove the input then.
 
 ## Differences of gzip
@@ -33,7 +35,6 @@ An input is removed only when what it held is in a complete file under the name 
 - **There is one way to compress**, for `-1`, `-2` and `-3` alike. Against `zstd -3`, a 60 MB program came out 1 % smaller and 20 MB of source text 11 % larger.
 - **One thread compresses**, whatever `-T` says.
 - **Only a terminal answers a question.** Whether to overwrite, and whether to join several inputs with `-o`, is asked as the program asks. From a pipe or a file the answer is no, as with gzip, so an open pipe cannot hold the command; the program reads `y` there too (`yes | zstd a`). When standard input is itself an input nothing is asked, as with the program. `-f` overwrites.
-- **An existing file is kept until the new one is complete**, also with `-f`.
 - A write error has status 1. The program sometimes has 70.
 - `-o -` writes to standard output. The program refuses it.
 - Messages about damaged `.gz` files are those for `.zst` files. Zeros behind a `.gz` stream are accepted as padding; the program ends with 1.
