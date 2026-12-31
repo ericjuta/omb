@@ -8,6 +8,8 @@ Lines 955 to 1093 of `ls.rs` were not read, because they follow a function of GN
 
 The built-in `ls` lists the open numbers of its invocation, not the descriptors of the host process. This includes aliases and directories reached by `-R`. The usual filters and sort apply. For a virtual file, `-l` shows a link to `omp-descriptor://N` with the length of that name. The link has no permission bits, owner, inode or timestamps from procfs. `-L` asks the mounted file for metadata instead. See `shell_host/PARITY.md` for differences from a separate bash process.
 
+An explicit descriptor and its directory entry use the same virtual link metadata. `-F` marks the link `@`, `-d` lists the operand itself, and `-L` follows it. Recursive listings keep a display name and a lookup path for each directory. Two numbers for one directory each get a listing, as in GNU `ls` 9.4. A link back to an ancestor reports a cycle (status 2).
+
 ## Upstream's errors that omb does not repeat
 
 In these omb does what GNU coreutils 9.4 do. The fixtures hold GNU's own answer for `sort`, `ls -Ra`, `-D --`, `-Ds` and `-go --time=atime`. For `fi`, U+FFFD and the loop of links they hold upstream's answer with that one thing put right. The rest have a test of omb's own or none: marks with `-D`, an empty `TIME_STYLE` (omb calls it invalid, status 2; GNU was not asked) and files with attributes.
