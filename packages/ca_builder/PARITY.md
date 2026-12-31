@@ -8,7 +8,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - Of `ask`: pictures and diagrams (their words are shown instead), notes on an option, pasted pictures in answers, speech, the notification `ask.notify`, and what was already filled in when a message of the user closes the form.
 - After `manage_skill` and `learn` the list of skills in the prompt stays as it was until the next start. `skill://<name>` finds a new skill at once.
 - Of `todo`: a list that is made with the first message (`todo.eager`), and other places for the list (`todo.backend`).
-- `tools.interceptor`: a call is refused while the setting is on.
+- The rules of `toolInterceptor`: while `toolInterceptor.enabled` is on, every call is refused. omb says so once when it starts; the agent only reads that the user has turned it on.
 - Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`; `omb_ca_cli` adds `mcp://` and the schemes of MCP servers. The prompt does not mention the others.
 - Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.
 - `TITLE_SYSTEM.md`, and reading prompt files again within a session (`/reload`).
