@@ -44,11 +44,21 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 `omb toks README.md` compares token counts by encoding. `omb toks --json "hello world"` counts literal text unless it names a file. Estimates are marked separately. Neither command needs a login or starts a session.
 
 
-## Keys, logins and hosts
+## Keys, logins and saved resets
 
 - `omb secrets add NAME` asks for a secret and hides what you type. `omb secrets` lists the names.
 - `omb token PROVIDER | program` gives a key or a token to a program. `omb auth export > FILE` and `omb auth import FILE` take your keys and logins to another machine, and `omb auth key` shows the key that encrypts them. On a terminal, `token`, `auth export` and `auth key` print only with `--reveal`. A token of a Claude subscription is never given out.
 - `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
+- `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one after a question. A spent reset is gone.
+
+None of these commands runs in the shell of an agent.
+
+## Keys, logins and saved resets
+
+- `omb secrets add NAME` asks for a secret and hides what you type. `omb secrets` lists the names.
+- `omb token PROVIDER | program` gives a key or a token to a program. `omb auth export > FILE` and `omb auth import FILE` take your keys and logins to another machine, and `omb auth key` shows the key that encrypts them. On a terminal, `token`, `auth export` and `auth key` print only with `--reveal`. A token of a Claude subscription is never given out.
+- `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
+- `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one after a question. A spent reset is gone.
 
 None of these commands runs in the shell of an agent.
 
