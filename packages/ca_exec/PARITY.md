@@ -165,7 +165,7 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 - `o2ctl` is no command of the shell. A `bash` call that consists of one `o2ctl` command with plain words is carried out by the tool; with a pipe, a redirection, a variable or another command it is refused with that reason. `%job` is refused too: give the process number.
 - Looking for services starts no daemon. When the last one was killed while services ran, `proc://` says which, and `o2ctl services` or the next start brings it back.
 - An agent below the session may change only services that it started.
-- A service has no `OMP_BASH_SESSION`, so the end of the session does not take it for a process that was left over. The daemon takes that variable and `OMB_SHELL_PROCESS` from every unit and shared MCP server (`is_leftover_mark`): an omb that runs in the shell of another omb or of omp has inherited them, and what it starts there for good must not end with that one.
+- A service has no `OMP_BASH_SESSION`, so the end of the session does not take it for a process that was left over. The daemon takes that variable, `OMB_SHELL_PROCESS` and `OMB_EVAL_KERNEL` from every unit and shared MCP server (`outliving_variables`): an omb that runs in the shell or in a cell of another omb or of omp has inherited them, and what it starts there for good must not end with that one. `OMPCODE` comes in their place if it is not there, since commands with credentials refuse to run in what an agent has started, and in a cell only the mark says so.
 - `ready` is waited for in steps of 250 ms.
 - Without the variables and functions of the session's shell, a service still starts, and the result says so.
 

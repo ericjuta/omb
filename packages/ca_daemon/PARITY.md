@@ -6,7 +6,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11, and of 1
 - `78f22f26`: the claim of a start names the started daemon and holds until that one has opened its door or has ended. The error for a daemon that does not answer names the process.
 - `OMP_DAEMON_IDLE_GRACE_MS=-1` keeps the daemon for ever; 0, other negative values and what is no number mean three seconds. It stays three seconds at least until the first request.
 - A socket that this process may not use (`EACCES`, `EPERM`) is an error at once, and no daemon is started because of it.
-- A unit has no mark of the shell or session around the omb that asked for it, whatever its variables say.
+- A unit has none of the three marks by which a shell, a kernel of `eval` or a session around the omb that asked for it ends what it has left (`outliving_variables` in `omb_ca_exec`). When there was one, the unit has `OMPCODE`, so that commands with credentials still refuse to run in it.
 
 | Upstream | Here |
 |---|---|
@@ -45,7 +45,6 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11, and of 1
 - A connection has 10 seconds for its greeting; at most 32 may wait with that, and at most 1024 be connected. A client that leaves much unread for 30 seconds is given up. Upstream has no such limits.
 - `upgrade` always answers that the daemon is busy.
 - Until the first request, and not only until the first greeting, the daemon stays for three seconds at least: whoever starts it here connects once to see that it is there, and once more to ask.
-- What a client asked for and had not begun when its connection was lost is not done. Upstream does it, and then has a unit that nobody holds.
 - A client learns of new completions within 100 ms, not at once.
 - A failed start is remembered without its error code.
 - At most five daemons are started in a minute by all clients together, not counting those that ended as they should. omp has no such limit.
