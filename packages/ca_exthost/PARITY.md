@@ -172,6 +172,8 @@ An extension's own provider runs in the host as before, also when it builds on `
 
 ## Tests
 
+`process_tests.blood` tells the keeper of the host the time: it stands still where an end must not wait for `TERM` or `KILL`.
+
 `host/test/upstream/expected.json` is the exact list. "Ported" means: upstream's unchanged test file runs on the modules that the
 bundle is built from, with the native addon and built-in tools in another process behind the protocol.
 

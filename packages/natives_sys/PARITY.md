@@ -126,6 +126,8 @@ Crash reports:
 
 Ported: `endpoint.rs`, `lines.rs`, `fd.rs`, `workspace.rs`, `memory.rs` (the first), `flamegraph.rs`, `ps.rs` (5), the input-wait and zombie tests of `pty.rs`, `ipc/touch/owner.rs`; `packages/natives/test/ipc.test.ts`, `workspace.test.ts`, the terminal and `fuzzyFind` cases of `native.test.ts`; the first case of `coding-agent/test/daemon/touch.test.ts`; the Linux, journal, lease, relay and receiver tests of `oauth_callback/`, `oauth-callback.test.ts`, and the scan cases of `archive-prelude.test.ts`; `power.rs` (2). From the crates: the display and cookie cases of `x11rb`, and the parsing and printing of addresses of `zbus`.
 
+`linked_process_tests.blood` tells the keeper of a child the time: it stands still where an end must not wait for a signal.
+
 `chromium.rs` has no tests; those here use programs of their own in a scratch directory and no real browser.
 
 Dropped:
