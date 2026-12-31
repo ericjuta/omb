@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Port of | `src/web/{read,http-session,x,response-body}.ts`, `src/web/scrapers`, `src/tools/fetch.ts`, `src/utils/{markit,markit-cache}.ts`, `src/web/search` and `src/mcp/json-rpc.ts` of `packages/coding-agent`, omp 19.8.11 |
+| Port of | `src/web/{read,http-session,x,response-body}.ts`, `src/web/scrapers`, `src/tools/fetch.ts`, `src/utils/{markit,markit-cache}.ts`, `src/web/search` and `src/mcp/json-rpc.ts` of `packages/coding-agent`, omp 19.8.11; `src/web/search/excerpts.ts` of 19.9.1 |
 | Same as upstream | heads, notes and errors of pages; the rules for redirects, cookies and retries; the order of readers; for searches the requests, results, texts and errors of the recorded cases |
 
 ## Same as upstream, though one might expect otherwise
@@ -28,6 +28,7 @@ Searches:
 - `public` waits for engines that it stopped before it returns.
 - Text cut in the middle of an emoji loses the whole emoji; upstream keeps half of it.
 - Answers of MCP servers have a limit of 50 MB.
+- An excerpt that the result has cut stands whole in one file of the session, and the result names its lines (`local://<id>.log:<from>-<to>:raw`). Known secrets are placeholders there. No page is fetched for it. `omb search` has no session, so it saves nothing.
 - At the cost limit (`session.maxCost`, `--max-cost`) only engines to which no key goes are asked (a SearXNG or Firecrawl of your own too), and once omb ends none. Reading a page through Parallel, Firecrawl or Jina does not ask the limit, as in omp: omb does not know what a page costs. omp asks all of them at the limit too, and what a search costs counts there only once the session is opened again.
 - With `models.offline` no page is read through Parallel, Firecrawl or Jina: its address goes to nobody but its own server. omp still asks them.
 - A login of Perplexity that a key given for the run hides is not found, and a Stencil account that was refused lately still counts as available for Parallel until the search itself skips it. Both need `ModelAuth.peek` and `accounts`, which `ca_models` does not have yet.
@@ -41,6 +42,8 @@ Searches:
 | Google, Ecosia and Mojeek when they answer with a check for robots: the search goes on with the next engine | a browser package |
 | the Stencil account of a Tern pane for Parallel; `STENCIL_API_KEY` and a stored login work | the client of Tern |
 | search engines of extensions (`getProviderWebSearch`) | `ca_exthost` |
+| the passages of long excerpts that omp shows in sessions of its Spotlight experiment (19.9.1) | that experiment, which omb does not have |
+| audio and video of a page for models that hear and see them (19.9.1) | `ca_media` |
 | fees for each search, as in upstream, are not in the price | |
 
 ## Tests
@@ -63,6 +66,8 @@ Searches:
 | `test/web/search/default-chain.test.ts` | 13 | `oracle/cases/engine.jsonl` |
 | `test/web/search/abort-and-timeout.test.ts` | 13 | `oracle/cases/engine.jsonl` and `search_replay_tests.blood`; the two that look at `AbortSignal` objects became searches that a time limit ends |
 | `test/web/search/tool-provider-override.test.ts` | 11 | `oracle/cases/engine.jsonl`, `search_replay_tests.blood` |
+| `test/web/search/full-excerpts.test.ts` (19.9.1) | 4 | `excerpts_tests.blood`. Dropped: another directory behind `local://` than that of the session, which only a program around omp can set. That sources outside of the query's `site:` are not saved follows from the replayed searches: they are gone before |
+| `test/web/search/extension-provider-search.test.ts`, `spotlight-passages.test.ts` (19.9.1) | 2, 7 | not ported: about what is missing |
 | `test/web/search/read-limited-text.test.ts` | 3 | `search_keyed_tests.blood` |
 | `test/tools/web-search-browser-headers.test.ts` | 1 | `search_scraped_tests.blood` |
 | `test/tools/web-search-{kagi,kimi,sofya,tavily}.test.ts`, `test/web/search/{tavily,ollama}.test.ts` | 9, 4, 12, 4, 6, 8 | `search_keyed_tests.blood`. Stored logins of Kimi are given as keys for the run; the limit of Kagi is a server that stalls |

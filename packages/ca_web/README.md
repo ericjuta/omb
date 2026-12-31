@@ -41,6 +41,7 @@ Addresses of the own machine and network are allowed, as in upstream: the agent 
 
 - `search.blood` walks the models of the role `web` (`modelRoles.web`, then `retry.fallbackChains.web`) until one answers, and words the result. An engine that sent HTTP 429 is left alone for five minutes.
 - `search_query.blood` reads operators such as `site:` and `before:`, writes them in the form an engine knows, and drops results that do not fit.
+- `excerpts.blood` keeps the whole excerpts that a result has cut in one file of the session: `link_full_excerpts`, which the tool calls behind `run_web_search`. They are words of pages, like the result.
 - `search_<id>.blood` holds one provider each; `search_base.blood` what they share, `mcp_call.blood` calls of tools on MCP servers.
 
 Nothing fails but a search that was stopped: a provider that breaks is a line in `details.failures`, and when all break the result is an error text.
