@@ -101,7 +101,7 @@ Addresses of repositories and catalogs must be `https://`, `ssh://` or `git@host
 
 `PluginStore` changes the files, all of a change or nothing. Its head comment says how. `read_plugin_records(p, kind, scope)` reads the same files without the lock; a broken one is an error that names it.
 
-A plugin that a project names counts only when its directory lies in the project or is the copy in the user's cache, and never in the place of one that the user has. `ListedRoots.warnings` has the reason for each that is left out.
+A plugin that a project names, or has as a package in its `.omp/plugins/node_modules`, counts only when its directory lies in the project or is the copy in the user's cache, and never when the user has one of its id or name, on or off. `ListedRoots.warnings` has the reason for each that the registry names, the log for each package.
 
 What is written and removed: `marketplaces.json`, and below `~/.omp/plugins` and the project's `.omp/plugins` the registries, `package.json`, `omp-plugins.lock.json`, `node_modules/<package>` and the two caches, and by the store `omb-plugins.lock`, `omb-journal.json` and `omb-receipts.json` beside the user's registry. A registry can come with a repository, so a path in one never makes anything outside of the cache go. `plugin_store.blood` removes copies of plugins, and `marketplace.blood` those of catalogs.
 
