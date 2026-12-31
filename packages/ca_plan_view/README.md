@@ -6,7 +6,8 @@ changes no file and approves nothing. What the user wants comes back as a `PlanW
 ```blood
 let review = PlanReview.new(PlanFacts { path: "local://auth-plan.md", title: "auth", content, tiers, save_as: "AUTH_PLAN.md" })
 let rows = review.rows(width, height, theme)
-match review.key(event, height) {
+review.note_shown(now)                                             // these rows are on the screen; `now` in milliseconds
+match review.key(event, height, now) {
     .Taken => {},                                                  // draw again
     .Closed => {},                                                 // close the screen; the session goes on planning
     .Wish(.Approve { way, tier, content }) => {},                  // the only way to an approval
@@ -17,8 +18,10 @@ match review.key(event, height) {
 }
 ```
 
-- In a native Tern window use `tell(on, ui)` and `hear(what)` in place of `rows` and `key`; keys still go to `key`.
+- In a native Tern window use `tell(on, ui)` and `hear(what, now)` in place of `rows` and `key`; keys still go to `key`.
 - Enter counts only when it was pressed: not held, and not pasted.
+- Nothing is approved or refined before the review has been seen for `APPROVE_ARM_MS`. Without `note_shown` that never happens. Call `note_covered` when
+  something else stands in front of it.
 - `set_plan` puts in a text that was changed elsewhere, and `take_notes` the notes of an earlier look at the same plan.
 
 | File | Holds |
