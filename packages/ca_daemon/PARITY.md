@@ -1,9 +1,12 @@
 # Parity of omb_ca_daemon
 
-Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken over early from 19.9.x:
+Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11, and of 19.9.1:
 
 - `9c77e1e69e`, `95556b7f86`, `4c2c1a0454`: a stop sends `TERM` only to omb's shell when that is the main process of the service, on pipes or on a terminal. The shell tells everything that it runs, once, and stays until that has ended. When the time of the stop is up, everything that is left gets `KILL`.
 - `78f22f26`: the claim of a start names the started daemon and holds until that one has opened its door or has ended. The error for a daemon that does not answer names the process.
+- `OMP_DAEMON_IDLE_GRACE_MS=-1` keeps the daemon for ever; 0, other negative values and what is no number mean three seconds. It stays three seconds at least until the first request.
+- A socket that this process may not use (`EACCES`, `EPERM`) is an error at once, and no daemon is started because of it.
+- A unit has no mark of the shell or session around the omb that asked for it, whatever its variables say.
 
 | Upstream | Here |
 |---|---|
@@ -40,6 +43,8 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 - A new daemon does not end the omb that has started it, also when that one runs in a service that the last daemon left.
 - A connection has 10 seconds for its greeting; at most 32 may wait with that, and at most 1024 be connected. A client that leaves much unread for 30 seconds is given up. Upstream has no such limits.
 - `upgrade` always answers that the daemon is busy.
+- Until the first request, and not only until the first greeting, the daemon stays for three seconds at least: whoever starts it here connects once to see that it is there, and once more to ask.
+- What a client asked for and had not begun when its connection was lost is not done. Upstream does it, and then has a unit that nobody holds.
 - A client learns of new completions within 100 ms, not at once.
 - A failed start is remembered without its error code.
 - At most five daemons are started in a minute by all clients together, not counting those that ended as they should. omp has no such limit.
@@ -79,5 +84,14 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 | `proc-units`, `proc-adopt`, `unit-lifecycle` | ported in `units_tests` and `unit_found_tests` without a server; the idle exit is in `daemon_server_tests` |
 | `test/bash-tool-commands`: a named service gets one `TERM` and the time for its cleanup (19.9.x, `9c77e1e69e`) | the daemon's part is in `units_tests`, with a script in the place of the shell; what the shell does with the signal is in `omb_shell_host` |
 | `test/launch/terminal-lines`, `terminal-output` | ported in `terminal_tests` |
-| `launch`, `client`, `open-after-disconnect`, `board-register` | not ported one by one; tunnels, claims, starts that fail or hang, and lost connections are in `daemon_server_tests` and `units_tests` |
+| `idle-grace` (19.9.1) | ported in `daemon_server_tests` with times that are made up, and in `daemon_wire_tests` of `omb_ca_contract_api`; the end of a real daemon is in `daemon_server_tests` |
+| `bash-session-tag` (19.9.1) | ported in `units_tests` for pipes, terminals and detached services; for shared MCP servers in `shared_tests` of `omb_ca_mcp`. That the daemon itself has no mark: `daemon_tests`, it gets seven variables |
+| `open-after-disconnect` | ported in `units_tests` |
+| `launch`: claims | ported in `daemon_server_tests`: one of many, after a while, never beside one that starts |
+| `launch`: `liveHandover` | dropped: no daemon is replaced |
+| `client`: a second start, a start that fails, one that hangs, another secret, its variables and directory, a tunnel | ported in `daemon_server_tests` |
+| `client`: a look that starts nothing | `session_services_tests` |
+| `client`: an `open` that is given up, a daemon that is killed, completions that come again | `daemon_tests` of `omb_ca_registry`, `unit_found_tests` |
+| `client`: older daemons, `upgrade`, leases handed over (8 cases) | dropped: no daemon is replaced |
+| `board-register` | the first two: `units_tests` ("a service lives as long as somebody holds it"); `registerOnBoard`, also with an answer that comes after the end: `daemon_tests` of `omb_ca_registry` |
 | `reexec`, `touch`, `lsp-*` and `*-module` | those parts are missing |

@@ -1,4 +1,4 @@
-# Parity with oh-my-pi 19.8.11
+# Parity with oh-my-pi 19.8.11, and 19.9.1 for `wait` and `proc://<id>/kill`
 
 Same as upstream, compared with recordings of its code: the description of `task`; which calls are refused and why; how arguments are mended; `yield` with its schema, its answers and its counts of refusals; how parts of a result go together; the final result with its checks; the system prompt of an agent; spawn policy and tips; which agent of a work pool gets which item, with its texts, its status and its `yield`; what `history://` shows of a transcript for each `?detail=`, `?budget=` and `?turns=`, and the progress that `agent://` shows.
 
@@ -100,6 +100,7 @@ With `models.offline` an agent runs on a model of its parent's provider, whateve
 - When omb ends while an agent is just starting, the agent sends nothing more once the session at the top is closed and has printed its answer. A request that began in the last moment before that goes out and is paid for.
 - A message that came too late for the run under way begins a turn one second after its end. A prompt within that second takes it along. After a stop it waits for the next prompt, and is lost if the agent is parked before.
 - A name that is not a text is ignored in messages about a wrong call; upstream shows it as an empty name.
+- `proc://<id>/kill` waits up to two seconds until the command of a job has ended, and says when it has not; see "Jobs" in the `PARITY.md` of `omb_ca_exec`.
 - `wait` asks the daemon for services once, for at most 2 seconds, before it begins.
 - `wait` looks around every 50 ms instead of being woken. A message ends it through the session that gets the message; upstream takes the message itself.
 - The longest wait in a row is 4 minutes. Upstream makes it longer when it knows how long the provider keeps the cache.
@@ -129,7 +130,7 @@ The recordings stand for the tests of pure functions. `desk_tests.blood` covers 
 | `task/{launch-reservation, stuck-subagent-lifecycle-settlement, output-manager, parallel, discovery, model-approval, parent-effort-cap, subagent-effort-above-parent, structured-subagent}` | 79 | not ported; one call each for names, models and parking |
 | `task/{executor-pass-through, executor-recent-output, executor-async-quiescence, session-observer-registry*, observe-*, completion-probe-*, executor-probe-stage, task-widget-inputs, task-wake-wave}` | 77 | dropped: progress and options of upstream's session |
 | `internal-urls/{history-protocol, agent-protocol-live, agent-protocol-nested}` | 56 | the views and progress by recordings (`addresses_tests.blood`); those about files, sidecars, names and messages in `agent_files_tests.blood`; `history://current` by a recording of `formatCurrentBranchFullHistory` (`branch_history_tests.blood`); dropped: custom stores, other processes |
-| `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 6 tests with 8 cases in `wait_tests.blood`, 3 in `service_tests.blood`; dropped: rows of worker threads |
+| `tools/wait`, `job-control-agent-kill`, `wait-reply-ask`, `tools/proc-service` | about 110 | 7 tests with 9 cases in `wait_tests.blood`, 3 in `service_tests.blood`; dropped: rows of worker threads |
 | `task/workpool`, `sdk-workpool-yield-schema`; `eval/workpool-bridge` in `omb_ca_eval` | 21 | 45 stories played by omp's class (`oracle/pools.test.ts`) and 70 agents with `yield` in `oracle/task.ts`; the desk around them in 11 cases of `pool_desk_tests.blood` |
 | `tools/wait-structured` | 14 | the text is made in `omb_ca_exec`, which replays it |
 | `task/{worktree, isolation-*}` | 36 | `isolated_tests.blood`: 10 runs with copies that the test plays, and three stories with git: clones and plain copies, nine ways to make omb run a program, links and modes; dropped: branches, nested commits, mounts, `worktree clear` |

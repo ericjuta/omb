@@ -1,9 +1,13 @@
 # Parity with upstream `packages/coding-agent`, slice A4
 
-Taken over early from omp 19.9.x:
+omp 19.8.11, and of 19.9.1:
 
 - `d99605fb`, `1e420971`: a `bash` call with `name` and `ready` is an error when its service fails before it is ready. One that ends with status 0, that was ready before, or that has no `ready` is not.
 - `2c4119b0`: `wait` shows a job's own output or a file it writes, and never what crosses one of its pipes. Its address (`proc://<id>/streams/<n>`) still reads it.
+- What a kill and a `wait` say (`job_results`): how a killed job ended, with its last output, or that it still runs and that its end will be told; the agent of a pool's batch; the pictures of a result; nothing about jobs of `/tan`, and nothing about the silence of an agent, which has no output. `fixtures/job_results.txt` was recorded from 19.9.1.
+- `bash` tells of a shorter time only when the call named a time. The fields of `ready` have no descriptions of their own but `host`.
+- The recordings of `output_meta`, `rewrites` and `file_changes` are the same from both versions.
+- **Fewer questions about critical commands (`#24201`): nothing changes in omb.** omp no longer asks about a line that consists of its own tool commands, such as `write notes.md "rm -rf /"`. omb has no tool commands: in its shell such a line starts a program. omp's 21 patterns are the same in both versions, and it goes on asking about `o2ctl`. So every command that omb asked about before it still asks about.
 
 Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The state handling of `bash_engine` was written from bash's manual and the behaviour of the installed bash, not from upstream's shell.
 
@@ -152,6 +156,7 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 - What fires at a time (retries, groups, forgetting) fires at the next `edit` or within the wait of `serve_jobs`. Signals of a call are looked at every 20 ms.
 - Without a place for another job or task, a `bash` call waits for its command. A call that has returned still shows new output on its card, until the agent's run ends.
 - **On purpose:** the owner of a job that the user stopped (`x` in `/hub`, `/jobs kill`) gets a result that says so and that the work is not to be started again unless the user asks. The screen says that he stopped it, by `stoppedByUser` in the details of the message; omp shows it as failed or cancelled and ignores that field. In omp it reads of a failed job, or of nothing.
+- **`proc://<id>/kill` waits for the command of the job**, for two seconds at most: `TERM` comes at once, `KILL` after a second. omp does so for what a command left with `&`, which is no job here, and says of the command itself at once that it is cancelled. When the user stops the call meanwhile, the end of the killed job is told to nobody; omp sends it, which starts a turn that the user has not asked for.
 - Owners with the same number of jobs are listed by their letters, not by the rules of a language.
 - The log lines of the job manager have one field, `details` (`jobId=.. attempt=.. error=..`), where omp has one for each: a log field borrows its texts, and Blood builds no list of loans in a loop.
 
@@ -160,7 +165,7 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 - `o2ctl` is no command of the shell. A `bash` call that consists of one `o2ctl` command with plain words is carried out by the tool; with a pipe, a redirection, a variable or another command it is refused with that reason. `%job` is refused too: give the process number.
 - Looking for services starts no daemon. When the last one was killed while services ran, `proc://` says which, and `o2ctl services` or the next start brings it back.
 - An agent below the session may change only services that it started.
-- A service has no `OMP_BASH_SESSION`, so the end of the session does not take it for a process that was left over.
+- A service has no `OMP_BASH_SESSION`, so the end of the session does not take it for a process that was left over. The daemon takes that variable and `OMB_SHELL_PROCESS` from every unit and shared MCP server (`is_leftover_mark`): an omb that runs in the shell of another omb or of omp has inherited them, and what it starts there for good must not end with that one.
 - `ready` is waited for in steps of 250 ms.
 - Without the variables and functions of the session's shell, a service still starts, and the result says so.
 
@@ -231,7 +236,11 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 
 ## Tests of upstream
 
-Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `session-process-ownership`, `shell-snapshot`, `non-interactive-env`, `async-job-id`, `async-job-manager`, `wait-output-source`, `yield-queue`, `async-yield-queue`, the second case of `async-job-snapshot-completion`, `bash-pty-selection`, the store part of `approval-cached-mode`, the rules part of `tool-interceptor` (as recorded calls), `ssh/*`, `ssh-control-path`, and of `bash-failure-result` those about outcomes, identities, deadlines, stopping, pipelines and `exit`.
+Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `session-process-ownership`, `shell-snapshot`, `non-interactive-env`, `async-job-id`, `async-job-manager`, `wait-output-source`, `yield-queue`, `async-yield-queue`, the second case of `async-job-snapshot-completion`, `bash-pty-selection`, the store part of `approval-cached-mode`, the rules part of `tool-interceptor` (as recorded calls), `ssh/*`, `ssh-control-path`, of `bash-failure-result` those about outcomes, identities, deadlines, stopping, pipelines and `exit`, and of 19.9.1:
+
+- `bash-job-lifecycle`: a short command leaves no job; a command in the background is listed with its deadline and knows its session and call; a killed one may clean up after `TERM`, is reported once, with its output, and nothing comes later; the result is what came out of the pipes (`bash_jobs_tests`, with both engines).
+- `bash-tool-commands`: `o2ctl services` as a call of its own (`service_command_tests`), and a service that cleans up after `TERM` (`units_tests` of `omb_ca_daemon`).
+- `tools/proc-service`: what a kill says (`fixtures/job_results.txt`, `wait_tests` of `omb_ca_task`).
 
 | Not ported | Why |
 |---|---|
@@ -242,10 +251,13 @@ Ported: `path-utils-dotdot-selector`, `shell-tokenize`, `bash-interceptor`, `ses
 | `bash-executor`: minimizer, direnv | `bash_tool_tests` and `project_env_tests` have the cases that hold for an installed bash |
 | `bash-executor`: a stalled native shell | there is no native shell |
 | `async-job-manager`: the part with the tool `wait` | the tool is in `omb_ca_task` |
-| `bash-job-lifecycle`, `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | they need the embedded shell; `bash_jobs_tests` has the cases about the command itself |
+| `bash-detach-background`, `capture-background`, `async-job-snapshot-completion` (first case): children of a command | what `&` leaves is no job here; `bash_jobs_tests` has the cases about the command itself |
+| `bash-job-lifecycle`: a refusal at capacity, survivors of a launcher, a child that is handed on, a child's deadline, external hosts (2), children in `sh()` of a cell, a child whose output is still being saved, files with the output of a child (3), a silent child | the same: 14 of the 19 cases are about children with `&` |
+| `bash-job-lifecycle`: a command without a time in a strict scope | omb has no such scope |
+| `bash-tool-commands`: all but what is named above | tools as commands need mounted tools, which omb has not; what `sh()` of a cell may do belongs to `omb_ca_eval` |
 | `async-notify` | in `omb_ca_contract_api` |
 | `agent-session-*`, `sdk-async-job-manager-singleton`, `extension-context-async-jobs`, `status-line-background-jobs`, `job-widgets/bash-widget`, `wait-structured` | they test the session, the extensions or the interface around the jobs |
-| `bash-tool-commands`, `tool-cli`, `run-scope` | those parts are missing |
+| `tool-cli`, `run-scope` | those parts are missing |
 | `connection-manager`: Windows on this side | not this platform |
 | `ssh-control-path`: `assertOwnerPrivateDir` | in `omb_ca_util` |
 | `tool-interceptor`: `ExtensionToolWrapper`, speculation, `EvalTool`, settings | they test those parts |
