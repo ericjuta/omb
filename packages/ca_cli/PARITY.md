@@ -13,9 +13,8 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 ## Refused by name, status 2
 
 - Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id in a print run, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
-- The prompts `/compact`, `/handoff`, `/retry`, `/mcp` and `/skill:..`.
-- The prompts `/add-dir`, `/remove-dir`, `/dirs`, `/move` and `/cd` of a run without a screen, which omp obeys. `--add-dir` and `--cwd` do the same.
-- The prompts `/session`, `/status`, `/delete`, `/reload`, `/refresh`, `/open`, `/btw`, `/forget-approvals`, `/extensions` and `/secrets` of a run without a screen. omp obeys some of them and sends the others to the model.
+- **Stricter on purpose:** every prompt on the command line that begins with a built-in slash command, whether omb has it or not, and `/skill:..`. omp with `-p` obeys `/compact`, `/handoff`, `/retry` and `/mcp reauth`, and sends all others to the model as text, which costs money. The names are those of the screen (`packages/ca_tui/commands.blood`), and as there they come before a command file of the user with the same name, and end at a colon. That counts also for the first prompt of a session with a screen. What stdin or `@file` brings is text, as in omp. For `/add-dir`, `/remove-dir`, `/dirs`, `/move` and `/cd`, `--add-dir` and `--cwd` do the same.
+- A command file of the user goes to the model as it was typed in a run with `-p`, where omp puts in its text.
 - Sound and films as `@file` (status 1). A picture on stdin too; omp makes a text of its bytes. A picture as `@file` goes along as in omp, but up to 20 MB, as on the screen (omp: 25 MB), and a broken one is an error, because every later request of the session would fail.
 - A file that is no text, no picture and no document as `@file` (status 1). omp puts its bytes into the prompt as text. Documents (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.epub`) become text as in omp; one that cannot be read is named on stderr too.
 - An auth broker (`auth.broker.url`).
