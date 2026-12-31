@@ -21,8 +21,8 @@ HIDES = r"stty -echo; printf 'PIN %s the token\n' for; sleep 0.4; stty echo; exi
 ENDS = "session finished"
 SECOND = "BRAVO is the second message and must not vanish"
 NAMED = ("Some keys were not taken", "What you typed went to the program")
-# Made up.
-PASSWORD = "horse-horse-horse"
+# Made up. No four letters of it may stand in an ordinary word: "authors" would look like a leak.
+PASSWORD = "zqx-zqx-zqx-zqx"
 
 
 def session(work, program, name, command, late=300):
