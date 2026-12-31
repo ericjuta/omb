@@ -50,7 +50,7 @@ omb_ca_exthost.ExtensionHub.release(move hub)
 - **`files` and `project_files`** come from `omb_ca_builder.find_session_extensions`. Files that the user names on the command line go into `files` only.
 - **`loaded.untrusted`:** extensions of the project that did not run. The user must see `left_out_line` for each, on stderr with `-p`.
 - **`loaded.left_out`:** extensions that use something omb does not have, and do not run. The user must hear of each. `own_tools` of `ExtensionLoad` are the names of omb's own tools: one that replaces such a tool counts as a guard.
-- **`loaded.unserved`** is not empty: such an extension looks at tool calls, so do not go on. Name each file and what it registered, and `--no-extensions`.
+- **`loaded.unserved`** is not empty: such an extension may be a guard, so do not go on. Name each file and what it registered, and `--no-extensions`.
 - **`loaded.problems`:** the user must see each, on the screen and on stderr with `-p`. The file may have been a guard.
 - **`hub.take_notices()`:** what nobody asked for, such as the end of the host. Show it.
 - **Providers:** give `loaded.providers` to `ModelRegistry.register` before a model is chosen, provide `omb_ai_stream.ExtensionApis.Hosted` for those with a `stream`, call `hub.begin_requests()` and fork

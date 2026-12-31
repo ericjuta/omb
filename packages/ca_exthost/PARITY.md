@@ -7,9 +7,11 @@ that of 19.9.1 (`LATER_TEXTS` in `host/build/rules.ts`): `omb_ca_eval` says what
 ## In a session
 
 omb loads extensions and runs their tools. The rest comes in further steps. Until then an extension that registers something
-omb does not serve is left out as a whole, and the rest starts without it: a line names the file and what it registered. One that looks at tool calls
-stops the start, because a guard that never hears of a call would protect nothing: it listens to `tool_call`, `tool_call_final` or `tool_result`, or its tool
-takes the place of one of omb's. The line then says how to start without it. What an extension only calls fails at the call, by name.
+omb does not serve is left out as a whole, and the rest starts without it: a line names the file and what it registered. One that may be a guard
+stops the start, because without it nothing would be protected: it listens to `tool_call`, `tool_call_final` or `tool_result`, or its tool takes the place of
+one of omb's, so it can forbid a call; it listens to `context` or
+`before_provider_request`, so it can hide secrets from the provider; or it listens to `before_subagent_spawn`, `input`, `user_bash` or `user_python`, so it can
+forbid or change an agent, what you type or a command of yours. The line then says how to start without it. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
