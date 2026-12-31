@@ -43,7 +43,7 @@ In the mode `magic` the model gives `edit` a section `# path` for each file and 
 
 ## Cursor
 
-Cursor's server runs tools through its client. `omb_ai.CursorExec.Session(CursorSession { env, tools, auto_approve })` carries out its calls with the session's tools, each through `omb_ca_contract_api.run_gated_tool`. It needs `CursorNeeds`; the `omb_agent.AgentTools` in it must run a call without asking, since `ToolGates` has asked already. For a model of Cursor `edit_tool` takes replacements, so `env.active_model` is set before the tools are made.
+Cursor's server runs tools through its client. `omb_ai.CursorExec.Session(CursorSession { env, tools })` carries out its calls with the session's tools, each through `omb_ca_contract_api.run_gated_tool`. It needs `CursorNeeds`; the `omb_agent.AgentTools` in it must run a call without asking, since `ToolGates` has asked already. For a model of Cursor `edit_tool` takes replacements, so `env.active_model` is set before the tools are made.
 
 `ResultMask` hides secrets: everything the layer tells the interface, the session and the server goes through it, except the arguments, which are told as the server sent them. `ResultMask.None` is for sessions without secrets.
 

@@ -16,7 +16,7 @@ An agent gets **no approval that the user has not given to the session itself**.
 | Input | In omb | In omp |
 |---|---|---|
 | Approval mode (`tools.approvalMode`, `--approval-mode`) | that of the session, from the same settings | `yolo` |
-| `--auto-approve`, `--yolo` | holds for agents when the session has it, and at every depth only as long as the parent has it | not asked |
+| `--auto-approve`, `--yolo` | the approval mode `yolo` of the session, so it holds for agents only as long as the session has it: a mode that the user saves in `/settings` counts for running agents, too | not asked |
 | `tools.approval.<tool>`: `allow`, `ask`, `deny` | the same policies | the same policies. `ask` ends in a refusal there, because an agent has no user to ask |
 | Folders that always need an approval (`tools.restrictedFolders`) | the same: the user is asked each time | the same (read in the source, not recorded) |
 | "Always" answers that the user has stored in omp (`always-ask-cached`) | count, as in the session | not needed |
