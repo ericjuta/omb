@@ -40,3 +40,14 @@ A new service goes into the bundle of the first stage that can make it. `omb_ca_
 ## Tests
 
 `args_tests.blood`, `subcommands_tests.blood` and `login_command_tests.blood` need nothing. Tests that start the program are in `packages/omb/README.md`.
+
+## Session launch flags
+
+| Flag | Effect for this run |
+|---|---|
+| `--agent-name NAME` | Selects rules whose `agents` patterns match the main agent. omb trims the name and converts it to lower case. An empty name uses `main`. Subagents retain their own names. |
+| `--hide-thinking` | Hides thinking blocks on the interactive screen, including earlier messages. It does not change the model's reasoning level, the session file, JSON output or `--print-thoughts`. |
+| `--no-title` | Prevents an approved plan from naming the session. It does not erase a name or disable the terminal window title. |
+| `--no-pty` | Disables the interactive terminal for finite bash commands. A command that requests one runs without it and reports the fallback. This does not disable the screen or change service terminals. |
+
+The last two flags set `PI_NO_TITLE=1` and `PI_NO_PTY=1` in the launch environment. Omitting a flag preserves the inherited value. Print and JSON runs cannot get an interactive bash terminal. None of these flags grants approval or changes the agent's permissions.

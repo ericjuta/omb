@@ -2,6 +2,14 @@
 
 Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/startup-cwd.ts` and the parts of `main.ts` and `cli/file-processor.ts` that print mode needs.
 
+## Session launch
+
+`main.ts` sets the two environment flags and overrides the thinking display setting. `sdk.ts` normalizes the agent name for rule selection. `program.blood` applies these choices before building tools and prompts. The name does not replace the agent ID. `--no-rules` still disables rule discovery.
+
+- `--no-title` reaches the approved-plan name in `plan_host.blood`. omb has no background title model or prewarming to suppress.
+- The extension host does not pass the SDK's full agent identity to extensions. The rule name is not a substitute for that interface.
+- The automatic restrictions for RPC, RPC UI and ACP in `main.ts` need those modes first. They remain errors, not aliases for print mode.
+
 ## Refused by name, status 2
 
 - Every flag in `MISSING_FLAGS`, the modes `rpc`, `rpc-ui` and `acp`, `--resume` without an id in a print run, and every tool in `omb_ca_builder.MISSING_TOOL_NAMES`.
