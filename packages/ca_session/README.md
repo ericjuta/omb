@@ -30,7 +30,8 @@ line.release()
 | `hand_off.blood` | the method `handoff`: a document in which the model hands its work over |
 | `local_handoff.blood` | `/handoff --local`: what a new session needs to go on, from the file alone |
 | `archive_drawing.blood` | the method `snapcompact`: old messages as pictures |
-| `trimming.blood` | the method `shake`: what seems of little use goes into a file |
+| `trimming.blood` | the method `shake`: what seems of little use goes into a file; `/shake` with its three modes |
+| `dials.blood` | what the user changes about the requests of a running session: a tool that the next one must call (`/force`), and the sampling values (`/sampling`) |
 | `context_window.blood` | the agent's notebook in the place of summaries: a new window, and the word that one is near |
 | `checkpoint.blood` | the tools `checkpoint` and `rewind`: the way back with the agent's report; saving the notebook |
 | `rules.blood` | what follows when a rule matches what the model writes: the stop, the reminder and the next request |
