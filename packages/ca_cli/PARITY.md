@@ -130,7 +130,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 
 `commands/grep.ts`, `cli/grep-cli.ts` and `commands/toks.ts` at `6259f67`. Both use the command parser and return before loading environment files, settings, credentials, extensions or sessions. As with `models`, put the command first, optionally after a profile. Use `omb -- grep` to send the word as a prompt.
 
-- `grep [pattern] [path]` searches from `.` by default. Hidden files are eligible; `--no-gitignore` disables ignore filtering. `-g` filters by glob, `-l` limits matches (default 20), `-C` sets context (default 2). Count mode (`-c`) wins over files (`-f`); neither shows context. See `packages/xfs/PARITY.md` for search and walker differences.
+- `grep [pattern] [path]` searches from `.` by default. Hidden files are eligible; `--no-gitignore` disables ignore filtering. `-g` filters by glob, `-l` limits matches (default 20), `-C` sets context (default 2). Count mode (`-c`) wins over files (`-f`); neither shows context. Unlike omp, omb strips terminal control sequences from paths, the pattern, matches and context when stdout is a terminal. Piped output is unchanged. See `packages/xfs/PARITY.md` for search and walker differences.
 - `toks [--json] <input...>` joins words with spaces, reads an existing file, rejects directories and otherwise counts literal text. Rows use the offline encodings of `omb_utok`. Unlike omp, omb prefixes estimated counts with `~` and adds `"estimated": true` to those JSON rows. Unmarked counts are actual tokenizer results; see `packages/utok/PARITY.md` for the fallback vocabularies.
 
 ## Differs
