@@ -57,6 +57,7 @@ What this version cannot read is refused with an error that says so. It is never
 - A session file called `..jsonl` or `...jsonl` has no directory. In upstream its directory is the folder of all sessions of the project, or the one above it, and deleting the session deletes that.
 - A write never creates a session file that is missing: it is written anew from memory as a whole. Upstream opens it for appending first.
 - A session that was deleted together with its directory, as those of agents are with the session above them, stays deleted whatever comes next: an entry, a rewrite, a name. It goes on in memory without a word, and a move or a new session is saved again. In omp this holds only while the file is open for appending; the first entry after opening or rewriting it makes the directory and a file without a header.
+- When a session has moved to another disk and the removal of the old file is reported as failed, the copy is taken back only if the old file is seen to be there still. omp takes it back after every such failure, also when the old file is gone and the copy is the only one.
 - The title is written over an existing title slot only, never over other bytes at the start of a file.
 - A new `history.db`, with its `-wal` and `-shm`, is for the user only (0600). omp makes it with the permissions of the umask, and one that is there keeps its own.
 - Deleting a session deletes its directory only if the path ends in `.jsonl`.
@@ -134,7 +135,7 @@ These are ported by what they check:
 
 No test is ported from the other files of the slice. Most belong to the agent session, to the interface or to a part listed as missing.
 
-Beyond them the tests make writing, renaming and opening fail and damage files and trees. `crash_tests.blood` kills a process before each step of a write and in the middle of it, lets two processes write one session without a common claim, and puts another writer into each of the moments named above. `OMB_TEST_CRASH_ROUNDS` sets how often the two processes meet (12 times by default). Not tested: what is left after a power failure. Like upstream, omb does not ask the disk to finish writing.
+Beyond them the tests make writing, renaming and opening fail and damage files and trees. `crash_tests.blood` kills a process before each step of a write and in the middle of it, lets two processes write one session without a common claim, and puts another writer into each of the moments named above. `OMB_TEST_CRASH_ROUNDS` sets how often the two processes meet (12 times by default). Not tested: what is left after a power failure. Like upstream, omb does not ask the disk to finish writing, except for the copy of a session on another disk, before the old file goes.
 
 One test talks to upstream's real daemon (`oracle/daemon.ts`), but only if `OMB_TEST_DAEMON_DIR` names the directory of such a daemon. Run it after every change of the daemon's messages: the other daemon tests answer from a few lines of omb's own, which can share a mistake with the client.
 
