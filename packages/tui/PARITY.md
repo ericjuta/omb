@@ -63,6 +63,8 @@ The operations sent to Tern are checked against the expectations of upstream's `
 - `Screen.watch` and `Screen.take_frames` give the frames that the terminal has shown, for a recording. Tern draws from the tree, so there are none then.
 - With `spinner_interval: 0` a spinner asks for no timer. What counts seconds then draws twice a second. What the user types is drawn at 30 frames a second at least, however low `frame_interval` puts the rate.
 - Style sheets for Tern belong to the `Screen` (`set_stylesheet`), not to the process.
+- Who draws is chosen after the terminal has answered the greeting, or has had a second for it. So Tern draws also behind `ssh` and in its tmux, where nothing names it, and again after an editor. Upstream looks at the name first.
+- Rows that Tern dropped while a full sheet of ours covered the conversation are described again when the sheet closes. A settled block that moves is settled again. One that was drawn before Tern had answered the greeting is told to be settled with the first change after the answer; upstream never tells it. A wish to scroll survives a node that is made anew.
 - The focus on Tern changes only through the view. A click that a modal sheet covers is dropped before it reaches a component, as upstream does.
 
 ## Licenses
