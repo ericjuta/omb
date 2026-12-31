@@ -55,7 +55,7 @@ provide { omb_ca_discovery.PluginTools.Live(bun_program, secrets), MyConsent, My
 }
 ```
 
-All of them go one way, which `plugin_pipeline.blood` describes: lock, fetch into a private directory, check every file, describe, ask, move the copy to a directory of its own, try its extensions there, switch. `None` or `false` means that the user has said no; nothing is changed then, and nothing of the plugin has run.
+All of them go one way, which `plugin_pipeline.blood` describes: lock, fetch into a private directory, check every file, describe, ask, move the copy to a directory of its own, try its extensions there, see that they have left it as it was, switch. Uninstalling, turning off, settings, and removing or updating a marketplace ask nothing. `None` or `false` means that the user has said no; nothing is changed then, and nothing of the plugin has run.
 
 The program gives three services. The first two refuse unless it does:
 

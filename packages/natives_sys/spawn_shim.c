@@ -1,4 +1,4 @@
-// Starting programs the three ways the daemon and the terminals need, and replacing this one.
+// Starting programs the ways the daemon, the terminals and new plugins need, and replacing this one.
 //
 // On macOS a forked child reports errors through a pipe that closes on exec.
 // On Linux `clone(CLONE_VM | CLONE_VFORK)` runs the child on a stack of its own in this
@@ -29,6 +29,7 @@ enum {
     KIND_PTY = 0,        // leads a session whose terminal is descriptor 0
     KIND_GROUP = 1,      // leads a process group
     KIND_BREAKAWAY = 2,  // leaves this process's tree: its parent is gone when the call returns
+    KIND_SESSION = 3,    // leads a session without a terminal, and with it a process group
 };
 enum { STACK = 64 * 1024 };
 
@@ -181,6 +182,8 @@ static void start_program(struct start *s) {
     if (install_streams(s->fds) != 0) give_up(s);
     if (s->kind == KIND_PTY) {
         if (setsid() < 0 || ioctl(0, TIOCSCTTY, 0) != 0) give_up(s);
+    } else if (s->kind == KIND_SESSION) {
+        if (setsid() < 0) give_up(s);
     } else if (s->kind == KIND_GROUP && setpgid(0, 0) != 0) give_up(s);
     if (s->cwd != NULL && chdir(s->cwd) != 0) give_up(s);
 #if defined(__APPLE__)

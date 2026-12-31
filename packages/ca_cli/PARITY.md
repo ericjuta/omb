@@ -88,7 +88,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 ## Commands without a session
 
-`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill`, `usage`, `secrets`, `token`, `auth`, `ssh` and of the commands in the sections below with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words becomes a prompt. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
+`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill`, `usage`, `secrets`, `token`, `auth`, `ssh`, `plugin`, `install` and of the commands in the sections below with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words becomes a prompt. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
 
 | Command | Differs from omp |
 |---|---|
@@ -110,6 +110,29 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 | `ssh` | a port is digits only; omp also takes `22x` |
 | `usage --redact` | hides each known name also inside other texts, whatever its capitals: all metadata, notes, labels, the reason why a login was lost. omp hides it only where it is a whole field, so an address or a second field can still name the account. Without `--redact` too, JSON never has the login of an address |
 | `usage clients` | reads only this machine's store, because omb has no auth broker. `--redact` hides the machines and the ids of installations; omp ignores it there |
+
+### Plugins
+
+`omb plugin` and `omb install` (`plugin_command.blood`, `plugin_trial.blood`) have the actions and flags of omp 19.8.11 and answer in its words. `packages/ca_discovery/PARITY.md` has what a change does to the files, and what the question says.
+
+| | omp | omb |
+|---|---|---|
+| `install`, `link`, `upgrade`, `enable` and `features` for something with code, `marketplace add` | done at once | a question at the terminal, on stderr. Only `y` and `yes` count. No flag, variable or setting answers, and there is no `--yes`. What was typed before the question is thrown away; where that fails, no answer counts |
+| `uninstall`, `disable`, `config set` and `delete`, `features --disable`, `marketplace remove` and `update` | no question | no question either: the command that the user has typed is the decision |
+| Each of these changes | anywhere | only with stdin and stderr at a terminal, and not in the shell of an agent or its `eval` cells. Else status 2, before anything is fetched. That stops accidents and is no security boundary, as for `secrets` |
+| After a no | | the other plugins of the command go on, and it ends with 1 |
+| The extensions of a new plugin | loaded in omp itself | loaded once after the yes, in a process of their own with the variables of a session but without keys, for at most a minute. It has no terminal, so nothing of it can write over the next question. It is no sandbox: the code has the rights, the files and the network of the user, and a program that it starts in a session of its own can go on. A plugin that changes its own files meanwhile is not installed |
+| `install` with several names | reads each when its turn comes | reads all of them before the first question |
+| `omb install x` beside a folder `x` | links the folder | an error that names both ways to say it: `./x` for the folder, `omb plugin install x` for the plugin |
+| `link` with several folders | links the first and says nothing of the others | refused |
+| `upgrade` without a name | leaves out those that fail | names each that fails, and ends with 1 |
+| `features --enable` and `--disable` | begin with no feature when nothing was chosen before | begin with those that are on by default |
+| `config list` and `get` | print a value that the plugin does not declare, and with `--json` secrets too | print neither: a new version can have dropped the name of a key, and a name can be mistyped |
+| `--json` | some answers stay text | objects |
+| `doctor --load-extensions` and the setting `plugins.doctor.loadExtensions` | load them | the flag is refused and the setting does nothing: the doctor runs no code |
+| `uninstall --dry-run` | says what it would remove, also when nothing is there | says that it is not installed |
+| `list` | the project's plugin hides one of the user with the same id | the other way round. It also says which plugins are linked and which omb has not checked |
+| A login in an address | is repeated in answers | is refused, and never repeated |
 
 ### One tool, or the prompt
 
@@ -215,7 +238,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
 - The commands are those that `omb --help` names, with `stats` and `launch`. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- bench`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
 - `ps`, `worktree` and `login` go first; only `--profile` may stand before `login`. omp finds them behind other flags too and drops those.
-- `omb help` prints the same as `--help`, whatever follows. For words of `omp plugin` such as `omp list`, omp ends with status 1 and names the command that it has; omb has none and ends with 2.
+- `omb help` prints the same as `--help`, whatever follows. For words of `omp plugin` such as `omp list`, omp ends with status 1 and omb with 2; both name the command, here `omb plugin list`.
 - The name in hints is `omb`.
 - While omb runs, a settings file can make the rules for the agent stricter, but not looser; `packages/ca_settings/PARITY.md` has the list.
 

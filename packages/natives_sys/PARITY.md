@@ -50,6 +50,7 @@ Raw processes:
 
 - `reap_child` fails at once for a process that is not a child, as `waitpid` does, and holds no thread.
 - `FdStream` has no `pause`: not polling is pausing.
+- `SpawnRaw.own_session` is omb's own: the child leads a session without a terminal, and with it its process group. omb tries the extensions of a new plugin in such a child.
 
 IPC:
 

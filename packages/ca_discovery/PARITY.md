@@ -48,7 +48,6 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 
 ## Missing
 
-- The layers of `PluginConsent` and `ExtensionTrial` that ask the user and try extensions, and with them every command. Without them no plugin changes, and a plugin with extensions is refused with an error that names `omb_ca_exthost`.
 - The parts of `inventory` that belong to the screen or to a running session, and the guard that keeps extension modules from ending the program (`extensibility/utils.ts`), which the host needs in JavaScript.
 - The choice of the small model for routing hints (`createSkillDescriptionCompressor`): the session gives a `HintModel`.
 - The bundled `/init` belongs to the package for agents; `load_file_commands` takes it as an argument.
@@ -80,7 +79,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | Extensions of one session | an async scope around its start | `LoadOptions.extension_roots` |
 | Installing, updating, linking, turning on something with code, adding a marketplace | done at once | a question first, which says what the plugin brings and what is new; without a yes nothing changes and nothing of it runs. Nothing is asked again for the same files from the same place |
 | Where nobody can be asked | the same | no plugin changes at all, and nothing is fetched |
-| Extensions of a new plugin | tried in their final place, only for npm packages | tried after the yes in a copy that nothing uses yet, also for plugins of marketplaces and linked directories, since one that does not load stops omb |
+| Extensions of a new plugin | tried in their final place, only for npm packages | tried after the yes in a copy that nothing uses yet, also for plugins of marketplaces and linked directories, since one that does not load stops omb. When a plugin changes its own files meanwhile, it is neither installed nor turned on, because the approval is for other files. A linked directory may change |
 | `marketplace.autoUpdate` | refreshes old catalogs at the start; `auto` installs updates | `updates_to_tell` reads the catalogs that are there. `auto` means `notify` |
 | A repository whose package calls itself like an installed plugin | takes its place, with its settings | refused, unless the plugin came from the same repository |
 | Installing a plugin or feature again that is off | turned on | a question, also for files that were approved before. An upgrade leaves it off |

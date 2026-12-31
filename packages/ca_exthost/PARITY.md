@@ -160,7 +160,8 @@ An extension's own provider runs in the host as before, also when it builds on `
 - `compact()` from `@oh-my-pi/pi-agent-core` always summarises with a model request; the providers' own compaction endpoints are not used.
 - An extension runs in another process than omb. Reading `ctx` or a live object is a blocking call, so a loop of thousands of such reads is
   slower than in omp. Reads of session entries and models use a copy that is refreshed with one call.
-- `process.stdout` is a pipe, not the terminal. An extension that writes escape sequences to it draws nothing; `ctx.ui` works.
+- `process.stdout` is a pipe, not the terminal. An extension that writes escape sequences to it draws nothing; `ctx.ui` works. While a new
+  plugin is tried, its extensions cannot open `/dev/tty` either.
 - Built-in tool classes (`new BashTool(...)`) keep constructor, schema and `execute`; private members and subclass hooks into their
   implementation do not exist.
 - `CreateAgentSessionResult.setToolUIContext` does nothing: omb chooses the interface of a session.

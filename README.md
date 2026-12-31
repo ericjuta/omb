@@ -51,6 +51,24 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 omb refuses these commands in the shell of an agent and in its `eval` cells. That stops accidents. It is no security boundary: an agent's commands run as you, so a command that sets out to can still read your keys and logins.
 
+## Plugins
+
+A plugin is a package that adds tools, commands, skills, hooks or MCP servers. omb uses those that omp has installed, and installs new ones itself:
+
+```sh
+omb plugin marketplace add owner/repo   # a marketplace is a list of plugins, here in a repository on GitHub
+omb plugin install name@marketplace     # a plugin from it
+omb install github:user/repo            # one from a Git repository
+omb install ./my-plugin                 # your own folder, used where it is
+omb plugin list
+```
+
+**What omb asks.** Before it installs, links or upgrades a plugin, adds a marketplace, or turns on something with code, omb shows where it comes from, what it adds, what of it runs, and what is new since your last yes. Only `y` or `yes` goes on, and no flag answers for you. `uninstall`, `disable`, `config` and removing or updating a marketplace ask nothing, because the command that you typed is the decision. Each of these changes needs a terminal, and omb refuses it in the shell of an agent.
+
+**What a yes means.** omb then loads the plugin's extensions once, to see that they work. This trial runs their code with your rights. It is no sandbox: the code can read your files and use the network. omb only keeps the variables with your keys and your terminal from it, and ends it after a minute. An extension that fails, or that changes the plugin's own files, is not installed. After that the code runs in your sessions without another question, so say yes only to a plugin that you trust.
+
+`omb plugin doctor` tells whether the files are still those that you said yes to. omb never upgrades a plugin by itself; `omb plugin upgrade` does.
+
 ## Run one tool yourself
 
 `omb read src/a.ts:1-40` shows what the agent's tool `read` gives for a file, an archive member, a web page or an address such as `skill://name`. A local file needs no login and no model.
