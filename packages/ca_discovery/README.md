@@ -82,6 +82,8 @@ Those in the last column take no lock, change nothing and fetch nothing. Nothing
 
 Each installed plugin has a `PluginApproval`. Show its `label()` in lists: "not checked by omb" for one that omp has installed, which is loaded as always.
 
+Errors, questions and the checks of `doctor` can be printed as they are. Lists hold names, versions and descriptions as a plugin or catalog has written them, so show each through `visible_text`, or it can draw over the screen.
+
 These say what a plugin is before it may be used. None of them runs anything of it:
 
 | Call | Result |

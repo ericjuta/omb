@@ -37,7 +37,7 @@ omb changes plugins in its own way, so these two recordings are compared without
 | npm: `life of a package`, operation 29 | the answer | uninstalling what is not installed is an error |
 | npm: `dry runs and bad names` | words of errors, and four specifiers | omb takes repositories and versions with characters that omp refuses for the sake of a shell, and `../x` is a folder. What is good is tested in `plugin_sources_tests.blood` |
 | npm: `failures leave all as before`, `a first install that fails` | an answer each, and a version in `package.json` | omb has written nothing when an install fails. omp leaves an empty `package.json`, or the version of the update that failed |
-| npm: `repositories` | two answers | an address with a login is refused; Git's words instead of Bun's |
+| npm: `repositories` | three answers and the files at the end | an address with a login is refused; Git's words instead of Bun's; a repository does not take the place of another one whose package has the same name |
 | npm: `entries that are there twice` | an answer and the files at the end | `npm:one@1.0.0` works. omp removes an entry `one@0.5.0` for the same package; omb leaves it, and does not list it |
 | npm: `project before user` | an answer | the user's package counts before the project's |
 | npm: `doctor`, `doctor and marketplaces` | four answers and the files at the end | `--fix` fetches nothing, and restores a link only to files that the user has approved |
@@ -82,6 +82,11 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | Where nobody can be asked | the same | no plugin changes at all, and nothing is fetched |
 | Extensions of a new plugin | tried in their final place, only for npm packages | tried after the yes in a copy that nothing uses yet, also for plugins of marketplaces and linked directories, since one that does not load stops omb |
 | `marketplace.autoUpdate` | refreshes old catalogs at the start; `auto` installs updates | `updates_to_tell` reads the catalogs that are there. `auto` means `notify` |
+| A repository whose package calls itself like an installed plugin | takes its place, with its settings | refused, unless the plugin came from the same repository |
+| Installing a plugin or feature again that is off | turned on | a question, also for files that were approved before. An upgrade leaves it off |
+| A state without `enabled`, or with `null` there | off for a session; installing it again from a marketplace turns it on | off everywhere |
+| A registry that variables or settings choose | used without a word | used, and the question and the receipt name its server. Another one than before is new |
+| A version that is no version | shown as it is | `unknown` in the question |
 | A tag that names another commit than before | no word | the question says that it has moved |
 | Repositories and npm packages | Bun puts them into `node_modules`, and `bun.lock` pins them | omb clones repositories itself, and `node_modules/<package>` is a link to a checked copy in the cache; the receipt has the commit. omb leaves `bun.lock` alone. When omp runs Bun there afterwards, Bun keeps the link, or with a newer version in the registry puts a directory of its own in its place, which omb then shows as not checked; the copy stays as it is (seen with Bun 1.5.0) |
 | Links that lead out of a plugin, and its `.git` | copied | refused, and left out |
@@ -103,6 +108,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | `omp-plugins.lock.json` | read once for each manager | read for every change, so changes of another program stay |
 | A package specifier that starts with `-` | passed to Bun, which takes it for an option | refused |
 | Addresses of marketplaces and of plugins in a catalog | also `http://`, `git://`, folders of this machine and helper programs of Git (`ext::`) | `https://`, `ssh://` and `git@host:path`; a folder only when the user types it as a marketplace |
+| Addresses with `.` or `..` as a part of the path, also as `%2e` | taken; whoever fetches takes these parts out first, so the address says another place | refused |
 | Addresses with a login, a query or a `#` part, and archives | fetched; the address of a marketplace is stored with its login | refused before anything is fetched, and the message leaves the login out. This also goes for a marketplace that omp has stored |
 | A catalog whose server redirects | followed anywhere | only to `https://`, without a login |
 | `name@word` when no marketplace is called `word` (`classify_install_target`) | the npm package `name` with the tag `word`, which anybody can publish | an error; `npm:name@word` means the package. Versions and usual tags such as `latest` still mean npm |
@@ -124,7 +130,7 @@ The replay of omp's trees knows the differences for projects: 28 of the random t
 
 Six files are omb's own and have nothing in omp to compare with: `plugin_pipeline.blood` is the way in which every plugin changes, `plugin_consent.blood` the question, `plugin_tree.blood` checks and copies files and gives them one digest, `plugin_powers.blood` says what a plugin brings, `plugin_bun.blood` fetches packages from npm, and `plugin_store.blood` writes what is installed. No command reaches them yet. A plugin's `.dap.json` is not listed, as omb reads none; whoever ports debug adapters of plugins adds them there.
 
-What Bun does was looked at with Bun 1.5.0 and a registry on this machine, without a network: it writes no `bun.lock` with `--production`; it fetches an archive that a package deeper down names, and says so only in its lock file; it works in a folder further up when a `package.json` there has a list of `workspaces` that fits, looks no further than the first list, and with a `--cache-dir` writes nothing into the home directory. The tests here use a script in the place of Bun.
+What Bun does was looked at with Bun 1.5.0 and a registry on this machine, without a network: it writes no `bun.lock` with `--production`; it fetches an archive that a package deeper down names, and says so only in its lock file; it works in a folder further up when a `package.json` there has a list of `workspaces` that fits, looks no further than the first list, and with a `--cache-dir` writes nothing into the home directory. In the lock file it gives the address of an archive that does not begin with `https://registry.npmjs.org/`, and it calls its copy in the cache after the registry that it has asked when that is not npm's. The tests here use a script in the place of Bun.
 
 What `plugin_store.blood` does in another way than omp, which writes the same files:
 
