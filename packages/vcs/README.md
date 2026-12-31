@@ -46,7 +46,7 @@ The repository with the deeper root wins. Where git and jj share a root, `detect
 | Area | Calls |
 |---|---|
 | Place | `root`, `primary_root`, `info`, `linked_worktree`, `prefix_of`, `submodule_paths`, `lfs_media_dir` |
-| Refs | `head`, `head_sha`, `current_branch`, `default_branch`, `resolve_ref`, `list_branches`, `tags_at`, `create_branch`, `delete_branch`, `checkout_new_branch`, `record_ref` |
+| Refs | `head`, `head_sha`, `current_branch`, `default_branch`, `resolve_ref`, `list_branches`, `tags_at`, `create_branch`, `delete_branch`, `delete_branch_at`, `take_branch`, `checkout_new_branch`, `record_ref` |
 | History | `log_subjects`, `log_onelines`, `log_commits`, `commit_details`, `merge_base`, `rev_list_range`, `rev_list_touching` |
 | Trees | `ls_files`, `ls_tree`, `read_tree_dir`, `read_tree_blob`, `tree_entry_info`, `show_blob`, `write_blob`, `read_tree`, `write_tree` |
 | Diffs | `diff_text`, `changed_files`, `numstat`, `has_diff`, `diff_tree`, `diff_blobs`, `diff_no_index`, `show_commit` |
