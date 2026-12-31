@@ -44,6 +44,7 @@ There while the session has a goal that goes on, or while the agent asks for one
 - What `manage_skill`, `learn` and `context_notes` write has placeholders in the place of known secrets. omp writes what the model sent, and a skill or a lesson goes to every provider later on.
 - `retain`, `learn` and `memory_edit` ask like a write, and `memory_edit` asks each time when it deletes a memory or writes another text over one: `packages/ca_memory/PARITY.md`.
 - **To delete a skill is asked about each time**, in every mode but `yolo`, and the question says that there is no copy. In omp the mode `write` and a yes for the session cover it. A yes for the session to `manage_skill` holds for one action: one to `create` is none to `update`, and the same for a skill that `learn` writes.
+- With `OMP_UNTRUSTED_PROJECT=1` the prompt does not name the `AGENTS.md` files below the working directory and the further folders. omp names them. The tree itself is there in both.
 - A call of `manage_skill` without a description or a body gets a sentence that says so; omp answers with the error of its schema.
 - `ask` refuses a form with `<input type=password>`, which omp shows: the model reads the answer and the session file keeps it.
 - For a conflict write the gate fixes the file keys before it checks restrictions or asks the user. The checks, grants and write use those same keys, even when another call registers more conflicts. This applies to calls from the loop and from other tools.

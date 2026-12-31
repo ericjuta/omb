@@ -15,6 +15,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - A session in which the user has saved a secret with `/secrets` notes its name (`SAVED_SECRET_ENTRY`) and hides the value when it goes on too.
 - An archive of a skill may have at most 5 MB, and its unpacked size is limited while it is read.
 - An invalid pattern in `.skillignore` is an error.
+- With `OMP_UNTRUSTED_PROJECT=1` the `secrets.yml` of the project is not read, as in omp: it could give a secret of the user another replacement. That of a project that the conversation has left counts only when it was known there before, and only hides: its `mode: replace` and its replacements do not count.
 
 ## Differences
 

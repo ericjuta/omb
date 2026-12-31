@@ -90,6 +90,7 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 **direnv** (`project_env.blood`, `bash.direnv`), where it differs:
 
 - **Deliberate: an `.envrc` runs only after the user has allowed omb to load it**, besides `direnv allow`. omp asks nobody. omb asks on the screen at the start of a session when direnv allows the file, shows the whole of it, and asks again when that changes; a yes counts only once the last row was on the screen. A file of more than 1000 lines or 64 KB, or one that is not UTF-8, is refused, and omb says why; with `-p` it says that commands run without it. The answers are in `project-trust.json`.
+- With `OMP_UNTRUSTED_PROJECT=1` none is loaded and nobody is asked, also when it was allowed before. omp loads it.
 - omb runs the installed `direnv`, and without one it does nothing. omp has its own.
 - `bash.direnv` has to be `auto` in the user's own settings too: a project can turn it off, not on.
 - An `.env` without an `.envrc` is not loaded (`load_dotenv` of direnv's settings).

@@ -28,6 +28,8 @@ What the project asks for and does not get is a warning at the start.
 
 ## Differs
 
+With `OMP_UNTRUSTED_PROJECT=1` the model that works decisions into the files does not get the project's `AGENTS.md` and `CLAUDE.md`. In omp it does.
+
 **Known secrets** are below those that omb hides from models too, and `secrets.enabled` says which. With `auto`, the default, these are only the ones with a name, once the session uses them. The value of a variable such as `MY_API_TOKEN`, or one of `secrets.yml`, is then not known: when you type it, or the agent repeats it, it goes to the model, and also to the model or the server of the memory, and is stored there in clear. With `on` these are placeholders too. What has the shape of a known key, such as `ghp_...`, is taken out of all that is stored and of all that a Hindsight server gets, in both modes. **With `auto` a key that you type can still go out in clear**: to the model of the conversation, to that of `sharpshooter`, and to the server for embeddings when `mnemopi` searches with your prompt. That server is `mnemopi.embeddingApiUrl` (or `MNEMOPI_EMBEDDING_API_URL`, `OPENROUTER_BASE_URL`). Without an address it is OpenRouter when `mnemopi.embeddingModel` begins with `openai/` or has `text-embedding` in it, or when `MNEMOPI_EMBEDDINGS_VIA_API` is set. Otherwise there is none, and nothing goes out for embeddings.
 
 - **`memory.backend` counts only from the user**: his settings, `--config` and the command line. A project can say `off`, and nothing else. In omp a project's `.omp/config.yml` can turn on a memory that sends your prompts to a model or a server.

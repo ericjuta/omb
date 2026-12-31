@@ -58,6 +58,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 
 | Where | omp | here |
 |---|---|---|
+| `OMP_UNTRUSTED_PROJECT=1` | no items and no plugins of the project; relative paths of `extensions`, `--extension` and `skills.customDirectories` start in the agent directory | the same, and its `plugin-overrides.json` does not count either. Nothing can be installed for the project then |
 | Files over 32 MiB | read, or out of memory | left out, with a warning in the log |
 | Context files and a `SYSTEM.md` that are there and cannot be read | left out in silence | left out, with a warning in the result; the replay of omp's trees skips it |
 | Imports | 256 files of any size | also 64 MiB of text in all |
