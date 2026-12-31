@@ -9,6 +9,7 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 | `rule_list.blood` | `find_all_rules(cwd, settings)`: the rules of a folder without a session, for `omb ttsr` |
 | `prompt_files.blood` | the user's texts for the prompt: `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, and the options that replace them |
 | `skill_urls.blood` | `skill://` and `rule://` addresses |
+| `skill_notice.blood` | the message that lists the skills when the user turns the list on in the middle of a conversation |
 | `workspace_tree.blood` | `find_workspace_tree`: the files of the working directory, for `includeWorkspaceTree` |
 | `environment.blood` | what the prompt says about the machine and the directory |
 | `tools.blood` | `make_tools(env, names)`, and `AgentTools.Builtin`, the only place that turns a tool's name into its function; `BashRuns`: whether a command that takes long goes on in the background |

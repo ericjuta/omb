@@ -12,7 +12,7 @@ Port of `system-prompt.ts` with its prompts, of the approval half of `extensibil
 - Addresses other than `skill://`, `rule://`, `local://`, `conflict://`, `help://`, `proc://`, `agent://` and `history://`; `omb_ca_cli` adds `mcp://` and the schemes of MCP servers. The prompt does not mention the others.
 - Rules with a `question`. As in omp they are not in the prompt; that they do nothing yet is a warning for the user.
 - `TITLE_SYSTEM.md`, and reading prompt files again within a session (`/reload`).
-- Skills that an extension hides, and the message that lists the skills when `skillful` is turned on in a session.
+- Skills that an extension hides.
 - Instructions for single models (`modelInstructions`), and `report_issue`.
 - Extensions and hooks around calls. `PARITY.md` of `omb_ca_contract_api` has upstream's order.
 
