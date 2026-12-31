@@ -10,6 +10,7 @@ Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules
 - `SpeechHost` is a service; its `None` layer answers `Unconfigured`.
 - `Fd` has one open form. `omb_vfs.File` already tells a machine's descriptor from a provider's file.
 - `ShellPaths.descriptors` lists only the open streams and numbered files of the invocation. It uses the same targets as `resolve`, including `omp-descriptor://N` for a provider file. It does not scan the host's descriptor table.
+- `ShellPaths.listing_target` checks the target of a user link with `Host.whose` before `ls` follows it. The link itself still has its original name and text. Paths through a private descriptor are unavailable.
 - Two writers never exist for one merged stream; a `StreamWriter` is always a shared, locked one.
 - The width for help texts comes with the invocation (`help_width`). Upstream's clap asks the terminal of the process.
 - `OpenFile`, `StreamWriter` and the like are released by hand; upstream drops them.
