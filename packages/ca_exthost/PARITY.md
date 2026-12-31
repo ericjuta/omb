@@ -7,13 +7,14 @@ that of 19.9.1 (`LATER_TEXTS` in `host/build/rules.ts`): `omb_ca_eval` says what
 ## In a session
 
 omb loads extensions and runs their tools. The rest comes in further steps. Until then an extension that registers something
-omb does not serve stops the start, with the name of the file and of what it registered: a guard that never hears of a call would
-protect nothing. What an extension only calls fails at the call, by name.
+omb does not serve is left out as a whole, and the rest starts without it: a line names the file and what it registered. One that looks at tool calls
+stops the start, because a guard that never hears of a call would protect nothing: it listens to `tool_call`, `tool_call_final` or `tool_result`, or its tool
+takes the place of one of omb's. The line then says how to start without it. What an extension only calls fails at the call, by name.
 
 | Not yet | |
 |---|---|
-| events and hooks (`pi.on`) that a session does not tell yet: all but those in `TOLD_KINDS` and `ASKED_KINDS` of `omb_ca_session` (`extension_feed.blood`); shortcuts, renderers, todo backends, file fallbacks | stop the start |
-| `shellEnv` and `onSession` of a tool | stop the start |
+| events and hooks (`pi.on`) that a session does not tell yet: all but those in `TOLD_KINDS` and `ASKED_KINDS` of `omb_ca_session` (`extension_feed.blood`); shortcuts, renderers, todo backends, file fallbacks | leave the extension out, or stop the start |
+| `shellEnv` and `onSession` of a tool | the same |
 | `ctx.ui` but for `notify`, `setStatus` and `confirm`; `pi.sendMessage` and all other calls into the session but for `sendUserMessage`, `appendEntry`, `abort` and the active tools; members of `ctx.sessionManager` that need more than its entries and the name of its file; `ctx.modelRegistry` but for the list of models | fail at the call |
 | drawing of a tool's call and result (`renderCall`, `renderResult`) | omb's own cards |
 | custom tools and commands in TypeScript or JavaScript that are no extensions (`.omp/tools/`, `.omp/commands/<name>/index.ts`) | the start names their files and leaves them out |
