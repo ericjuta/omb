@@ -53,8 +53,8 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Goals (`goal_watch.blood`). The session keeps the goal, counts what it uses and writes both into its file as omp does, so that either program goes on with it. As in omp, a session that is opened again has its goal paused, and nothing is sent for it until the user says `/goal resume`; after `/clear`, `/fork` and `/move` it goes on. Going back in the conversation pauses it, which omp does not do. While the user's own pause holds, the model does not have the tool `goal`; in omp it keeps the tool and may resume the goal itself. A pause and the end of a goal take its messages out of both queues, so that they do not go out with the next prompt. The budget is looked at after each answer: what goes over it is that answer.
 
 - After four answers in a row that say nothing the run ends with the error of omp, and nothing of them is kept. `auto_retry_end` comes only when a retry was announced; omp sends it here always.
+- While automatic compaction is paused because it failed, nothing follows a run by itself: no reminder of a checkpoint, a plan, open tasks or processes, and no `session_stop`. omp looks only at the attempt after the run; here one that failed during the run counts too, because it is not made again.
 - A usage limit in the middle of an answer, without a word about its end, is asked again after the usual short wait: only then the other accounts are tried.
-
 
 ## Tests of omp
 
