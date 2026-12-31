@@ -1,7 +1,8 @@
 """Types a second message at many moments of the first turn of a fresh session, while a program of `bash` with `pty: true` opens and ends.
 
-Each message must reach the model whole, or a line on the screen must say that keys were not taken, and stay there. Then somebody types a password
-that is longer than the program asks for it: no part of it may be on the screen, in a request or in a file of omb's home.
+Each message must reach the model whole, or a line on the screen must say that keys were not taken, and stay there. The console of a program that asks
+for nothing goes as soon as it has ended. Then somebody types a password for longer than the program asks for it, and one for a program that has
+hidden the input only for a moment and has ended before the first key: no part of it may be on the screen, in a request or in a file of omb's home.
 
     python3 typed_ahead.py <empty scratch directory> <omb program> [moments, 14 if not given]
 
@@ -14,7 +15,10 @@ from envrc import MODEL, check
 
 envrc.CONFIG = "tools:\n  approvalMode: yolo\n"
 SHORT = "( sleep 4321 ) & kill $!; wait 2>/dev/null; echo over"
-ASKS = "read -rs -t 1 -p 'Password: ' x; echo; echo over"
+# What each program prints stands in no command, because the screen shows that too.
+ASKS = "read -rs -t 1 -p \"$(printf 'Pass%s: ' word)\" x; echo; echo over"
+HIDES = r"stty -echo; printf 'PIN %s the token\n' for; sleep 0.4; stty echo; exit 1"
+ENDS = "session finished"
 SECOND = "BRAVO is the second message and must not vanish"
 NAMED = ("Some keys were not taken", "What you typed went to the program")
 # Made up.
@@ -56,19 +60,29 @@ def message(work, program, k):
         s.close()
 
 
-def password(work, program):
-    s = session(work, program, "password", ASKS)
+def quiet(work, program):
+    s = session(work, program, "quiet", "printf 'ov%s\\n' er")
+    try:
+        # Whatever keeps the keys from the message box keeps the console on the screen for half a second.
+        check("the console of a program that asks for nothing goes at once", not s.until(lambda: ENDS in s.words(), 5) and "over" in s.words(), s.text())
+    finally:
+        s.close()
+
+
+def password(work, program, name, command, question, wait):
+    s = session(work, program, name, command)
     parts = [PASSWORD[i:i + 4] for i in range(len(PASSWORD) - 3)]
     seen = []
     try:
-        check("the program asks", s.until(lambda: "Password:" in s.words(), 20), s.text())
+        check(f"{name}: the program asks", s.until(lambda: question in s.words(), 20), s.text())
+        s.pump(wait)
         for c in PASSWORD:
             s.send(c)
             s.pump(0.1)
             seen += [p for p in parts if p in s.words()]
         s.send("\r")
         s.pump(2)
-        check("the line about keys stays", NAMED[0] in s.words(), s.text())
+        check(f"{name}: the line about keys stays", NAMED[0] in s.words(), s.text())
         seen += [p for p in parts if p in s.words() or p in s.log()]
         for base, _, names in os.walk(s.dir + "/h"):
             for path in (os.path.join(base, n) for n in names):
@@ -76,7 +90,7 @@ def password(work, program):
                     with open(path, "rb") as f:
                         data = f.read()
                     seen += [f"{p} in {path}" for p in parts if p.encode() in data]
-        check("no part of the password is anywhere", not seen, seen)
+        check(f"{name}: no part of what was typed is anywhere", not seen, seen)
     finally:
         s.close()
 
@@ -95,7 +109,10 @@ def main():
     finally:
         busy.kill()
     print(f"{reached} of {moments} messages reached the model")
-    password(work, program)
+    quiet(work, program)
+    password(work, program, "password", ASKS, "Password:", 0)
+    # The first key comes after the end.
+    password(work, program, "pin", HIDES, "PIN for the token", 0.45)
     print(f"{len(envrc.failed)} failed" if envrc.failed else "all ok")
     raise SystemExit(1 if envrc.failed else 0)
 

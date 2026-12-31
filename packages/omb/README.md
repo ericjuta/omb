@@ -150,7 +150,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/handoff.py <empty scratch directory> <omb program>` makes the conversation smaller with `/handoff`, `/handoff --local` and `/compact <method>` on a terminal of its own, and looks at what the model gets afterwards.
 
-`oracle/typed_ahead.py <empty scratch directory> <omb program>` types a second message at many moments while a program of `bash` with `pty: true` opens and ends. Each must reach the model, or the screen must say that keys were not taken. A password that is typed beyond the end of its program may be nowhere.
+`oracle/typed_ahead.py <empty scratch directory> <omb program>` types a second message at many moments while a program of `bash` with `pty: true` opens and ends. Each must reach the model, or the screen must say that keys were not taken. A password that is typed beyond the end of its program, or only after it, may be nowhere.
 
 `oracle/own_words.py <empty scratch directory> <omb program>` checks that words of a file name no files.
 
