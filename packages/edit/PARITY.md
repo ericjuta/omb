@@ -38,6 +38,7 @@ Later than 19.8.11:
 
 - In the body of an `apply_patch`, every row that begins with a blank, `+` or `-` is content (`8edad2109`, `6d1a4ec08`), also when it reads `--- x` or `+++ x`, as rows of Markdown, Lua or SQL do. 19.8.11 takes such rows for file headers and drops them without a word.
 - The description of the mode `sloppy` says that files in another repository need their own call (`912419108`); `omb_ca_files` refuses the others.
+- When a find of several lines misses, the suggested retry corrects each of its lines, or there is none (`a68762c1`, `17edf827`). 19.8.11 puts the one closest line in place of all of them, so the retry loses or repeats the others. One case goes beyond upstream: a blank first row of the find never takes in the text of the line above it.
 
 Kept from upstream, though you may not expect it:
 
@@ -50,5 +51,7 @@ Kept from upstream, though you may not expect it:
 507 upstream, 505 here, some of them joined into one test. Left out: `plain_prefix_rebuilds_only_disk_and_unc_verbatim_prefixes` (Windows) and `snapshot_lookups_share_seen_line_provenance` (whether two results are the same `Arc`).
 
 Added: `disk_writer_tests.blood` lets calls of the filesystem fail or change the file in between. `oracle_tests.blood` runs 300 generated edits, 60 for each mode, of which upstream refuses 132, and compares previews, replies, refusals and files with those of upstream. `fixtures/oracle.rs` made them. With `OMB_EDIT_ORACLE` it runs a longer file; 15,000 edits had no difference.
+
+`fixtures/oracle.jsonl` was recorded from 19.8.11. Cases 98 and 118 hold by hand what the later retry of a missed find says.
 
 `fixtures/apply_patch/scenarios` is from OpenAI Codex, under Apache-2.0; its licence is beside it.
