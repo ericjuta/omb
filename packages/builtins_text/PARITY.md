@@ -13,6 +13,7 @@ Upstream's `od.rs`, `fold.rs` and the loop of `tail -f` (`tail.rs`, lines 1526 t
 
 - `tail -f` looks at each file again after every event and after every interval, where upstream works through the events. It also wakes ten times a second to see whether it was cancelled or lost its reader. Where files cannot be watched it says so and looks at intervals.
 - `comm` orders by bytes in every locale. Upstream uses ICU's collation outside the C locale.
+- `diff` looks for the shortest list of changes, as upstream does, only up to a number of changed lines: at least 1024, and for long files eight times the square root of their lines (`exact_edits`). Beyond it the list is correct but may be longer than upstream's, which can take minutes there. That way was written from E. W. Myers' paper (the search from both ends in linear space), without looking at GNU's `diff`. `omb_diff` and its other users are as before.
 - A digest longer than 1 GiB (`cksum -a shake128 -l ...`) is refused with "out of memory". Upstream tries to make it.
 - `seq` refuses numbers of more than 1,000,000 digits with "memory exhausted". Upstream works on until the memory is used up.
 - A repeat in a set of `tr` counts for at most 1 MiB (`[x*99999999999]`). More bytes than the other set has never matter.
