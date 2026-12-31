@@ -58,6 +58,7 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 ## Different results
 
+- **A reply that makes the same tool call 16 times in a row is cut** (omp 19.9: `a88d3dd40`, `f0d15c3ab`, `5d37b650b`), and the model gets one more request with all that it wrote before. 19.8.11 reads on until the output limit. Calls that differ, or that stand in different replies, do not count together; omb also starts to count anew when a provider starts a reply over, which upstream does not.
 - **A call that a model writes as text runs only when `StreamOptions.text_tool_calls` is `true`** (omp since `7d1befff3`, after 19.8.11). Without a word it does not run, and the model gets a failed call for it, with the words of that later version. 19.8.11 runs it unless the option is `false`. The failed call keeps the arguments, where 19.8.11 keeps the markup. The later version's check whether a call has its `i` (`textCallLacksIntent`) is not here.
 - `pass_on_watched` takes an event that has come before its limit ran out, however late it is read; upstream may still give up. When the caller stops a request, the message keeps what was written: omb's agent loop reads the same message, where upstream's has the text from earlier events and the stream's own result is empty.
 - A schema, or arguments, whose members have names such as `"0"` keep them in the order in which they were written, where JavaScript lists them first. `JsonObject` lists them as JavaScript does.
@@ -89,6 +90,7 @@ Not ported, as macOS only: the options of `apple-foundation-models`.
 | `stream-timeout-defaults.test.ts` | all but `iterateWithTerminalGrace`, and the two about timers and iterators left behind: there are none |
 | `register-builtins.test.ts` | the limits, stalls, aborts and local work, here and in `omb_ai_stream`; the replacement of a provider's module at run time does not exist |
 | `mock-provider.test.ts` | all but the two that hand it a foreign model or an iterator: there is no such model, and a script is a list |
+| `thinking-loop.test.ts` at 19.9.1, "repeated tool calls in one reply" | all, in `thinking_loop_tests.blood` |
 | what upstream's tests ask the functions above | all, as recorded calls |
 | `claude-block-healing`, `gemini-gemma-dialect`, `glyph-codec`, `harmony-leak`, `harmony-marker-escaping`, `inband-tools`, `leaked-thinking-stream`, `owned-stream-*`, `stream-markup-healing`, `thinking-loop`, `tool-call-loop-guard`, `tool-examples`, `tool-input-loop`, `tool-markup-defuse*`, `zai-block-healing` | as recorded calls, below; what they check of a whole request belongs to `omb_ai_stream` and the providers |
 

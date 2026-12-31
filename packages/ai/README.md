@@ -68,7 +68,7 @@ What the model is shown may itself have such markup in it, for example when it r
 | What | Where |
 |---|---|
 | the provider falls silent | `pass_on_watched` |
-| the model repeats itself | `LoopGuard`: `pump` passes the reply on and gives a `LoopCut` when it loops; `LoopCut.continued` is the request for one more try |
+| the model repeats its words, or one tool call | `LoopGuard`: `pump` passes the reply on and gives a `LoopCut` when it loops; `LoopCut.continued` is the request for one more try |
 | the arguments of a call repeat without end | `ToolInputLoopDetector` |
 | the same call comes turn after turn | `ToolCallLoopGuard` |
 | GPT's Harmony markup shows up in the reply | `detect_harmony_leak_in_message`, `recover_harmony_tool_call` |
