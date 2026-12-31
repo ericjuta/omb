@@ -66,9 +66,28 @@ Before a plugin may be used, these say what it is. None of them runs anything of
 | `plugin_powers(dir, form)` | what a session gets from it: code, MCP and language servers with their commands, hooks, tools, commands, skills, rules and prompts. Ask for the copy, not for a clone with its `.git` |
 | `compare_powers(before, after)` | what an update makes new, changes and removes |
 
-A plugin that a project names, or has as a package in its `.omp/plugins/node_modules`, counts only when its directory lies in the project or is the copy in the user's cache, and never when the user has one of its id or name, on or off. `ListedRoots.warnings` has the reason for each that the registry names, the log for each package.
+`PluginStore` changes what is installed, all of a change or nothing. Nothing calls it yet:
 
-What is written and removed: `marketplaces.json`, and below `~/.omp/plugins` and the project's `.omp/plugins` the registries, `package.json`, `bun.lock`, `omp-plugins.lock.json`, `node_modules/<package>` and the two caches. A registry can come with a repository, so a path in one never makes anything outside of the cache go. `plugin_files.blood` has the only functions that remove something.
+```blood
+let s = omb_ca_discovery.PluginStore.open(p, omb_utils.FileLockOptions.new())?   // locks, and undoes what was left unfinished
+defer omb_ca_discovery.PluginStore.close(move s)
+let installs = s.records(.Install, .User)?                                       // strict: a broken file is an error
+let copy = s.add_copy(fetched)?
+// Describe copy.dir, compare it with s.records(.Receipt, .User)?.receipt(old_dir)?, and ask. Without a yes: s.discard(copy)?
+let dir = s.place(copy, "market___plugin___1.0")?
+let c = omb_ca_discovery.PluginChange {}
+c.link(s, .User, package, .Some(dir))?
+c.set(installs, "plugin@market", .Some(entries))
+c.set(s.records(.Receipt, .User)?, dir, .Some(receipt.record()))
+s.apply(c)?
+omb_ca_discovery.PluginRoots.clear()
+```
+
+`read_plugin_records(p, kind, scope)` reads the same without the lock.
+
+A plugin that a project names counts only when its directory lies in the project or is the copy in the user's cache, and never in the place of one that the user has. `ListedRoots.warnings` has the reason for each that is left out.
+
+What is written and removed: `marketplaces.json`, and below `~/.omp/plugins` and the project's `.omp/plugins` the registries, `package.json`, `bun.lock`, `omp-plugins.lock.json`, `node_modules/<package>` and the two caches, and by the store `omb-plugins.lock`, `omb-journal.json` and `omb-receipts.json` beside the user's registry. A registry can come with a repository, so a path in one never makes anything outside of the cache go. Only functions in `plugin_files.blood` and `plugin_store.blood` remove something.
 
 Loading the MCP servers of an Agent Plugin that starts a program makes its data directory, `<plugins>/data/<name>-<16 hex digits>`.
 
