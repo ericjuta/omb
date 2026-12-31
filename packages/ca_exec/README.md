@@ -25,7 +25,7 @@ What stands between the model and the machine: paths the model wrote, approval, 
 | keep messages until the agent can take them | `YieldQueue` |
 | keep a command of the user out of a conversation that has moved on | `BashLedger`, `run_user_bash` |
 | judge a git command for `bash.gitGuard` | `review_git`; the engine does it when the session's environment has `PI_GIT_GUARD` |
-| end what commands left running | `LeftoverTracker`; `list_leftover_processes`, `kill_leftover_processes` |
+| tell the agent what its commands left running, and end that with the session | `LeftoverTracker.look`, `end_leftovers`; `list_leftover_processes`, `kill_leftover_processes` |
 
 ## Running commands
 
