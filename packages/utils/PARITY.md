@@ -1,6 +1,6 @@
 # omb_utils parity
 
-Port of `packages/utils` at `6259f67` (omp 19.8.11). Fixtures and recorded results come from upstream run with Bun 1.5.0.
+Port of `packages/utils` of omp 19.9.1, but for `dirs` and `read-selector` (see there). Fixtures and recorded results come from omp 19.8.11 (`6259f67`) run with Bun 1.5.0; what 19.9.1 changed since is tested with the cases of its own tests.
 
 Class:
 
@@ -41,6 +41,7 @@ Windows, musl and WebAssembly code is left out everywhere and is not listed agai
 | `binary` | a | `binary` |
 | `bounded-json` | a | `bounded_json` |
 | `browsers` | a | `browsers`, over the service `BrowserDownload` |
+| `bun/*` (19.9) | c | stands in for Bun under other runtimes |
 | `bytes` | c | tells `ArrayBuffer`s apart |
 | `cgroup` | a | `cgroup` |
 | `chalk`, `color` | a | `omb_utils.chalk`, `color` |
@@ -79,6 +80,7 @@ Windows, musl and WebAssembly code is left out everywhere and is not listed agai
 | `postmortem` | a | `omb_utils.postmortem` |
 | `process-qos` | | macOS only |
 | `procmgr` | a | `omb_utils.procmgr` |
+| `project-trust` (19.9) | a | `project_trust`; each package that reads files of the project asks it |
 | `prompt`, `template` | a | `omb_utils.prompt` |
 | `ptree` | a | `omb_utils.ptree`, over the service `ProcessTable` |
 | `readability`, `readability/*` | a | `omb_utils.readability` |
@@ -87,6 +89,7 @@ Windows, musl and WebAssembly code is left out everywhere and is not listed agai
 | `runtime-install` | c | installs npm packages and patches Bun's module resolver; belongs to the `bun` extension host |
 | `sanitize-text`, `tab-spacing` | a | same names; they include `Bun.stripANSI` and `Bun.Glob` matching |
 | `seeded-random`, `slash-command`, `slugify`, `snowflake`, `version` | a | same names |
+| `read-selector` (19.9) | a | `omb_ca_contract_data`, where its functions were before; compaction has to get it from there |
 | `shake-text`, `spill-url`, `view-split` | a | same names |
 | `sqlite` | a | `sqlite`, `sqlite_salvage`, on `omb_sqlite` |
 | `stream` | a | `stream` |
