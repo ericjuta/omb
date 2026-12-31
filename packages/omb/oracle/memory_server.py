@@ -87,7 +87,7 @@ def in_prompt(model, d):
 
 
 def waiting(d):
-    return sorted(p for p in glob.glob(d + "/h/**/hindsight-outbox/**/*.json", recursive=True, include_hidden=True) if "/quarantine/" not in p)
+    return sorted(p for p in glob.glob(d + "/h/**/hindsight-outbox/**/omp-retain-*.json", recursive=True, include_hidden=True) if "/quarantine/" not in p)
 
 
 def main(omb):

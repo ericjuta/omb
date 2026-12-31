@@ -27,6 +27,7 @@ What omb remembers of a project between sessions: the setting `memory.backend`. 
 | `remote_config.blood` | the server, the bank and the tag of a project for `hindsight` |
 | `remote_server.blood` | the requests to it |
 | `outbox.blood` | what waits for it, a file for each memory, in omp's format |
+| `operations.blood` | what became of the memories that the server has taken, in omp's format |
 | `mental_models.blood` | the texts that it keeps for the system prompt |
 | `remote_memory.blood` | it in a session: `ServerSide`, behind `Memories.Of` |
 | `recalled.blood` | what was recalled for the first prompt, in the prompt and in the file of the session |

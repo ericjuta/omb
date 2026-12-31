@@ -1,6 +1,6 @@
 # Parity of omb_ca_memory
 
-Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter,mnemopi,hindsight,memories}`. The fixtures were recorded with Bun 1.5.0.
+Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter,mnemopi,hindsight,memories}`; `hindsight/operations.ts` and the warnings about mental models are those of 19.9.1. The fixtures were recorded with Bun 1.5.0.
 
 ## What omp does, and what is here
 
@@ -98,6 +98,10 @@ The jobs are in omp's own tables of `agent.db`, so an omp and an omb share them 
 - **`/memory clear` ends the memory of the session** and says that everything stays on the server. In omp it does that too, but only the log says so.
 - `/memory sync` sends what waits, and the conversation after the next answer.
 - With `models.offline`, or when `hindsight.apiUrl` is no address, nothing is remembered, and a warning at the start says so.
+- **When the server could not work on what it had taken, omb names only the id of that work.** The server's own words can quote the conversation; omp shows them. A mental model that is refreshed no more is named by its id alone, as in omp, without known secrets.
+- What has failed is told when omb learns of it, and once in each session for a mental model. omp waits with a mental model until the next prompt.
+- omb asks about such work one by one, for up to ten seconds, and stops after eight questions in a row without an answer; omp asks eight at a time. A session that ends asks nothing more, and after `/memory clear` nothing is asked. When the ids could not be written down, only the log says so.
+- When the list of mental models was too slow for the prompt, omb asks once more for it without their texts, also with `hindsight.mentalModelAutoSeed: false`. omp waits on for the first answer.
 - A file in the outbox may be lost with the power; omp waits for the disk each time.
 - Of what is put aside only the files of memories go after 30 days. omp removes everything in that directory.
 - `retain` and `learn` ask like a write, in omp only for `scope: global`. **One of omb's own tools asks before it writes into the outbox**: what is there is sent as a memory.
@@ -121,6 +125,7 @@ What a Hindsight server says stands in the system prompt too: its mental models,
 | `sharpshooter-consolidate.test.ts` | recorded: 24 queues and answers, 9 states, 7 budgets |
 | `mnemopi-*.test.ts`, `memory-tools.test.ts` | recorded: 120 names of banks, 200 queries, 10 conversations as they are stored, the tools with 16 calls in each of the three scopings, the first prompt, and the same session opened again |
 | `hindsight-*.test.ts` | recorded against a server on loopback: 48 names of banks, 5 of outboxes, all requests with their texts, the files that wait, 9 failures, 60 blocks of mental models, the seeds, 6 comparisons, queries of up to 500 tokens, the first prompt |
+| `hindsight-operations.test.ts`, `hindsight-paused-mental-models.test.ts` (19.9.1), and what `hindsight-auto-retain.test.ts`, `hindsight-outbox.test.ts` and `hindsight/client.test.ts` have of it | `operations_tests.blood`, against a made-up server. Not ported: two lists that overtake each other, and one that comes after a newer request began ("does not let an older load ...", "drops an older list ..."), because one task asks for them, one after another; the waits of 1 second up to 30 minutes between two questions; "records a subagent retain for the parent to monitor", because only the session sends; "does not reject when polling cannot resolve an invalid Hindsight URL", because such an address turns the memory off; "records accepted operation ids before deleting the outbox event", which replaces a method |
 | `memories-*.test.ts`, `memory-storage.test.ts` | recorded: 6 session files with 18 limits, 8 blocks, 20 stories of sessions, answers, files and tables |
 
 `packages/omb/oracle/memory_writes.py` compares real programs, and lets two omb and one omp work on the same files at the same time. `memory_banks.py`, `memory_files.py` and `memory_server.py` beside it do that for `mnemopi`, `local` and `hindsight`.
