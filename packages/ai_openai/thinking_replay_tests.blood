@@ -1,0 +1,258 @@
+/// Claude behind a gateway for Chat Completions that refuses signed thinking of an earlier turn, which happens when the
+/// system prompt, the tools or an earlier message have changed since it was signed.
+namespace omb_ai_openai
+
+priv const PREFIX_REFUSED: str = "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". The `system` prompt and the `tools` list both differ from when this block was created."
+
+/// What a gateway repeats of the request in its refusals.
+priv const REPEATED: str = "sk-repeated-by-the-gateway"
+
+/// Keeps what is logged with what the host is told.
+layer LoudLog: omb_utils.logger.Logger needs { Told } {
+    fn write(_level: std.log.Level, message: str, context: omb_utils.logger.Context, _scope: omb_utils.logger.Scope) {
+        let fields: str = if context is .Json(v) { omb_utils.js.stringify(v) } else { "" }
+        Told.note("log:$message $fields")
+    }
+}
+
+priv fn close_stopper(move s: std.tasks.CancelSource) { s.close() }
+
+/// Before a request goes out again, this host refuses it as at the cost limit, or the user stops the run.
+layer Gate(refuses: bool, move stopper: std.tasks.CancelSource): omb_ai.StreamHost needs { Told } {
+    defer close_stopper(move stopper)
+    fn before_dispatch() fails { omb_ai.Error } {
+        Told.note("dispatch:")
+        // The number reads as the status of a failure that may pass.
+        if refuses { fail omb_ai.Error.new("CostCapError", "the cost cap of 500 dollars is reached") }
+        stopper.cancel()
+    }
+}
+
+priv fn gateway_claude() -> omb_catalog.Model needs { std.sys.Clock } {
+    let spec = omb_catalog.ModelSpec {
+        id: "claude-opus-5-6", name: "Claude", api: "openai-completions", provider: "custom-gateway", base_url: "https://gateway.example.com/v1", reasoning: .Some(true), input: [.Text], ..omb_catalog.ModelSpec.empty()
+    }
+    provide { omb_catalog.RuntimeRules.Live() } { try omb_catalog.build_model(spec) }.unwrap_or(omb_catalog.Model.empty())
+}
+
+priv fn in_conversation(id: str) -> omb_ai.StreamOptions { omb_ai.StreamOptions { api_key: .Some(.Static("test-key")), provider_session: .Some("p"), session_id: .Some(id.clone()) } }
+
+/// Signed and sealed thinking as each family of gateways streams it, and as it must go back.
+priv fn signed_entries(carrier: str, tag: str) -> str {
+    if carrier == "thinking_blocks" { return "[{\"type\":\"thinking\",\"thinking\":\"Plan ${tag}.\",\"signature\":\"sig-${tag}\"},{\"type\":\"redacted_thinking\",\"data\":\"encrypted-${tag}\"}]" }
+    "[{\"type\":\"reasoning.text\",\"index\":0,\"text\":\"Plan ${tag}.\",\"signature\":\"sig-${tag}\"},{\"type\":\"reasoning.encrypted\",\"index\":1,\"data\":\"encrypted-${tag}\"}]"
+}
+
+priv fn tool_turn(carrier: str, tag: str) -> Plan {
+    let thinking = "\"delta\":{\"role\":\"assistant\",\"${carrier}\":${signed_entries(carrier, tag)}},\"finish_reason\":null"
+    let text = "\"delta\":{\"content\":\"Reading ${tag}.\"},\"finish_reason\":null"
+    let call = "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_${tag}\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"${tag}.txt\\\"}\"}}]},\"finish_reason\":null"
+    let end = "\"delta\":{},\"finish_reason\":\"tool_calls\""
+    Plan { pieces: [chat_chunk(thinking), chat_chunk(text), chat_chunk(call), chat_chunk(end), CHAT_DONE.clone()] }
+}
+
+priv fn plain_answer() -> Plan {
+    let (start, text, end) = Api.Completions.parts()
+    Plan { pieces: [start, text, end] }
+}
+
+/// A refusal whose `error` has `message`, and `raw` as what the provider behind OpenRouter said.
+priv fn refused_with(status: u64, message: str, raw: Option<str> = .None) -> Plan {
+    let error = omb_ai.JsonObject.new()
+    error.set("message", text_value(message))
+    error.set("type", text_value("invalid_request_error"))
+    if raw is .Some(text) {
+        let more = omb_ai.JsonObject.new()
+        more.set("raw", text_value(text))
+        error.set("metadata", more.into_value())
+    }
+    let body = omb_ai.JsonObject.new()
+    body.set("error", error.into_value())
+    Plan { status, headers: [("content-type", "application/json")], pieces: [omb_utils.js.stringify(body.into_value())] }
+}
+
+priv fn prefix_refusal() -> Plan { refused_with(400, "$PREFIX_REFUSED $REPEATED") }
+
+/// The requests that went out, the answers, and what the host was told.
+priv struct Exchange { bodies: Vec<std.json.Value>, answers: Vec<omb_ai.AssistantMessage>, latches: u64, logs: Vec<str>, dispatches: u64 }
+
+priv fn exchange(answers: Vec<omb_ai.AssistantMessage>) -> Exchange needs { Told, Wire } {
+    let bodies: Vec<std.json.Value> = []
+    for sent in Wire.all() { bodies.push(omb_utils.try_parse_json(sent.body) ?? .Null) }
+    Exchange { bodies, answers: answers.clone(), latches: Told.count("latch:thinking-prefix-drop"), logs: Told.lines("log:"), dispatches: Told.count("dispatch:") }
+}
+
+priv fn ask_gateway(messages: Vec<omb_ai.Message>, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_ai.AssistantMessage
+    needs {
+        KimiDevice, Memory, omb_ai.RequestDumps, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.CopilotBilling, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env,
+        omb_utils.logger.Logger, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    }
+{
+    let out = omb_ai.AssistantMessageEventStream.new()
+    stream_openai_completions(gateway_claude(), talk(messages), o, omb_ai.StreamSignals.of(signal), out)
+    while (out.next(omb_utils.Signal.never()) ?? .None) is .Some(_) {}
+    let message = out.live().snapshot() ?? omb_ai.AssistantMessage.start("", "", "no message", 0.0)
+    out.release()
+    message
+}
+
+/// Makes calls one after the other in one provider session. Each request gets the next plan.
+priv fn through_gateway(plans: Vec<Plan>, calls: Vec<(Vec<omb_ai.Message>, omb_ai.StreamOptions)>) -> Exchange needs { omb_utils.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide {
+        Wire.Log(), Told.Log(), Reading.Log(), omb_ai_transport.CopilotIdentities.Live(), omb_ai_transport.RequestEncodings.Live(false), omb_catalog.CopilotBilling.None(), omb_catalog.RuntimeRules.Live(), omb_ai.RequestDumps.Off,
+        Memory.Live(), Device(std.OrderedMap.new<str, str>()),
+    } { provide { Planned(plans), ReplayHost([]), LoudLog } {
+        let answers: Vec<omb_ai.AssistantMessage> = []
+        for (messages, o) in calls { answers.push(ask_gateway(messages, o, omb_utils.Signal.never())) }
+        exchange(answers)
+    } }
+}
+
+/// One call whose request is refused, with a [[Gate]] before the next one.
+priv fn at_gate(refuses: bool, messages: Vec<omb_ai.Message>) -> Exchange needs { omb_utils.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    provide {
+        Wire.Log(), Told.Log(), Reading.Log(), omb_ai_transport.CopilotIdentities.Live(), omb_ai_transport.RequestEncodings.Live(false), omb_catalog.CopilotBilling.None(), omb_catalog.RuntimeRules.Live(), omb_ai.RequestDumps.Off,
+        Memory.Live(), Device(std.OrderedMap.new<str, str>()),
+    } { provide { Planned([prefix_refusal(), plain_answer()]), Gate(refuses, source.share()), LoudLog } {
+        exchange([ask_gateway(messages, in_conversation("main"), omb_utils.Signal.of(source.token()))])
+    } }
+}
+
+/// A conversation with a finished tool call for each of `tags`. Its turns were read from streams, so that their signatures
+/// are stored as in a real session.
+priv fn signed_history(carrier: str, tags: Vec<str>) -> Vec<omb_ai.Message> needs { omb_utils.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<omb_ai.Message> = [says("Read the notes.")]
+    for tag in tags {
+        let made = through_gateway([tool_turn(carrier, tag)], [([says("Read the notes.")], in_conversation("main"))])
+        out.push(turn(made.answers[0]))
+        out.push(.ToolResult(Box.new(omb_ai.ToolResultMessage { tool_call_id: "call_${tag}", tool_name: "read", content: [omb_ai.UserContentBlock.text("Contents of ${tag}.")], is_error: false, timestamp: 0.0 })))
+    }
+    out
+}
+
+priv fn assistant_turns(body: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(messages) = array_member(body, "messages") else { return out }
+    for i in 0..messages.len() { if messages.at_view(i) is .Some(m) && text_member(m, "role") == .Some("assistant") { out.push(m.to_owned()) } }
+    out
+}
+
+priv fn without_member(v: std.json.Value, key: str) -> std.json.Value {
+    let o = omb_ai.JsonObject.of(v.clone())
+    forget(mut o, key)
+    o.into_value()
+}
+
+/// Whether an assistant turn has the thinking of `tag` as it was streamed.
+priv fn replays(message: std.json.Value, carrier: str, tag: str) -> bool {
+    let want = omb_utils.try_parse_json(signed_entries(carrier, tag)) ?? .Null
+    if array_member(message, carrier) is .Some(entries) { same_json(entries, want) } else { false }
+}
+
+test "signed thinking that a gateway refuses is left out from then on, and what is signed later goes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        for carrier in ["reasoning_details", "thinking_blocks"] {
+            let first = signed_history(carrier, ["a"])
+            let both = signed_history(carrier, ["a", "b"])
+            let seen = through_gateway([prefix_refusal(), tool_turn(carrier, "b"), plain_answer()], [(first, in_conversation("main")), (both, in_conversation("main"))])
+            same(carrier, "${seen.bodies.len()}", "3")
+            let refused = assistant_turns(seen.bodies[0])
+            let repeated = assistant_turns(seen.bodies[1])
+            assert refused.len() == 1 && repeated.len() == 1
+            assert replays(refused[0], carrier, "a")
+            // Only the thinking went: its text and its call stay, and so does the rest of the request.
+            same(carrier, omb_utils.js.stringify(repeated[0]), omb_utils.js.stringify(without_member(refused[0], carrier)))
+            assert text_member(repeated[0], "content") == .Some("Reading a.") && array_member(repeated[0], "tool_calls") is .Some(_)
+            assert same_json(without_member(seen.bodies[1], "messages"), without_member(seen.bodies[0], "messages"))
+            assert seen.answers[0].stop_reason == .ToolUse
+            // The next request knows it already. The call under way needs the thinking that led to it.
+            let later = assistant_turns(seen.bodies[2])
+            assert later.len() == 2 && same_json(later[0], repeated[0]) && replays(later[1], carrier, "b")
+            assert seen.answers[1].stop_reason == .Stop
+            same(carrier, "${seen.latches}", "1")
+        }
+    }
+}
+
+test "a refusal of a side request leaves the main conversation as it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let messages = signed_history("reasoning_details", ["a"])
+        let side = messages.clone()
+        side.push(says("Side question?"))
+        let seen = through_gateway([prefix_refusal(), plain_answer(), plain_answer()], [(side, in_conversation("main:side:1")), (messages, in_conversation("main"))])
+        assert seen.bodies.len() == 3 && seen.answers[0].stop_reason == .Stop && seen.answers[1].stop_reason == .Stop
+        assert !replays(assistant_turns(seen.bodies[1])[0], "reasoning_details", "a")
+        assert replays(assistant_turns(seen.bodies[2])[0], "reasoning_details", "a")
+    }
+}
+
+test "a second refusal is the answer, and no request has the refused thinking again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let messages = signed_history("reasoning_details", ["a"])
+        let main = in_conversation("main")
+        // The last plan repeats, so that this gateway never says anything else.
+        let seen = through_gateway([prefix_refusal()], [(messages.clone(), main.clone()), (messages.clone(), main)])
+        same("two requests, then one", "${seen.bodies.len()}", "3")
+        for answer in seen.answers { assert answer.stop_reason == .Error && answer.error_status == .Some(400.0) && (answer.error_message ?? "").contains("bound to a different conversation") }
+        assert !replays(assistant_turns(seen.bodies[2])[0], "reasoning_details", "a")
+        // Without a session nothing is kept, but the request is repaired all the same.
+        let alone = in_conversation("main")
+        alone.provider_session = .None
+        let once = through_gateway([prefix_refusal(), plain_answer()], [(messages, alone)])
+        assert once.bodies.len() == 2 && once.answers[0].stop_reason == .Stop && once.latches == 0
+    }
+}
+
+test "who wants to know of changed signatures gets the refusal and everything sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let messages = signed_history("reasoning_details", ["a"])
+        let strict = in_conversation("main")
+        strict.anthropic_prefix_mismatch_behavior = .Some(.Error)
+        // The first call learns what to leave out; the second must not use that.
+        let seen = through_gateway([prefix_refusal(), plain_answer(), prefix_refusal()], [(messages.clone(), in_conversation("main")), (messages, strict)])
+        assert seen.bodies.len() == 3 && replays(assistant_turns(seen.bodies[2])[0], "reasoning_details", "a")
+        assert seen.answers[1].stop_reason == .Error && (seen.answers[1].error_message ?? "").contains("bound to a different conversation")
+    }
+}
+
+test "only a refusal of the binding, with something signed in the request, is repaired" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let signed = signed_history("thinking_blocks", ["a"])
+        let plain = [says("Hi")]
+        let cases: Vec<(str, Plan, Vec<omb_ai.Message>, str)> = [
+            ("another reason", refused_with(400, "max_tokens: must be greater than 0"), signed.clone(), "1"), ("another status", refused_with(403, PREFIX_REFUSED), signed.clone(), "1"), ("nothing signed", prefix_refusal(), plain, "1"),
+            ("the provider behind OpenRouter", refused_with(400, "Provider returned error", .Some(PREFIX_REFUSED.clone())), signed, "2"),
+        ]
+        for (name, first, messages, want) in cases {
+            let seen = through_gateway([first.clone(), plain_answer()], [(messages.clone(), in_conversation("main"))])
+            same(name, "${seen.bodies.len()}", want)
+            same(name, "${seen.answers[0].stop_reason == .Stop}", if want == "2" { "true" } else { "false" })
+        }
+    }
+}
+
+test "the repaired request waits for the cost limit and for the user" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let messages = signed_history("reasoning_details", ["a"])
+        let capped = at_gate(true, messages)
+        same("at the limit", "${capped.bodies.len()} ${capped.dispatches}", "1 1")
+        assert capped.answers[0].stop_reason == .Error && (capped.answers[0].error_message ?? "").contains("the cost cap of 500 dollars is reached")
+        let stopped = at_gate(false, messages)
+        same("stopped", "${stopped.bodies.len()} ${stopped.dispatches}", "1 1")
+        assert stopped.answers[0].stop_reason == .Aborted
+    }
+}
+
+test "the log says that thinking was left out, and nothing of the gateway's answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, omb_utils.Env.Of(std.OrderedMap.new<str, str>()) } {
+        let seen = through_gateway([prefix_refusal(), plain_answer()], [(signed_history("reasoning_details", ["a"]), in_conversation("main"))])
+        let told: u64 = 0
+        for line in seen.logs {
+            if line.contains("thinking prefix changed, stripping bound thinking and retrying") { told += 1 }
+            assert !line.contains(REPEATED) && !line.contains("bound to a different conversation") && !line.contains("sig-a")
+        }
+        same("lines", "$told", "1")
+    }
+}

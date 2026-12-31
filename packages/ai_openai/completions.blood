@@ -23,6 +23,12 @@ priv struct CompletionsCall {
     learned: Learned = Learned {},
     /// Efforts settled in this request.
     efforts: Vec<(str, EffortFallback)> = [],
+    /// Signed thinking that goes out no more.
+    dropped: Vec<str> = [],
+    /// The request was sent again without it once.
+    thinking_stripped: bool = false,
+    /// The host did not let the request go out again.
+    held_back: bool = false,
     effort_key: str = "",
     params: omb_ai.JsonObject = omb_ai.JsonObject.new(),
     strict_tools: bool = false,
@@ -57,7 +63,10 @@ priv fn CompletionsCall.prepare(mut c: CompletionsCall, context: omb_ai.Context,
     c.url = "${c.base}/chat/completions"
     if c.setup.api_version is .Some(v) { c.url = "${c.url}?${omb_http.form_encoded([("api-version", v.clone())])}" }
     c.scope = "openai-completions:${c.m.provider}:${c.setup.base_url}:${c.m.id}"
-    if o.provider_session is .Some(session) { c.learned = Memory.read(session, c.scope) }
+    if o.provider_session is .Some(session) {
+        c.learned = Memory.read(session, c.scope)
+        if recovers_thinking(o) { c.dropped = Memory.dropped_thinking(session, c.scope, o.session_id ?? "") }
+    }
     c.no_strict = c.learned.no_strict_tools
     c.decoder.premium = c.setup.premium_requests
     c.decoder.reports_bill = is_on(policy.reports_aiu)
@@ -82,7 +91,55 @@ priv fn CompletionsCall.write(mut c: CompletionsCall, context: omb_ai.Context, o
     let sent = omb_ai.StreamHost.on_payload(params.into_value(), c.m, signal)?
     if c.m.provider == "stencil" { omb_ai.strip_stencil_body_speed(mut sent) }
     c.params = omb_ai.JsonObject.of(sent)
+    // After the host, whose body can have signed thinking too.
+    if !c.dropped.is_empty() { strip_thinking(mut c.params, c.dropped) }
     c.decoder.sent_model = (c.params.text("model") ?? "").to_owned()
+}
+
+/// Whether signed thinking may be left out after a refusal. Who asks for an error wants the gateway's own report, so that
+/// everything goes out, every time.
+priv fn recovers_thinking(o: omb_ai.StreamOptions) -> bool { o.anthropic_prefix_mismatch_behavior != .Some(.Error) }
+
+/// Sends the request, and once more without signed thinking when the gateway says that it belongs to another conversation.
+///
+/// All of it goes: without one block each later one is refused, and the message that the error names is counted as Anthropic
+/// has them, not as they are here.
+priv fn CompletionsCall.send_or_strip(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
+    needs {
+        Memory, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks,
+    }
+    fails { omb_ai.Error }
+{
+    let sent = try c.send(context, o, signal)
+    let e: omb_ai.Error = match move sent {
+        .Ok(r) => return r,
+        .Err(e) => e,
+    }
+    if c.thinking_stripped || c.timed_out || signal.is_aborted() || !recovers_thinking(o) || !is_prefix_refusal(e) { fail e }
+    let keys = signed_thinking(c.params)
+    if keys.is_empty() { fail e }
+    // The cost limit may have been reached meanwhile, or the user has stopped it.
+    let allowed = try omb_ai.StreamHost.before_dispatch()
+    if allowed is .Err(barred) {
+        c.held_back = true
+        fail barred
+    }
+    if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+    c.thinking_stripped = true
+    c.dropped = keys.clone()
+    if o.provider_session is .Some(session) {
+        let conversation = (o.session_id ?? "").clone()
+        if Memory.drop_thinking(session, c.scope, conversation, keys) { omb_ai.report_provider_latch(c.m, "thinking-prefix-drop") }
+        // Another request of the conversation may have added to it.
+        c.dropped = Memory.dropped_thinking(session, c.scope, conversation)
+    }
+    // Never the body of the answer: it can repeat what was sent.
+    let about = omb_ai.JsonObject.new()
+    about.set("provider", text_value(c.m.provider))
+    about.set("model", text_value(c.m.id))
+    about.set("baseUrl", text_value(omb_http.named_address(c.base)))
+    omb_utils.logger.warn("openai-completions: thinking prefix changed, stripping bound thinking and retrying", about.into_value())
+    c.send(context, o, signal)?
 }
 
 priv fn CompletionsCall.send(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
@@ -126,18 +183,18 @@ priv fn CompletionsCall.connect(mut c: CompletionsCall, context: omb_ai.Context,
     }
     fails { omb_ai.Error }
 {
-    let first = try c.send(context, o, signal)
+    let first = try c.send_or_strip(context, o, signal)
     let e: omb_ai.Error = match move first {
         .Ok(r) => return r,
         .Err(e) => e,
     }
-    if c.timed_out || signal.is_aborted() { fail e }
+    if c.timed_out || c.held_back || signal.is_aborted() { fail e }
     let captured = captured_of(e)
     let disabling = o.disable_reasoning == .Some(true)
     if !c.effort_key.is_empty() && effort_fallback_for(e, captured, c.params, disabling) is .Some(fallback) {
         let key = c.effort_key.clone()
         c.efforts.push((key.clone(), fallback.clone()))
-        let r = c.send(context, o, signal)?
+        let r = c.send_or_strip(context, o, signal)?
         // What a request without reasoning settled on must not weaken later ones.
         if !disabling && o.provider_session is .Some(session) { Memory.remember_effort(session, c.scope, key, fallback) }
         return r
@@ -146,7 +203,7 @@ priv fn CompletionsCall.connect(mut c: CompletionsCall, context: omb_ai.Context,
     if !too_large && !retry_without_strict(e, captured, c.m.provider, c.strict_tools) { fail e }
     if o.provider_session is .Some(session) && Memory.disable_strict_tools(session, c.scope) { omb_ai.report_provider_latch(c.m, "strict-tools") }
     c.no_strict = true
-    c.send(context, o, signal)?
+    c.send_or_strip(context, o, signal)?
 }
 
 fn captured_of(e: omb_ai.Error) -> Option<omb_ai.CapturedHttpErrorResponse> { if e.captured is .Some(x) && e.name == "OpenAIHttpError" { .Some(x.view().to_owned()) } else { .None } }
@@ -344,8 +401,8 @@ priv fn CompletionsCall.give_up(mut c: CompletionsCall, e: omb_ai.Error, signal:
         to: omb_ai.RequestTarget { api: c.m.api, provider: c.m.provider, model: c.m.id }, local_reason: if c.timed_out && !stopped { .Some(e.clone()) } else { .None }, caller_aborted: stopped,
         caller_reason: omb_ai.caller_abort_reason(signal), dump, captured: captured.clone(),
     })
-    // The transport has repeated such a request already.
-    if captured is .Some(_) && omb_ai.is_transient_status(done.status) { out.mark_transport_exhausted() }
+    // The transport has repeated such a request already, and what the host held back is not to be tried again.
+    if c.held_back || (captured is .Some(_) && omb_ai.is_transient_status(done.status)) { out.mark_transport_exhausted() }
     // OpenRouter's own message is general; what the service behind it said is in the details.
     if openrouter_raw_error(captured) is .Some(raw) { done.message = "${done.message}\n$raw" }
     let m = if c.begun { out.live().snapshot() ?? c.message.clone() } else { c.message.clone() }

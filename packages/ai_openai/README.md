@@ -48,6 +48,7 @@ To end a session, call `release` or `close` of the memories. `SocketPool.release
 | `azure_responses` | Azure |
 | `codex`, `codex_*` | Codex: one call, its body, headers, connection, reply, steering and compaction |
 | `policy`, `reasoning_fallback`, `stable_effort` | how a host is asked to reason, and what follows when it refuses |
+| `thinking_replay` | leaving out signed thinking of Claude that a gateway refuses |
 | `history_items`, `input_repair`, `response_ids` | items that go back to a server |
 | `http`, `request_error`, `timeouts`, `limits` | sending, errors and time limits |
 | `simple` | general options |
