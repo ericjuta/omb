@@ -33,7 +33,7 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 - `MV` of the hashline mode refuses a destination that exists, as the patch modes do. Upstream overwrites it.
 - An unchanged notebook cell keeps its numbers beyond the precision of a double, and its `\r\n`. Upstream rounds and rewrites them.
 - Arguments in JSON nested deeper than 256 levels are not repaired while they arrive.
-- In the mode `patch`, a hunk is refused when it would delete a line with text for one of its blank rows. Upstream deletes the line next to the hunk when the file lacks the blank one.
+- In the mode `patch`, a hunk is refused when one of its removed blank rows would fall on a line with text. When the file lacks the blank line, upstream deletes the line next to the hunk, or joins it to the new text if the hunk has no context.
 
 Later than 19.8.11:
 
