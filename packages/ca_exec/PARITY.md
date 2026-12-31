@@ -114,7 +114,7 @@ A result of the embedded shell has `shellEngine: "embedded"` in its details, a f
 
 - Traps, jobs, descriptors above 2, `set -x` and `$!` go on to the next command, as in omp; `set -e` does not. The description of the tool says so.
 - A second command beside a first gives back what it changed (`adopt`), as in omp.
-- What the shell itself starts with `nohup` or `setsid` goes on when a command is stopped, as in omp, with all that it has started. `setsid` inside of a program, as in `bash -c 'setsid ..'`, is the program of the machine, and what it starts ends with the command. The first ones have `OMB_DETACHED=<number of omb>` in their environment, which omp does not set: a stop tells by it whose a process without parents is.
+- What the shell itself starts with `nohup` or `setsid` goes on when a command is stopped, as in omp, with all that it has started. `setsid` inside of a program, as in `bash -c 'setsid ..'`, is the program of the machine, and what it starts ends with the command. The first ones have `OMB_DETACHED=<number of the shell's process>` in their environment, which omp does not set: a stop tells by it whose a process without parents is. Those of `setsid` have `OMB_OWN_SESSION` with the same number too: they are daemons, see below.
 - The guard also judges `command git` and git in functions of the user's own.
 - The shell keeps an inherited `SHELL` in the environment. If it is unset, the shell uses the passwd entry without exporting it, as bash does. It keeps `OLDPWD` for itself. As in bash, `$_` is the last argument of the previous simple command, while a program gets its execution path as `_` in its environment.
 - Foreground programs killed by a signal print bash's job notice on the enclosing stderr. Cancellation waits for the actual child outcome before reporting it. A child that catches TERM and exits normally prints no signal notice.
@@ -136,6 +136,11 @@ A result of the embedded shell has `shellEngine: "embedded"` in its details, a f
 - Stopping a command asks with `TERM` first and kills after a pause. Its processes are held with `STOP` while they are looked for. Both engines do this with the same code (`omb_shell_sys.Ending`).
 
 **What commands leave running (`cmd &`), with both engines.** After a print run it goes on, as in omp. The end of an interactive session ends it, `nohup` included (`end_leftovers`), but no service of any project, and nothing when omb's daemon cannot say what its services are. So does the end of an agent that such a session started, for its own commands. When the main agent of an interactive session stops, it hears once of each process that is neither a service nor a running job's (`LeftoverTracker.look`), and goes on.
+
+What is left alone is a daemon: a process that has gone into a session of its own. The programs that an embedded shell starts lead sessions too, so omb counts as the shell's own those whose parent is omb or, with `embedded-process`, the process of one of omb's shells, as `OMB_SHELL_PROCESS=<omb>.<process>.<shell>` in their environment says. A shell that is closed says before which programs it leaves running, so that they are still found when init is their parent.
+
+- Deliberate: what the shell's own `setsid` starts is a daemon as well, with every engine. omp tells the agent of it and ends it with the session.
+- When the process of a shell dies or has to be killed, all that it started ends with it, but for `nohup` and `setsid`. Of those of `nohup` nobody hears any more, and they go on after the session: nothing tells them from a daemon that they have started.
 
 macOS can hide the environment of Apple programs. Before reaping Bash, omb records the PID and start time of survivors in the command's private group or session. The embedded shell tracks the programs it starts, including those of a closed shell with live jobs. Cleanup checks these identities and follows parent, group and session links. A process with a hidden mark that loses all these links before omb sees it cannot be recovered. Another omb process cannot recover these records after a crash.
 
