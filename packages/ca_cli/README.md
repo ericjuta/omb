@@ -24,6 +24,8 @@ The command line of omb, and the one place where all services of the program mee
 | `token_command.blood` | `omb token`: the key or the login of a provider for another program |
 | `auth_command.blood` | `omb auth export`, `import` and `key` |
 | `ssh_command.blood` | `omb ssh` and `/ssh`: the hosts in `ssh.json` |
+| `plugin_command.blood` | `omb plugin` and `omb install`, and the question at a terminal before plugins change |
+| `plugin_trial.blood` | trying the extensions of a new plugin in a process of their own, and what Bun and they may see |
 | `reset_command.blood` | `omb usage reset` and `/usage reset`: listing saved resets, and using one once |
 | `tool_once.blood`, `run_once.blood` | `omb read`, `find`, `search` and `render-system`: a session in memory that runs one tool for the user, or shows its prompt |
 | `ttsr_command.blood`, `ttsr_scan.blood` | `omb ttsr`: the rules that watch what a model writes, listed, tried on a text, and on the files of a folder |
