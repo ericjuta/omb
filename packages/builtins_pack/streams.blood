@@ -73,7 +73,11 @@ fn Sink.put(s: Sink, bytes: [u8]) needs { omb_vfs.Vfs } fails { Stop } {
 /// An input whose first bytes were looked at.
 struct Source {
     input: omb_builtins_host.Input,
+    /// The file as it was when it was opened.
+    meta: Option<omb_vfs.Metadata>,
     raw: std.bytes.Bytes,
+    /// Where in `raw` the next stream starts.
+    at: u64 = 0,
     ended: bool = false,
     /// All bytes that were read.
     taken: u64 = 0,
@@ -82,7 +86,8 @@ struct Source {
 
 /// Reads the first piece; at least `least` bytes, if there are so many.
 fn Source.open(move input: omb_builtins_host.Input, move cancel: std.tasks.CancelSource, least: u64) -> Source needs { omb_vfs.Vfs } fails { Stop } {
-    let s = Source { input: move input, raw: std.bytes.Bytes.new(), cancel: move cancel }
+    let meta = input.metadata()
+    let s = Source { input: move input, meta, raw: std.bytes.Bytes.new(), cancel: move cancel }
     while s.raw.len() < least && !s.ended {
         if (try s.more()) is .Err(e) {
             s.release()
@@ -97,8 +102,25 @@ fn Source.release(move s: Source) needs { omb_vfs.Vfs } {
     s.cancel.close()
 }
 
+fn Source.rest(s: Source) -> [u8] from { s } { s.raw.view_of()[s.at..s.raw.len()] }
+
+/// Reads until `n` bytes are there. `false` when the input ends before.
+fn Source.has(mut s: Source, n: u64) -> bool needs { omb_vfs.Vfs } fails { Stop } {
+    while s.raw.len() - s.at < n {
+        if s.ended { return false }
+        s.more()?
+    }
+    true
+}
+
 /// Reads another piece behind what is there.
 fn Source.more(mut s: Source) needs { omb_vfs.Vfs } fails { Stop } {
+    if s.at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.rest())
+        s.raw = move rest
+        s.at = 0
+    }
     if s.cancel.is_cancelled() { fail .Read { e: omb_vfs.cancelled() } }
     match (try s.input.read(mut s.raw, READ_SIZE)) {
         .Ok(n) => {
@@ -110,11 +132,12 @@ fn Source.more(mut s: Source) needs { omb_vfs.Vfs } fails { Stop } {
 }
 
 /// Copies everything as it is.
-fn copy_through(mut s: Source, sink: Sink) -> u64 needs { omb_vfs.Vfs } fails { Stop } {
+fn copy_through(mut s: Source, sink: Sink) needs { omb_vfs.Vfs } fails { Stop } {
     loop {
-        sink.put(s.raw.view_of())?
+        sink.put(s.rest())?
         s.raw.clear()
-        if s.ended { return s.taken }
+        s.at = 0
+        if s.ended { return }
         s.more()?
     }
 }
@@ -256,6 +279,51 @@ fn unpack_gzip(mut s: Source, sink: Sink, wants_crc: bool) -> Unpacked needs { o
     Unpacked { size: g.size, members: g.decoder.members(), crc: g.crc }
 }
 
+/// Decodes the gzip members that `s` stands at, and leaves it at what is no member any more. Answers the size of the text.
+///
+/// The decoder does not tell where in its input a member ended, so a copy of it, a few bytes behind, is asked again byte by byte.
+fn unpack_gzip_run(mut s: Source, sink: Sink) -> u64 needs { omb_vfs.Vfs } fails { Stop } {
+    let g = Gunzip { decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }) }
+    // `behind` has not seen `seen`, and `next` not what comes after its first `next_at` bytes.
+    let (behind, next) = (g.decoder.clone(), g.decoder.clone())
+    let seen: Vec<u8> = []
+    let next_at: u64 = 0
+    loop {
+        // A decoder waits with up to 3 bytes of something else. So the copy has to be 4 behind.
+        if seen.len() - next_at >= 4 {
+            behind = move next
+            seen = seen[next_at..].to_vec()
+            next = g.decoder.clone()
+            next_at = seen.len()
+        }
+        seen.push_bytes(s.rest())
+        let fed = try g.feed(s.rest(), sink, s.cancel)
+        s.raw.clear()
+        s.at = 0
+        if fed is .Ok {
+            if !s.ended {
+                s.more()?
+                continue
+            }
+            fed = try g.finish(0, sink, s.cancel)
+            if fed is .Ok { return g.size }
+        }
+        let members = g.decoder.members()
+        let .Err(e) = fed else { return g.size }
+        if members == 0 || !(e is .Foreign | .Early) || behind.members() == members { fail e }
+        let ignored: Vec<u8> = []
+        let at: u64 = 0
+        while at < seen.len() && behind.members() < members {
+            if (try behind.push_bounded(seen[at..at + 1], 0, mut ignored)) is .Err { fail e }
+            ignored.clear()
+            at += 1
+        }
+        if starts_as_gzip(seen[at..]) { fail e }
+        s.raw.push_bytes(seen[at..])
+        return g.size
+    }
+}
+
 /// What a stream was, and what became of it.
 @derive(Copy)
 struct Packed { size: u64, packed: u64, header: u64 = 0 }
@@ -296,36 +364,64 @@ priv fn zstd_stop(e: std.compress.zstd.Error) -> Stop {
     }
 }
 
-fn unpack_zstd(mut s: Source, sink: Sink) -> Unpacked needs { omb_vfs.Vfs } fails { Stop } {
-    let d = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_WINDOW))
+/// Decodes zstd frames one at a time. The format tells where a frame ends, so that what stands behind it can be looked at.
+struct Frames { decoder: std.compress.zstd.Decoder, size: u64 = 0 }
+
+fn Frames.new() -> Frames { Frames { decoder: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_WINDOW)) } }
+
+/// Gives the next `n` bytes to the decoder.
+priv fn Frames.feed(mut f: Frames, mut s: Source, sink: Sink, n: u64) needs { omb_vfs.Vfs } fails { Stop } {
+    let left = n
     let out: Vec<u8> = []
-    let size: u64 = 0
-    loop {
-        let rest = s.raw.view_of()
+    while left > 0 {
+        if !s.has(1)? { fail .Early }
+        let end = std.num.min(s.at + left, s.raw.len())
+        left -= end - s.at
         loop {
             if s.cancel.is_cancelled() { fail .Read { e: omb_vfs.cancelled() } }
-            let step = try d.push_bounded(rest, STEP, mut out)
-            size += out.len()
+            let step = try f.decoder.push_bounded(s.raw.view_of()[s.at..end], STEP, mut out)
+            f.size += out.len()
             sink.put(out)?
             out.clear()
             match step {
                 .Ok((taken, made)) => {
-                    rest = rest[taken..]
-                    if made == 0 && rest.is_empty() { break }
+                    s.at += taken
+                    if made == 0 && s.at == end { break }
                 },
                 .Err(e) => fail zstd_stop(e),
             }
         }
-        s.raw.clear()
-        if s.ended { break }
-        s.more()?
     }
-    let members = d.frames()
-    let ended = try d.finish(mut out)
-    size += out.len()
-    sink.put(out)?
-    if ended is .Err(e) { fail zstd_stop(e) }
-    Unpacked { size, members }
+}
+
+/// Decodes the frame that `s` stands at (RFC 8878, 3.1).
+fn Frames.one(mut f: Frames, mut s: Source, sink: Sink) needs { omb_vfs.Vfs } fails { Stop } {
+    if !std.bytes.starts_with(s.rest(), ZSTD_MAGIC) {
+        if !s.has(8)? { fail .Early }
+        return f.feed(mut s, sink, 8 + std.bytes.load_u32_le(s.rest(), 4).to_u64())?
+    }
+    if !s.has(5)? { fail .Early }
+    let descriptor = s.rest()[4]
+    let is_single = descriptor & 0x20 != 0
+    let dictionary: [u64; 4] = [0, 1, 2, 4]
+    let length: [u64; 4] = [if is_single { 1 } else { 0 }, 2, 4, 8]
+    f.feed(mut s, sink, 5 + (if is_single { 0 } else { 1 }) + dictionary[(descriptor & 3).to_u64()] + length[(descriptor >> 6).to_u64()])?
+    loop {
+        if !s.has(3)? { fail .Early }
+        let block = s.rest()[0].to_u64() | s.rest()[1].to_u64() << 8 | s.rest()[2].to_u64() << 16
+        // One byte that repeats.
+        let size = if block >> 1 & 3 == 1 { 1 } else { block >> 3 }
+        f.feed(mut s, sink, 3 + size)?
+        if block & 1 == 1 { break }
+    }
+    if descriptor & 4 != 0 { f.feed(mut s, sink, 4)? }
+}
+
+/// The decoder has to agree that the last frame is whole.
+fn Frames.finish(move f: Frames) fails { Stop } {
+    let out: Vec<u8> = []
+    if (try f.decoder.finish(mut out)) is .Err(e) { fail zstd_stop(e) }
+    if !out.is_empty() { fail .Broken }
 }
 
 /// Writes one frame. `length` is that of the text where it is known, which the frame then tells.
