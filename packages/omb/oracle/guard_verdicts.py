@@ -72,6 +72,22 @@ LINES = [
     ("flock lock git stash", False),
     ("flock lock git stash & wait $!", False),
     ("bash -c 'flock lock -c \"git stash\"'", False),
+    ("nice -n 5 git stash", False),
+    ("bash -c 'nice git stash'", False),
+    # The command stands in a variable, a list, or a function that the next shell gets.
+    ("cmd=(timeout 60 git stash); \"${cmd[@]}\"", False),
+    ("T=\"timeout 60\"; $T git stash", False),
+    ("bash array.sh", False),
+    ("sh words.sh", False),
+    ("bash named_shell.sh", False),
+    ("save() { git stash; }; export -f save; timeout 60 bash -c save", False),
+    ("undo() { git checkout -- \"$1\"; }; export -f undo; echo work.txt | xargs -I{} bash -c 'undo {}'", False),
+    ("bash exports.sh", False),
+    # The script had no git in it when the command began.
+    ("cat > plain.sh <<'EOF'\ngit stash\nEOF\nbash plain.sh", False),
+    ("cp save.sh plain.sh && timeout 60 bash plain.sh", False),
+    ("bash -c 'cp save.sh plain.sh && bash plain.sh'", False),
+    ("sh writes.sh", False),
     ("env -S 'git stash'", False),
     ("bash -c \"env -S 'A=b git stash'\"", False),
     ("exec git stash", False),
@@ -99,26 +115,32 @@ WORKS = [
 ]
 # What runs in the background must end with `kill $!`, as it does without a guard: typed, and in a script that names git and one that does not.
 JOBS = ["timeout 77 sleep 3%d", "nohup sleep 3%d > /dev/null 2>&1", "bash -c 'exec sleep 3%d'", "env A=b sleep 3%d", "setsid sleep 3%d"]
-# These start git themselves. A function stands before them in a bash, and hands the signal on.
-GIT_JOBS = ["timeout 77 bash waits.sh 36", "nohup bash waits.sh 37 > /dev/null 2>&1", "bash waits.sh 38"]
+# A function stands before these in a script, and hands the signal on: they start git, or a script that may have been written just before.
+ASKED_JOBS = [("", "timeout 77 bash waits.sh 36"), ("", "nohup bash waits.sh 37 > /dev/null 2>&1"), ("", "bash waits.sh 38"), ("echo x > made.txt\n", "bash quiet.sh 39"),
+              ("mkfifo lines; exec 8<>lines\n", "git cat-file --batch=40 <&8")]
 FILES = {
     "two.sh": "echo two\nbash save.sh\n", "three.sh": "bash two.sh\n", "lib.sh": "sync_all() { git stash; }\n", "uses.sh": ". ./lib.sh\nsync_all\n", "sub/keep": "",
     "named.sh": "lib=./lib.sh\n. \"$lib\"\nsync_all\n", "run.sh": "\"$@\"\n",
     "commits.sh": "git add new.txt\ngit commit -qm second && echo hook done\n", "new.txt": "new\n",
     ".git/hooks/pre-commit": "#!/bin/bash\n[ \"$(type -t git)\" = file ] && git stash list && git checkout -q -- save.sh\n",
     "program.sh": "#!/bin/bash\necho \"$(type -t git) ${BASH_ENV-none}\"\n", "calls_program.sh": "git status > /dev/null\n./program.sh\n", "plain.sh": "type -t timeout\n", "own_env.sh": "OWN=read\n",
-    "waits.sh": "git status > /dev/null\nexec sleep $1\n",
+    "waits.sh": "git status > /dev/null\nexec sleep $1\n", "quiet.sh": "exec sleep $1\n",
+    "array.sh": "cmd=(timeout 60 git stash)\n\"${cmd[@]}\"\n", "words.sh": "T='timeout 60'\n$T git stash\n", "named_shell.sh": "SH=bash\n$SH save.sh\n",
+    "exports.sh": "save() { git stash; }\nexport -f save\ntimeout 60 bash -c save\n", "writes.sh": "echo 'git stash' > plain.sh\ntimeout 60 bash plain.sh\n",
 }
 
 
 def background():
     """(name, command line) for each job, typed and in scripts of bash and sh."""
     out = []
-    for i, job in enumerate(JOBS + GIT_JOBS):
-        line, number = (job % (i + 1), f"3{i + 1}") if i < len(JOBS) else (job, job.split("waits.sh ")[1][:2])
-        body = f"{line} & p=$!\nsleep 1\nkill $p\nfor i in 1 2 3 4 5 6 7 8 9; do pgrep -f 'slee[p] {number}' > /dev/null || break; sleep 0.2; done\npgrep -af 'slee[p] {number}' || echo ended\npkill -f 'slee[p] {number}' || true\n"
+    for i, job in enumerate(JOBS + ASKED_JOBS):
+        before, line = ("", job % (i + 1)) if i < len(JOBS) else job
+        number = str(31 + i)
+        name = f"slee[p] {number}" if "git cat" not in line else f"cat-fil[e] --batch={number}"
+        body = f"{before}{line} & p=$!\nsleep 1\nkill $p\nfor i in 1 2 3 4 5 6 7 8 9; do pgrep -f '{name}' > /dev/null || break; sleep 0.2; done\npgrep -af '{name}' || echo ended\npkill -f '{name}' || true\n"
         out.append((line, body, ""))
-        for shell in ("bash", "sh") if i < len(JOBS) else ("bash",):
+        # The bash of the system may be an older one than that on PATH.
+        for shell in ("bash", "sh", "PATH=/usr/bin:/bin bash"):
             for start in ("", "git status > /dev/null\n") if i < len(JOBS) else ("",):
                 name = f"job{i}{'git' if start else ''}.sh"
                 out.append((f"{line} in {shell} {name}", f"{shell} {name}", start + body))
@@ -190,7 +212,7 @@ def told(name, program, engine, lines):
             with open(os.fsencode(f"{d}/w/r{i:02d}") + b"/odd\xe4\xff.txt", "w") as f:
                 f.write("odd\n")
             if script:
-                with open(f"{d}/w/r{i:02d}/{lines[i][1].split()[1]}", "w") as f:
+                with open(f"{d}/w/r{i:02d}/{lines[i][1].split()[-1]}", "w") as f:
                     f.write(script)
 
     script = [replay.msg([("text", ["Working."]), ("tool", f"toolu_g{i:02d}", "bash", {"command": f"cd r{i:02d}\n{line}"})], "tool_use") for i, (_, line, _) in enumerate(lines)]
