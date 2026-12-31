@@ -29,6 +29,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `commit/types.ts`, `commit/utils.ts`, `utils/commit-message-generator.ts` | `commit_types`, `commit_message` |
 | `telemetry-export-otlp.ts` and what it uses of the SDK of OpenTelemetry | `telemetry_otlp` |
 | `ovnfs/`, `worktree/` | `ovnfs_client`, `worktree` |
+| `session/session-worktree.ts` | `session_worktree`; the hook is in `omb_vcs`, the questions are in `omb_ca_cli` |
 | `subprocess/detached.ts`, `parent-watchdog.ts`, the commands and environments of `worker-client.ts` | `subprocess` |
 | `stream/protocol.ts`, `paint-encoder.ts`, `redactor.ts` | `stream_screen` |
 | `stream/recording.ts`, `clip-upload.ts`, `player.ts` | `recording`, `playback` |
@@ -60,6 +61,8 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - Links in the directory for worktrees are not followed. Upstream looks through them: it unmounts, releases and deletes what lies in the directory outside. Here a link is listed as `stray`, only the link is removed, and `TaskIsolation` never hears of what it names. A link to a checkout gets no reason to be cleared.
 - A checkout is not removed when its `.git` file names the Git directory of another worktree, of a submodule or of a whole repository. Upstream deletes the directory, and with it the entry of the other worktree in its repository.
 - After a removal the parent repository is not pruned. Upstream's prune also drops worktrees that are only out of reach, such as those on a disk that is not mounted.
+- `worktree.onExit` set to `force` still asks before uncommitted changes go, and commits that only a detached HEAD has. Upstream removes them. A checkout of ovnfs with other branches or a stash that its source lacks is asked about too: upstream loses those without a word, with every value but `keep`.
+- A worktree of a session that cannot be made takes the branch that was made for it away again. Upstream leaves it, and the same name is then refused.
 - An entry is looked at again before it is removed. One that is no longer in the directory for worktrees, or that got contents since, stays.
 - The exporter writes the protobuf itself. It has a list of 2048 spans and as many log records, five seconds between two exports, and sums since the start. Certificates, the temporality of metrics and the batch sizes of the `OTEL_*` variables are not read.
 - The attributes of judgments (`telemetry-judgment.ts`) belong to the package of judgments.
@@ -101,7 +104,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `terminal-graphics` | | all | |
 | `run-status` | | | `news_tests` of `omb_ca_tui` has the states, what ends them and what the shell makes the terminal forget; messages, marks of prompts and the start are not there |
 | `ssh-control-path` | | those of `owner-private-dir` | the paths of SSH |
-| `session/session-worktree`, `task/ovnfs` | | making, looking at, removing | leaving a session, hooks, pickers, isolated tasks |
+| `session/session-worktree`, `task/ovnfs` | | making, looking at, the end, removing | the hook (`omb_vcs`), pickers, isolated tasks |
 | `stream/paint-encoder`, `redactor`, `publisher`, `streamer` | 12 | 11 | a renderer without frames |
 | `stream/player` | 3 | | cleaning up belongs to the command; `playback` has a test of its own |
 | `parent-watchdog` | 5 | 2 | with recorded signals only: no real process was left without its parent |

@@ -47,6 +47,8 @@ Upstream loses work in these cases, or fails.
 
 Only here: **`CheckoutRules`** (`view.blood`) look at the files of a checkout whose `.git` somebody else could write. The settings, attributes and ignore rules are those of a trusted repository, read earlier, and the git directory of the look is a new one. No filter, hook or included file of the checkout itself counts.
 
+Only here too: **`run_post_checkout`** does what upstream does in `packages/natives/native/vcs.js`, without `git hook run` where a file is the hook, and **`uncommitted`** with **`give_up`** stand for the `reset --hard` and `clean` of `worktree.cleanSource`. `give_up` removes only untracked files that it was given and that have not changed. `git clean` also removes a file that an edited `.gitignore` left out until the reset took that edit back.
+
 ## Git: other differences
 
 - `ident` writes `$Id: <id> $` and `working-tree-encoding` converts as git does. gitoxide leaves out a space, and writes UTF-16 files as UTF-8. An unknown encoding is an error.

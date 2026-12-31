@@ -50,10 +50,10 @@ The repository with the deeper root wins. Where git and jj share a root, `detect
 | History | `log_subjects`, `log_onelines`, `log_commits`, `commit_details`, `merge_base`, `rev_list_range`, `rev_list_touching` |
 | Trees | `ls_files`, `ls_tree`, `read_tree_dir`, `read_tree_blob`, `tree_entry_info`, `show_blob`, `write_blob`, `read_tree`, `write_tree` |
 | Diffs | `diff_text`, `changed_files`, `numstat`, `has_diff`, `diff_tree`, `diff_blobs`, `diff_no_index`, `show_commit` |
-| Status | `status_porcelain`, `status_summary`, `is_dirty`, `operation_kind`, `checked_out` |
+| Status | `status_porcelain`, `status_summary`, `is_dirty`, `operation_kind`, `checked_out`; `uncommitted` compares two checkouts, and `give_up` takes one back to its commit |
 | Staging | `stage_files`, `unstage`, `stage_hunks`, `apply_patch` |
 | Commits | `commit_create`, `commit_reconciled`, `commit_tree`, `cherry_pick` |
-| Worktree | `checkout`, `reset`, `restore`, `clean`, `stash_push`, `stash_try_pop`, `worktree_add`, `worktree_remove`, `worktrees`, `worktree_prune` |
+| Worktree | `checkout`, `reset`, `restore`, `clean`, `stash_push`, `stash_try_pop`, `worktree_add`, `run_post_checkout`, `worktree_remove`, `worktrees`, `worktree_prune` |
 | Settings | `config_get`, `config_has_local`, `config_set`, `remote_list`, `remote_url`, `remote_add` |
 | Network | `fetch`, `push`; `clone_repository` makes a new one |
 
