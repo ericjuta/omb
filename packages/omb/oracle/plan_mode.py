@@ -1,5 +1,6 @@
 """Plays plan mode with a built omb and a scripted model: the agent may write its plan and nothing else, a proposed plan opens for the user,
 notes send it back, an approval lets the agent work, planning goes on after a restart, and "Approve and execute" begins a new session.
+An Enter that is pressed at the moment the plan comes up approves nothing.
 
     python3 plan_mode.py <empty scratch directory> <omb program>
 
@@ -75,6 +76,27 @@ def main():
         s.send(screens.KEYS[name])
         s.pump(0.4)
 
+    def enter_at_once():
+        """Opens the review and presses Enter as soon as it is there. False: this host was never fast enough for that to say anything."""
+        for _ in range(5):
+            type_("/plan-review")
+            unseen = time.monotonic()
+            end = unseen + 15
+            while time.monotonic() < end:
+                began = time.monotonic()
+                s.pump(0.01)
+                if "Approve and execute" in text():
+                    break
+                unseen = began
+            # For the first 500 ms omb takes no approval. Half of that time is left for the key to arrive.
+            if time.monotonic() - unseen < 0.25:
+                s.send("\r")
+                s.pump(1)
+                return True
+            key("esc")
+            s.settle()
+        return False
+
     def bodies():
         with open(s.dir + "/log.jsonl") as f:
             return [b for b in (json.loads(line)["body"] for line in f) if isinstance(b, dict) and "messages" in b and replay.JUDGE not in json.dumps(b)]
@@ -142,14 +164,13 @@ def main():
         check("a session that planned goes on planning", until(lambda: "Plan mode enabled. Plan file: local://window-plan.md" in text(), 20), text())
         s.settle()
         before = len(bodies())
-        type_("/plan-review")
-        until(lambda: "Approve and execute" in text(), 15)
-        s.settle()
+        sent = enter_at_once()
+        check("an Enter at the moment the plan comes up approves nothing", sent and "Approve and execute" in text() and len(bodies()) == before, text() if sent else "not sent: the picture came too late each time")
         s.send("\x1b[200~\r\x1b[201~")
         s.pump(1)
         check("a pasted line feed approves nothing", "Approve and execute" in text() and len(bodies()) == before, text())
         key("enter")
-        check("a new session carries the plan out", until(lambda: "Fresh and done." in text() and here("c.txt") == "fresh\n"), text())
+        check("a later Enter approves it, and a new session carries the plan out", until(lambda: "Fresh and done." in text() and here("c.txt") == "fresh\n"), text())
         fresh = bodies()[before]
         check("which knows the plan and nothing of the talk", "Oil the hinge" in says(fresh) and "SECOND" not in says(fresh) and "BEGIN" not in says(fresh) and "propose" not in tools(fresh), says(fresh))
         s.settle()

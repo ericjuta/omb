@@ -10,14 +10,20 @@ all surviving children after each session. A third one, with
 `embedded`, runs the same three commands as one with `embedded-process`, and both times are printed, with the memory
 of a shell's process. A fourth session uses no engine setting and checks that a new worker replaces a killed worker.
 
+Two more use no engine setting either. In one, `kill` ends a subshell by `$!` and a pipeline by `%1`, which must leave
+no program running, and what goes into `>(tee log)` must all be in the file. The other is on the screen, as only a
+session with a user tells its model what commands left running: of a program behind `&` once, of a named service never.
+
 Prints a line that begins with `ok` or `FAIL` for each check, and ends with status 1 when one failed.
 """
-import os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 import replay
 import envrc
 from envrc import check
+
+sys.path.insert(0, replay.HERE + "/../../ca_tui/oracle")
 
 
 def bash(command):
@@ -117,6 +123,82 @@ def restarted(work, program):
     check("the failed command did not run again", once.is_file() and once.read_text() == "ran\n", said)
 
 
+def ended_jobs(work, program):
+    # The reader begins once the shell that wrote to it is gone.
+    late = "/bin/sleep 0.3; tee {0} >/dev/null; : > {0}.read"
+    r = run(work, program, "ended_jobs", [
+        bash("/bin/sleep 3011 | cat & /bin/sleep 0.5; kill %1 && echo asked; wait"),
+        bash('( /bin/sleep 3012 ) & /bin/sleep 0.5; kill $! && echo asked; wait $!; echo "status $?"'),
+        # Before the program has begun.
+        bash("/bin/sleep 3013 | cat & kill %1 && echo asked; wait"),
+        bash("( /bin/sleep 3014 ) & kill $! && echo asked"),
+        bash("echo x > >(tee plain)"),
+        bash(f"( seq 300 > >({late.format('subshell')}) )"),
+        bash(f"{{ seq 300 > >({late.format('job')}); }} & wait $!"),
+        bash("for i in $(seq 100); do [ -s plain ] && [ -e subshell.read ] && [ -e job.read ] && break; /bin/sleep 0.05; done"),
+    ], engine=None)
+    said = results(r)
+    check("kill finds a pipeline by %1 and a subshell by $!", r["code"] == 0 and len(said) == 8 and all("asked" in s for s in said[:4]) and "status 143" in said[1], [said, r["err"]])
+    check("no program of an ended job is left", not any("/bin/sleep 301" in c for c in r["left"]), r["left"])
+    kept = {name: path.read_text() if (path := Path(r["dir"], "w", name)).is_file() else None for name in ("plain", "subshell", "job")}
+    lines = "".join(f"{i}\n" for i in range(1, 301))
+    check("a reader behind >( .. ) gets all lines", kept == {"plain": "x\n", "subshell": lines, "job": lines}, kept)
+
+
+def told_once(work, program):
+    import scenarios, screens
+    service = {"command": "echo listening; /bin/sleep 3022", "name": "web", "ready": {"log": "listening"}}
+    scenarios.SCENARIOS["leftovers"] = dict(steps=[], size=(44, 120), script=[
+        bash("/bin/sleep 3021 >/dev/null 2>&1 & echo started"), replay.tool(("bash", service)), replay.said("Both run."), replay.said("I know of it."),
+        replay.said("Second answer."), replay.said("Told again."),
+        *[{**replay.said("low"), "when": [replay.JUDGE]} for _ in range(8)],
+    ])
+    s = screens.Session("omb", program, work, "leftovers")
+
+    def shows(words, seconds=40):
+        end = time.time() + seconds
+        while words not in s.term.text() and time.time() < end and s.proc.poll() is None:
+            s.pump(0.1)
+        return words in s.term.text()
+
+    def prompt(words):
+        s.settle()
+        s.send(words)
+        s.pump(0.5)
+        s.send("\r")
+
+    def asked():
+        with open(s.dir + "/log.jsonl") as f:
+            bodies = [json.loads(line)["body"] for line in f]
+        return [b["messages"] for b in bodies if isinstance(b, dict) and "messages" in b and replay.JUDGE not in json.dumps(b)]
+
+    def told():
+        """All that the last request says about programs that were left running."""
+        blocks = [b for m in asked()[-1] for b in (m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}])]
+        return [b["text"] for b in blocks if "unregistered background process" in b.get("text", "")]
+
+    try:
+        s.start(["--model", "anthropic/claude-sonnet-4-5", "--yolo"])
+        s.wait(scenarios.READY)
+        prompt("Start both")
+        check("the model hears of what a command left running, and answers", shows("I know of it."), s.term.text())
+        running = [c for _, c in screens.processes("HOME=" + s.dir + "/h")]
+        both = all(any(f"/bin/sleep {n}" in c for c in running) for n in (3021, 3022))
+        check("of the program behind &, and not of the service", both and len(told()) == 1 and "/bin/sleep 3021" in told()[0] and "3022" not in told()[0], [running, asked()[-1]])
+        prompt("Go on")
+        shows("Second answer.")
+        s.settle()
+        s.pump(2)
+        check("and only once", len(asked()) == 5 and len(told()) == 1, [len(asked()), told(), s.term.text()])
+    finally:
+        s.server.terminate()
+        s.server.wait()
+        # omb itself, its daemon, the program and the service.
+        replay.left_of(s.dir + "/h")
+        if hasattr(s, "proc"):
+            s.proc.wait()
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
@@ -127,6 +209,8 @@ def main():
     ended_well(work, program)
     measured(work, program)
     restarted(work, program)
+    ended_jobs(work, program)
+    told_once(work, program)
     print(f"{len(envrc.failed)} failed" if envrc.failed else "all ok")
     raise SystemExit(1 if envrc.failed else 0)
 

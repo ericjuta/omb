@@ -66,7 +66,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11. Taken ov
 ## Not proven
 
 - Holding services again after a connection was lost while the daemon went on.
-- A stop with omb's real shell. The tests here have a script in its place, and those of `omb_shell_host` have no daemon. Only a built omb has both: the check belongs in `packages/omb/oracle/services.py`.
+- A stop with omb's real shell, by the tests. Here a script has its place, and those of `omb_shell_host` have no daemon. Only a built omb has both: `packages/omb/oracle/services.py` checks it.
 
 ## Tests of upstream
 

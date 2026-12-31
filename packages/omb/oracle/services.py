@@ -133,6 +133,32 @@ def after_a_kill(d):
     check("the next daemon ends what was left", until(lambda: not any("/bin/sleep 3000" in c for _, c in processes(d))), (out, err, processes(d)))
 
 
+# Counts what it is told until its cleanup is over, and writes that down. A second TERM would also cut the `sleep` short.
+CLEANS = """n=0
+trap 'n=$((n+1)); echo "TERM $n" >> "$1.log"' TERM
+trap 'sleep 2; echo "cleaned after $n" >> "$1.log"' EXIT
+/bin/sleep 3000 &
+echo up
+while [ $n = 0 ]; do sleep 0.05; done
+"""
+
+
+def cleans_up(d):
+    # omb's shell runs a script for a bare `bash` itself, and starts a program for a path.
+    kinds = [(f"{kind}-{way}", bash, way == "terminal") for kind, bash in (("program", "/bin/bash"), ("script", "bash")) for way in ("pipes", "terminal")]
+    calls = [{"command": f"{bash} clean.sh {name}", "name": name, "pty": pty, "ready": {"log": "up"}} for name, bash, pty in kinds]
+    said, r = session(d, calls, files={"w/clean.sh": CLEANS})
+    check("services with an EXIT trap start", len(said) == len(kinds) and all(s.startswith(name + ": ready pid=") for s, (name, _, _) in zip(said, kinds)), (said, r["err"]))
+    for name, _, _ in kinds:
+        code, out, err = ps(d, "stop", name)
+        # Read at once: the stop must have waited for the trap.
+        path = f"{d}/w/{name}.log"
+        log = open(path).read() if os.path.exists(path) else None
+        check(f"{name}: ps stop sends one TERM and lets the EXIT trap finish", code == 0 and log == "TERM 1\ncleaned after 1\n", (code, out, err, log))
+    left = [c for _, c in processes(d) if "__omp_worker_daemon" not in c]
+    check("nothing of them is left", not left, left)
+
+
 def main():
     global OMB
     if len(sys.argv) != 3:
@@ -140,7 +166,7 @@ def main():
     replay.enclose()
     replay.WORK, OMB = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     end_all, replay.left_of = replay.left_of, lambda home: []
-    for story in (stays_and_stops, nothing_unasked, mode_and_variables, after_a_kill):
+    for story in (stays_and_stops, nothing_unasked, mode_and_variables, after_a_kill, cleans_up):
         d = f"{replay.WORK}/services/{story.__name__}"
         try:
             story(d)

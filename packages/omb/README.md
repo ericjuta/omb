@@ -84,7 +84,7 @@ env -i PATH="$PATH" HOME="$dir" XDG_CONFIG_HOME="$dir/c" XDG_DATA_HOME="$dir/d" 
 python3 packages/omb/oracle/logins.py <empty scratch directory> <omb program>
 ```
 
-`oracle/shell_room.py` checks the `embedded-process` engine and the default worker startup and recovery: a variable that stays, a git command, a shell process that is killed during a command and what it leaves, a server after a shell that ended well, and the time and memory against `embedded`.
+`oracle/shell_room.py` checks the `embedded-process` engine and the default worker startup and recovery: a variable that stays, a git command, a shell process that is killed during a command and what it leaves, a server after a shell that ended well, and the time and memory against `embedded`. With the default engine it also looks that `kill` of a job leaves no program running, that `>(tee log)` gets every line, and that the model hears once of a program behind `&` and never of a named service.
 
 ```
 python3 packages/omb/oracle/shell_room.py <empty scratch directory> <omb program>
@@ -98,7 +98,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/checkpoint.py <empty scratch directory> <omb program> [<directory of an installed omp>]` lets one program go on with a session of the other: the notebook, a new context window, a checkpoint that is still open, and a skill that the agent wrote.
 
-`oracle/services.py <empty scratch directory> <omb program>` starts named services with a scripted model. It checks what `omb ps` does with them, what they get from their session, when the daemon starts and ends, and what is left when it is killed.
+`oracle/services.py <empty scratch directory> <omb program>` starts named services with a scripted model. It checks what `omb ps` does with them, what they get from their session, when the daemon starts and ends, and what is left when it is killed. `omb ps stop` must send one `TERM` and wait for an `EXIT` trap of two seconds, on pipes and on a terminal.
 
 `oracle/settings_end.py <empty scratch directory> <omb program>` changes a setting while somebody else holds the lock of `config.yml`, and ends omb by Ctrl+C, `/exit`, SIGTERM, SIGHUP or by closing the terminal. omb must wait for the save, and the screen must not call the change saved before.
 
@@ -108,7 +108,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/hub.py <empty scratch directory> <omb program>` plays `/hub`: the list of agents, the transcript of one, a message to it, stopping and reviving one, and beside it the branch in the status line, `/jobs` and `/tools`.
 
-`oracle/plan_mode.py <empty scratch directory> <omb program>` plays `/plan`: what the agent may write, the review with a note, an approval that goes on here and one that begins a new session, and planning that goes on after a restart. `oracle/plan_agents.py`, called the same way, wakes an agent while the session plans and again after the approval, begins with planning, and goes on planning after `/move` and `/clear`.
+`oracle/plan_mode.py <empty scratch directory> <omb program>` plays `/plan`: what the agent may write, the review with a note, an approval that goes on here and one that begins a new session, and planning that goes on after a restart. An Enter at the moment the plan comes up must approve nothing. `oracle/plan_agents.py`, called the same way, wakes an agent while the session plans and again after the approval, begins with planning, and goes on planning after `/move` and `/clear`.
 
 `oracle/going_on.py <empty scratch directory> <omb program>` plays the work that goes on by itself: `/queue`, `/pause`, `/goal` and `/loop`. Above all it looks what stops each of them and that no request follows. `oracle/launch_choices.py`, called the same way, looks with `-p` what `--plan-yolo`, `--fork`, `--models` and `--skills` send.
 
@@ -132,7 +132,7 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/mcp_room.py <empty scratch directory> <omb program>` adds MCP servers while as many agents work as fit: the one without threads waits, Escape ends the wait with nothing written, and it goes on when agents are done. It does that also with an extension and a memory, ends omb by a signal meanwhile, and without any server.
 
-`oracle/command_words.py <empty scratch directory> <omb program>` gives omb the words that omp takes as commands. At one that omb lacks it must end with status 2 before it writes a file or sends a request, and behind `--` the same word must reach the model.
+`oracle/command_words.py <empty scratch directory> <omb program>` gives omb the words that omp takes as commands. At one that omb lacks it must end with status 2 before it writes a file or sends a request, and behind `--` the same word must reach the model. A slash command after `-p` must end the same way, and a path that looks like one must be sent.
 
 `oracle/many_commands.py <empty scratch directory> <omb program>` works on the screen while agents run more commands than the host has processors: a command of the user, an answer of the model and Escape must each come within a second, `/exit` and SIGTERM must end omb within five. Then beside eight agents with one command each, which take the last tasks: a prompt is answered, and a tool asks another model about a picture.
 

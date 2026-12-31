@@ -1,5 +1,6 @@
 """Gives a built omb the words that omp takes as commands. At one that omb does not have it must end with status 2 and say how to send the
 word as a prompt, before it writes a file or sends a request. What it says must be true: behind `--` the same word reaches the model.
+It ends the same way at a slash command of the screen, which would be a paid prompt otherwise. A path is a prompt.
 
     python3 command_words.py <empty scratch directory> <omb program>
 
@@ -47,11 +48,15 @@ def main():
     stops(["list"], "omb has no commands for plugins yet, so not `list` either.")
     stops(["-p", "ps"], "`ps` goes first: omb ps.")
     stops(["-p", "stats"], "`stats` goes first: omb stats.")
+    stops([*MODEL, "-p", "/usage"], "omb runs /usage only when you type it on the screen, and did not send it to the model")
+    stops([*MODEL, "-p", "/share"], "omb does not have the command /share yet, and did not send it to the model")
+    # The first prompt is not sent either.
+    stops([*MODEL, "-p", "Look around", "/compact now"], "omb runs /compact only when you type it on the screen, and did not send it to the model")
 
     r, files, bodies = play(["stats", "--summary"])
     check("omb stats --summary: local report ends without a model request or process", r["code"] == 0 and "Syncing session files" in r["err"] and bool(r["out"].strip()) and bodies == [] and r["left"] == [], (r, bodies))
 
-    for words, prompt in ((["-p", "--", "stats"], "stats"), (["-p", "stats for today"], "stats for today"), (["-p", "list", "all files"], "all files"), (["launch", "-p", "login"], "login")):
+    for words, prompt in ((["-p", "--", "stats"], "stats"), (["-p", "stats for today"], "stats for today"), (["-p", "list", "all files"], "all files"), (["launch", "-p", "login"], "login"), (["-p", "/etc/hosts what is this"], "/etc/hosts what is this")):
         r, files, bodies = play([*words[:1], *MODEL, *words[1:]])
         there = any(json.dumps(prompt)[1:-1] in b for b in bodies)
         check(f"omb {' '.join(words)}: the model gets the prompt and answers", r["code"] == 0 and "Noted." in r["out"] and there, (r, bodies))
