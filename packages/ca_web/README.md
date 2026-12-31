@@ -37,7 +37,7 @@ Addresses of the own machine and network are allowed, as in upstream: the agent 
 
 ## Web search
 
-`web_search_tool(env)` is the tool as the model sees it; make it once for a session. `run_web_search(env, args, signal)` runs a call, `web_search_approval_details` words what an approval prompt shows, and `run_search` is the same search with a model that the user named.
+`web_search_tool(env)` is the tool as the model sees it; make it once for a session. `run_web_search(env, args, signal)` runs a call, and with a fourth argument asks the model that the user has named (`omb search --model`), `web_search_approval_details` words what an approval prompt shows, and `run_search` is the same search with a model that the user named.
 
 - `search.blood` walks the models of the role `web` (`modelRoles.web`, then `retry.fallbackChains.web`) until one answers, and words the result. An engine that sent HTTP 429 is left alone for five minutes.
 - `search_query.blood` reads operators such as `site:` and `before:`, writes them in the form an engine knows, and drops results that do not fit.
