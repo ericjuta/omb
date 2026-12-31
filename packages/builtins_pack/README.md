@@ -15,7 +15,7 @@
 ## Rules
 
 - An input is removed only after the new file has its bytes, mode, times and name, and was closed without an error.
-- A file that replaces another one is written under a name of its own beside it and then renamed. An error or a cancel leaves the old file. Until it is complete only its owner can read it.
+- Every output is written under a name of its own beside the one it gets, and is given that name when it is complete. An error or a cancel leaves the old file. Until it is complete only its owner can read it.
 - Memory does not grow with the input. `gzip` holds up to 4 parts of 1 MiB, unpacking gives out at most 256 KiB at a time, and a zstd frame may use a window of up to 128 MiB.
 - Between two steps the work looks whether it was cancelled.
 
