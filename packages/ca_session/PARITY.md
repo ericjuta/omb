@@ -52,8 +52,30 @@ Port of the parts of `packages/coding-agent/src/session` that a print run and a 
 - Processes that commands left running (`SessionModel.leftovers`). The agent hears of them where omp tells it: after open tasks, before an extension is asked whether the run may end, and only in a session with a user. When the user stops it while it is looked for them, what was found comes with his next prompt; in omp too it is in the conversation then. A secret in such a command is hidden.
 - Goals (`goal_watch.blood`). The session keeps the goal, counts what it uses and writes both into its file as omp does, so that either program goes on with it. As in omp, a session that is opened again has its goal paused, and nothing is sent for it until the user says `/goal resume`; after `/clear`, `/fork` and `/move` it goes on. Going back in the conversation pauses it, which omp does not do. While the user's own pause holds, the model does not have the tool `goal`; in omp it keeps the tool and may resume the goal itself. A pause and the end of a goal take its messages out of both queues, so that they do not go out with the next prompt. The budget is looked at after each answer: what goes over it is that answer.
 
+- After four answers in a row that say nothing the run ends with the error of omp, and nothing of them is kept. `auto_retry_end` comes only when a retry was announced; omp sends it here always.
+- A usage limit in the middle of an answer, without a word about its end, is asked again after the usual short wait: only then the other accounts are tried.
+
+
+## Tests of omp
+
+What follows a run, and what an interrupted session leaves, is decided by functions of the last response or of the branch (`recovery.blood`, `exit.blood`). The numbers are the `it` and `it.each` blocks of omp's files. A case counts as covered when a test here has its input and its outcome, not when it goes through the same wire.
+
+| Tests of omp | Cases | Here | Left out, and why |
+|---|---|---|---|
+| `agent-session-empty-stop-guard` | 10 | `recovery_tests` | a stalled `message_end` hook, which has no part in saving here; the wake by a job after the cap (`job_post_tests` have the wake); signed thinking alone, which upstream leaves to `features.unexpectedStopDetection`; two answers of the same time (entries go by their id here) |
+| `agent-session-out-of-credit` | 2 | `recovery_tests` | `/retry` after it (`choice_tests`) |
+| `agent-session-retry-cap` | 36 | `recovery_tests`: the waits, the cap, the budget, fewer tries; `session_tests`: the events | accounts that take turns, their blocks and siblings, which `omb_ai_auth` does within the request; `retry.waitForUsageReset`, reasonless aborts and OpenCode Go, all missing below; the transports themselves |
+| `agent-session-retry-recovery` | 15 | `session_tests` | the marks of a retry that worked (`retryErrors`, missing below); cancels between two steps of a retry, which are one step of the session's task here |
+| `agent-session-text-stall-continue` | 2 | `recovery_tests` | the wire of Google AI Ultra |
+| `agent-session-thinking-loop-retry` | 2 | `recovery_tests` | how the provider finds the loop (`omb_ai`) |
+| `turn-recovery-replay-unsafe` | 29 | `recovery_tests` | calls that provably never ran, malformed calls and steering, missing below; model changes that race with a stop, which one task decides here |
+| `session-exit-diagnostics` | 14 | `exit_tests`; `session_tests` for the marks in the file | `--restore` and jobs of the process before, which omb does not have; the owner of a session that is only read (`omb_ca_sessions`) |
+| `agent-session-leftover-processes` | 13 | `leftovers_tests`; `job_results_tests` and `embedded_engine_tests` of `omb_ca_exec` | process tables that change while they are read: what is younger than the oldest running job waits for its end in any case |
+| `session/provider-image-budget` | 27 | `picture_limits_tests` | pictures that cannot be read, which omb does not decode here; the addresses of pictures in a decorated request; the turns of Antigravity; the bytes of Anthropic's body; hosts other than Opus and a proxy |
+
 ## Missing
 
+- A second try after a call that provably never ran (its only result says so), or after a malformed call of Gemini with a text that the user has seen. The run ends with the error.
 - `providerRetries` of an answer, the list of attempts that failed before it (`request-trace.ts`).
 - Waits for a usage limit to reset (`retry.waitForUsageReset`, saved resets), and the error notes of retries (`retryErrors`).
 - Of changing the model (`fallback.blood`): a model that the user chooses during a run holds from the end of the run, in omp from the next request on; the way back to the session's own model in the middle of a run (omb goes back before the next prompt); the look at the quota before each request of a run (omb looks before each prompt); the question of `retry.usageReservePolicy: confirm` (nobody can be asked yet, and then omp goes on like `auto` too); a second try with the same model after a refusal over reasoning, and Anthropic's credit for refused requests; the way around in a chain after a long usage limit of OpenCode Go; the step from a `-fast` model of Fireworks to its normal one without a chain; the chain of a role that the session was started with, when two roles have the same model; the count of used models for the list of `/model`; and a system prompt, tools and pictures that depend on the model, which stay those of the first one.
