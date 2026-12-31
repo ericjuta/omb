@@ -43,7 +43,7 @@ def main():
         check(f"{name}: status 2, and one line says why", r["code"] == 2 and r["out"] == "" and says in r["err"] and r["err"].strip().count("\n") == 0, r)
         check(f"{name}: no file, no request, no process", files == [] and bodies == [] and r["left"] == [], (files, bodies, r["left"]))
 
-    for words, name in ((["models", "list"], "models"), ([*MODEL, "-p", "commit"], "commit"), (["--profile", "work", "update"], "update")):
+    for words, name in ((["search", "door"], "search"), ([*MODEL, "-p", "commit"], "commit"), (["--profile", "work", "update"], "update")):
         stops(words, LACKS % (name, name))
     stops(["list"], "omb has no commands for plugins yet, so not `list` either.")
     stops(["-p", "ps"], "`ps` goes first: omb ps.")

@@ -129,8 +129,8 @@ def ended_jobs(work, program):
     r = run(work, program, "ended_jobs", [
         bash("/bin/sleep 3011 | cat & /bin/sleep 0.5; kill %1 && echo asked; wait"),
         bash('( /bin/sleep 3012 ) & /bin/sleep 0.5; kill $! && echo asked; wait $!; echo "status $?"'),
-        # Before the program has begun.
-        bash("/bin/sleep 3013 | cat & kill %1 && echo asked; wait"),
+        # Before the program has begun. In a new shell, as the first job of this one may still have the number 1.
+        bash("bash -c '/bin/sleep 3013 | cat & kill %1 && echo asked; wait'"),
         bash("( /bin/sleep 3014 ) & kill $! && echo asked"),
         bash("echo x > >(tee plain)"),
         bash(f"( seq 300 > >({late.format('subshell')}) )"),

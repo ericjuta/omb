@@ -1,6 +1,6 @@
 """Plays plan mode with a built omb and a scripted model: the agent may write its plan and nothing else, a proposed plan opens for the user,
 notes send it back, an approval lets the agent work, planning goes on after a restart, and "Approve and execute" begins a new session.
-An Enter that is pressed at the moment the plan comes up approves nothing.
+An Enter that is pressed at the moment the plan comes up, or a little later, approves nothing.
 
     python3 plan_mode.py <empty scratch directory> <omb program>
 
@@ -76,8 +76,8 @@ def main():
         s.send(screens.KEYS[name])
         s.pump(0.4)
 
-    def enter_at_once():
-        """Opens the review and presses Enter as soon as it is there. False: this host was never fast enough for that to say anything."""
+    def enter_early(after):
+        """Opens the review and presses Enter `after` seconds later. False: this host was never fast enough for that to say anything."""
         for _ in range(5):
             type_("/plan-review")
             unseen = time.monotonic()
@@ -88,8 +88,9 @@ def main():
                 if "Approve and execute" in text():
                     break
                 unseen = began
-            # For the first 500 ms omb takes no approval. Half of that time is left for the key to arrive.
-            if time.monotonic() - unseen < 0.25:
+            s.pump(after)
+            # For the first 500 ms omb takes no approval. 200 ms of them are left for the key to arrive.
+            if time.monotonic() - unseen < 0.3:
                 s.send("\r")
                 s.pump(1)
                 return True
@@ -164,8 +165,16 @@ def main():
         check("a session that planned goes on planning", until(lambda: "Plan mode enabled. Plan file: local://window-plan.md" in text(), 20), text())
         s.settle()
         before = len(bodies())
-        sent = enter_at_once()
-        check("an Enter at the moment the plan comes up approves nothing", sent and "Approve and execute" in text() and len(bodies()) == before, text() if sent else "not sent: the picture came too late each time")
+        late = "not sent: the picture came too late each time"
+        is_open = lambda: "Approve and execute" in text()
+        sent = enter_early(0)
+        # Nobody reacts within 150 ms, so such a key was meant for the prompt, which gets the keyboard back.
+        check("an Enter at the moment the plan comes up approves nothing", sent and len(bodies()) == before and is_open() != ("You went on typing, so nothing was opened" in text()), text() if sent else late)
+        if is_open():
+            key("esc")
+        s.settle()
+        sent = enter_early(0.2)
+        check("nor does one a little later, and the plan stays there", sent and len(bodies()) == before and is_open(), text() if sent else late)
         s.send("\x1b[200~\r\x1b[201~")
         s.pump(1)
         check("a pasted line feed approves nothing", "Approve and execute" in text() and len(bodies()) == before, text())
