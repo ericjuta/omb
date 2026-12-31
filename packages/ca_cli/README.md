@@ -27,6 +27,7 @@ The command line of omb, and the one place where all services of the program mee
 | `plugin_command.blood` | `omb plugin` and `omb install`, and the question at a terminal before plugins change |
 | `plugin_trial.blood` | trying the extensions of a new plugin in a process of their own, and what Bun and they may see |
 | `reset_command.blood` | `omb usage reset` and `/usage reset`: listing saved resets, and using one once |
+| `plugins_host.blood` | `/plugins` and `/marketplace`: the lists, the question on the screen before a plugin is changed, and what the start says about updates |
 | `tool_once.blood`, `run_once.blood` | `omb read`, `find`, `search` and `render-system`: a session in memory that runs one tool for the user, or shows its prompt |
 | `ttsr_command.blood`, `ttsr_scan.blood` | `omb ttsr`: the rules that watch what a model writes, listed, tried on a text, and on the files of a folder |
 | `shell_console.blood` | `omb shell`: a console for the shell of `bash`, without a session |

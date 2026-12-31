@@ -25,6 +25,7 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `card.blood` | calls of tools |
 | `eval_card.blood` | calls of `eval` |
 | `approval.blood` | the question whether a call may run |
+| `plugins.blood` | the question before a plugin is changed, and the words behind `/plugins` and `/marketplace` |
 | `charts.blood` | charts under the tables of an answer: the task that draws them, and their colors |
 | `visible.blood` | the text of a call with every hidden character made visible |
 
@@ -74,7 +75,7 @@ With `tui.native` the same `App` is described to Tern instead of being painted. 
 ## Who has the keyboard
 
 - Whoever has it keeps it, and its place: a console, a login that has asked something, a form that the user has gone into, and an open list or the settings. A question about a call that comes meanwhile waits, and a line above the status line says so (`App.call_waits`); it is opened anew when they are done (`App.open_waiting`), so its time begins then.
-- A question that stops nobody (`Desk.ask_trust`: may the programs that a project names start?) stands behind questions about calls, forms, logins and consoles, and each of them makes it be read anew. With anything written in the prompt no key answers it, and a yes is given only by marking it and Enter, never by Ctrl+Enter.
+- A question that stops nobody (`Desk.ask_trust`: may the programs that a project names start?) stands behind questions about calls, forms, logins and consoles, and each of them makes it be read anew. With anything written in the prompt no key answers it, and a yes is given only by marking it and Enter, never by Ctrl+Enter. The question before a plugin is changed (`Desk.ask_plugin`) is of the same kind; there "no" is marked from the start.
 - A form of an MCP server stands beside the prompt until Tab goes into it. Escape gives the keyboard back and keeps what is filled in; Escape at the prompt closes the form.
 - What goes away by itself while the user types into it leaves a pause, in which keys and pastes come to nothing (`Hush`).
 - omb does not leave for another session while the user types.
