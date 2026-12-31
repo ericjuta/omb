@@ -49,6 +49,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - Shrinking a picture to fit its byte limit does not try the full size a second time.
 
 - `ProgramResume` and `terminal_copy_sequence` return what to write to the terminal; its owner writes it.
+- The command that brings a session back has `--resume` where omp has `--restore`: omb does not go on with a turn that a crash has cut off.
 - `open_path` returns when the desktop's program ends. Call it in a task of its own.
 - The desktop's clipboard is read and written with `wl-copy`, `wl-paste`, `xclip` and `xsel`, not inside the process.
 - HTML and call trees deeper than 1000 levels are cut there.
