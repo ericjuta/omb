@@ -63,6 +63,31 @@ omb refuses these commands in the shell of an agent and in its `eval` cells. Tha
 
 These commands keep no session. Secrets are hidden as they are from a model, and what a request has cost is printed on stderr. The setting `session.maxCost` holds.
 
+## Start it your way
+
+- `/modelpreset save deep` keeps the models of all roles and the thinking level under a name. `/modelpreset switch deep` goes to them, and `omb --preset deep` starts with them.
+- `omb --offline` asks no provider but that of the session's model for anything beside the conversation. It is no firewall: commands, MCP servers and the pages that the agent opens still reach the network. `--no-judge` does the same for judges alone.
+- `omb --profile work --alias omb-work` makes a command `omb-work` for bash, zsh, fish or PowerShell that starts omb with this profile. omb changes only its own lines in the file of your shell, and refuses a name that is taken.
+- `eval "$(omb completions bash)"` lets Tab complete commands, flags, models and sessions. For zsh write `zsh`; for fish, `omb completions fish > ~/.config/fish/completions/omb.fish`.
+- `omb --motion none` keeps the screen still, and `reduced` moves less. `--spinner-interval` and `--max-fps` set the details. `/settings` has the same for good.
+- `omb --license` prints the licences of omb and of what is part of it.
+
+## Record the screen
+
+`/record` starts a recording of the conversation on your screen, and a second `/record` ends it. `omb play` shows the newest one, and `omb play FILE -s 2 -i 1` another one at double speed with no pause longer than a second. Space pauses, and `q` ends it.
+
+omb hides the secrets that it knows and texts that look like keys. Look at a recording before you give it away: a secret that omb did not know when it was shown is in it.
+
+## See what a session did
+
+`/stats` opens a page about the use of all sessions, and `/trace` opens it at this one. `/local` lists the files that the agent has put into `local://` and opens one in your editor.
+
+## Try rules and the shell
+
+`omb ttsr list` shows the rules that stop a model while it writes. `omb ttsr test 'const x: any = 1'` tries them on a text, and `omb ttsr scan src` on the files of a folder. No model is asked.
+
+`omb shell` is a console for the shell in which the agent's `bash` commands run. Ctrl+C stops a command, and `.exit` leaves.
+
 ## Status
 
 omb tracks omp 19.8.11. Linux x86_64 is the reference platform. [macOS arm64](docs/macos.md) is experimental.

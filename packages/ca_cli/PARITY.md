@@ -75,11 +75,11 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 ## Commands without a session
 
-`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill` and `usage` with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words reaches a model. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
+`cli_commands.blood` reads the words of `omb models`, `config`, `agents`, `session`, `skill`, `usage` and of the commands in the sections below with omp's rules for options, prints their `--help`, and ends with omp's status: 1 for a mistake. What omb lacks ends with 2 and one sentence, and none of these words becomes a prompt. `oracle/cli_commands.ts` and `oracle/usage.ts` recorded what omp prints; run them as `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/cli_commands.json` and `fixtures/usage.json`.
 
 | Command | Differs from omp |
 |---|---|
-| all | complaints on stderr have no colour. Text from files, servers and providers draws nothing on the terminal and stays on its line |
+| all | complaints on stderr have no colour, but for some of `ttsr` and `shell`. Text from files, servers and providers draws nothing on the terminal and stays on its line |
 | `models`, `usage` | start no extension: one line says how many were left out, and `--no-extensions` leaves that line out. `--extension` is refused |
 | `config` | **stricter on purpose:** never prints a key, a password, an address with a login in it or a text that looks like a known key, not even with `get`; omp prints it. In JSON such an entry has `"redacted": true` and no `value`. A value that is refused is not repeated when the setting is a secret. It saves as `/settings` does, in the user's own file, so it refuses what the screen refuses and does not write over a file that it cannot read. For a setting that omb does nothing with, it says so on stderr |
 | `models`, `usage`, `skill list`, `config list` and `get` | leave a settings file that they cannot read where it is, the user's and the project's, and say what is wrong with it: somebody may be writing it. omp moves it aside, but for `usage`. Settings of very old versions (`settings.json`, `agent.db`) are not taken over by them either, only by the next session or `config set` |
@@ -91,6 +91,61 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 | `usage` | asks what `/usage` asks, so nothing about a Claude subscription. `usage reset` is refused, and the report shows how many saved resets there are and when the next one ends, but no warning before it ends |
 | `usage --redact` | hides each known name also inside other texts, whatever its capitals: all metadata, notes, labels, the reason why a login was lost. omp hides it only where it is a whole field, so an address or a second field can still name the account. Without `--redact` too, JSON never has the login of an address |
 | `usage clients` | reads only this machine's store, because omb has no auth broker. `--redact` hides the machines and the ids of installations; omp ignores it there |
+
+### One tool, or the prompt
+
+`omb read`, `find`, `search` (also `q` and `web-search`) and `render-system` follow omp 19.8.11, and 19.9.1 where an error of `find` is one line. They run in a session that is kept nowhere (`tool_once.blood`, `run_once.blood`).
+
+| Command | Differs from omp |
+|---|---|
+| all | known secrets are hidden. `session.maxCost` holds, and what requests have cost stands on stderr |
+| `read`, `find`, `search` | the approval mode and `tools.approval` count as in a run with `-p`, so a call that would need a question is refused |
+| `find`, `search` | work although `find.enabled` or `web_search.enabled` is off, because the user has named the tool himself |
+| `find` | takes the settings of the folder where it runs. omp takes those of the folder that is searched. It never asks Spotlight, which omb does not have |
+| `search` | prints the result as the model reads it, where omp draws the card of the tool. `--compact` prints ten lines of the answer and the sources without what they say. `--limit` below 1 is refused |
+| `read` | `issue://`, `pr://` and `omp://` are not there, nor is `:transcript` of 19.9.1 |
+| `render-system` | tells extensions that it is a run without a screen, also when it prints the prompt of the screen |
+
+### Rules and the shell
+
+- **`omb ttsr list`, `test` and `scan`** (`ttsr_command.blood`, `ttsr_scan.blood`). As in omp none of them asks the question of a rule that has one, and `scan` leaves such a rule out. omb says so, and a scan of the project without `--json` says how many it left out.
+  - A scan does not parse a file in which no word of the pattern stands. omp takes the name of a metavariable with a digit, such as `$A1`, for such a word, and misses files.
+  - A folder whose name looks like a pattern, such as `[id]`, is scanned. omp finds nothing in it.
+  - A file that grows past `--max-bytes` during the scan counts as large.
+- **`omb shell`** (`shell_console.blood`) runs the shell that `bash.engine` or `OMB_SHELL_ENGINE` names; omp always runs its own.
+  - Output is cleaned as for the tool `bash`: no colours, and a carriage return becomes a line break. It is never shortened. Commands get the variables of a run without a terminal, such as `PAGER=cat`.
+  - The `.envrc` of a project is loaded when you have allowed it before. The console does not ask; it says that the file is left out. omp's console loads none.
+  - At an empty prompt Ctrl+C leaves only when it is pressed twice, so that one which comes just after its command has ended does not close the console. With text typed it clears the line.
+  - The line has one row, and its history is that of this run.
+
+### Recordings
+
+`omb play` shows a recording of `/record`, the newest one unless you name a file. It needs a terminal for input as well as output. Of the rows in the file only text, colours and links to `http:`, `https:` and `mailto:` reach your terminal. Without a name it plays nothing from a directory that belongs to somebody else. `omb clip`, which sends a recording away, is not there.
+
+### Completion
+
+`omb completions <bash|zsh|fish>` prints the script, which asks the hidden `omb __complete` for models and sessions. That starts no session, asks no server, reads no login and changes no file.
+
+- The scripts offer only what omb has: no flag, action or command that it would refuse.
+- `--cwd` and `--add-dir` offer folders. A flag of omb itself that takes free words, such as `--goal`, offers nothing. omp offers files for all of them.
+- A session whose id has signs that a shell could misread is left out.
+
+## The start with other models, offline, or with a profile
+
+| | omp | omb |
+|---|---|---|
+| `--preset` and `/modelpreset` | the file of the session learns of a switch at once | when the session ends, so a switch is lost when omb is killed |
+| A preset that a project defines, or one of your own that a project picks with `modelPreset` | is used without a word | is used too, and a line on stderr names the model that answers, because it may cost more. The same line comes after `--preset` |
+| `--offline` (`models.offline`) | services that read web pages, lists of models and the look for a newer Codex at npm still go out | none of these: pages are read without such a service, `models.dev` is taken from the disk, and only the session's own provider is asked for its models. Each request that a session makes beside its conversation, also for an extension, goes to that provider or fails |
+| `--no-spotlight`, `--no-prewalk` | turn these off | are taken and change nothing, because omb has neither |
+| `--resume-prefix`, and the message that tells a terminal how to bring the session back (OSC 7577) | is sent with each run and again after Ctrl+Z | is sent when the session opens, and when a new one gets its file. The command in it has `--resume`, since omb lacks `--restore`, and never a key |
+| `--alias` | looks only at its own block in the file, at the form of the name and at the reserved words of the shell | refuses also a builtin of the shell, a name that your shell's files give a meaning already, and the name of a program in your `PATH`. A file that is no UTF-8 is left as it is |
+| `--alias` for bash on macOS | always `.bash_profile`, which hides `.bash_login` and `.profile` | the first of the three that is there. In `.profile` it writes an `alias` and no function, because `sh` reads that file too |
+| `--license` | its own notices | the licences of omb and of what is part of it, each by its place in this repository |
+
+`--offline` is no firewall. MCP servers, commands, the pages that the agent opens and your own logins still reach the network.
+
+`--motion`, `--spinner-interval` and `--max-fps` stand above the settings and variables of the same meaning for one run, as in omp.
 
 ## Logins and lists of models
 
@@ -112,7 +167,7 @@ What omb does with the settings about accounts:
 | `retry.usageAwareFallback` with `retry.usageReservePolicy: fail-closed` | as in omp: no request once all accounts are in their reserve or spent |
 | the same with `confirm` or `auto` | before each prompt omb goes on with the next model of `retry.fallbackChains` that has a key and quota. omp asks first with `confirm` when it has an interface |
 | `retry.fallbackChains`, `modelFallback`, `fallbackOn`, `fallbackRevertPolicy`, `rateLimitWalksChain` | as in omp, but for what `packages/ca_session/PARITY.md` names |
-| `auth.encrypt: true` without a usable keyring | omp stores logins as plain text; omb stops |
+| `auth.encrypt: true` without a usable keyring | omp stores logins as plain text; omb stops. Only `omb read` of local files goes on, without any login; for an address or a question about a picture it stops too |
 | `auth.broker.url` | refused; omb does not use the logins of this machine instead |
 
 `omb login [provider]` offers every login of omp, Claude subscriptions included. Differences from `omp login`:
@@ -139,7 +194,7 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - When the project's `.env` has variables that omb does not use, one line on stderr says so at the start: at most eight names, and no values. The rule stands at `project_env` in `packages/utils/env.blood`.
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
-- `login`, `ps`, `worktree`, `stats`, `launch`, `models`, `config`, `agents`, `session`, `skill`, `usage`, `grep` and `toks` are the only commands. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- models`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
+- The commands are those that `omb --help` names, with `stats` and `launch`. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- bench`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
 - `ps`, `worktree` and `login` go first; only `--profile` may stand before `login`. omp finds them behind other flags too and drops those.
 - `omb help` prints the same as `--help`, whatever follows. For words of `omp plugin` such as `omp list`, omp ends with status 1 and names the command that it has; omb has none and ends with 2.
 - The name in hints is `omb`.
@@ -150,8 +205,8 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 
 `settings_host.blood` reads the values for the screen of `omb_ca_settings_view` and saves its changes in the user's file. Secrets are asked for in the form of a login.
 
-- A new theme is drawn at once. Everything that omb reads anew for each call or each command, such as the approval mode, counts at once too. What a session reads when it starts, such as the default thinking level, retries, compaction and hidden thinking, counts from the next session on. omp applies more of it to the running session.
-- Missing: the preview of the status line, the user's own key bindings on this screen, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
+- A new theme is drawn at once, and motion, shimmer, spinners and the frame rate change at once. Everything that omb reads anew for each call or each command, such as the approval mode, counts at once too. What a session reads when it starts, such as the default thinking level, retries, compaction and hidden thinking, counts from the next session on. omp applies more of it to the running session.
+- Missing: the preview of the status line, and the choices that omp learns while it runs (`composer.shape`, `todo.backend`, `live.inputDevice`, `live.outputDevice`).
 - `/fork` closes the session, copies it and opens the copy, as `/resume` opens another session. omp goes on in the same process state. If the copy cannot be made, the session before is opened again. Jobs and agents in the background end with the closed session; in omp they go on. So `/fork` names their number, and only a second `/fork` right after it goes ahead.
 
 ## The folders of a session
@@ -183,6 +238,9 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - `/btw` costs what a request costs, counts for `--max-cost` and `session.maxCost`, and is not sent at the limit. The session's file has the cost (`model_usage` with the purpose `btw`), and not the question. Question and answer are files in `btw-history/` of the session's directory, in omp's form and with secrets hidden.
 - `/secrets` never shows a value, and takes none behind the command. A value is typed or pasted into a field that shows only its length. **Stricter on purpose:** the session's file gets an entry `omb-saved-secret` with the name, so the value stays hidden when the session goes on later, on whatever branch, unless `secrets.enabled` is `off` then; omp hides it only if a prompt on the branch names it. If the store cannot be opened at that start, a warning names the secret. omb hides a value before it saves it, also in a session that began with `secrets.enabled: off`, and saves none that it cannot hide. The system prompt and the descriptions of tools hide it from the next request on, also in a run that is under way. A value that is replaced stays hidden in this session until it is opened again. The history of prompts (`history.db`) keeps what you type, so also such a value in a prompt; omp does the same. `/secrets rm` says when the value goes out in clear again. A prompt of omb cannot name a secret yet (`@s:name`), so what `/secrets` does here is to hide the value. Agents that work already do not know of a new one; those that start later do.
 - `/forget-approvals` says so when what was approved for good could not be removed. omp only logs it.
+- `/record` (`record_host.blood`) hides more than omp does: also what the session has learned to be secret, and the entries of `secrets.yml` that are patterns. When `secrets.yml` cannot be read, the recording does not begin. While you answer a login, write a text for a setting, or type a slash command with something like a key in it, the recording keeps the picture from before. A secret that the session learns only after it was shown stays in what is already written.
+- `/stats` listens on `127.0.0.1` only and refuses another `--host`. Its page "Frustration" has no judge, as with `omb stats`. Without a browser on this machine the address goes to your clipboard, and omb says which `ssh` command to run on your own machine. `/trace` opens the same page at this session. The address on the screen does nothing without the key, which is never shown there.
+- A recording and the page of `/stats` end with the screen of the session, so also at `/new` and `/resume`. In omp they go on.
 
 ## /todo
 
