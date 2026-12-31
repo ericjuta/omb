@@ -11,6 +11,8 @@ Port of `commit/selective/` in `packages/coding-agent`: `attribution.ts`, `patch
 | "has no changes against HEAD" | names the directory with `~` | names it in full |
 | Wrong arguments | the words of omptype | words of omb's own |
 
+Ahead of the pin, from 19.9.x (`2db98d39`, `64d8eac6`, `9a0c6243`): when a cell has gone into another repository, a draft without an absolute `repo` is refused and names both. A bare `/` for `repo` is the session's directory, as in omp.
+
 A commit whose question was asked needs that answer: see "What a call may do" in `omb_ca_eval`.
 
 ## As in omp, and worth knowing

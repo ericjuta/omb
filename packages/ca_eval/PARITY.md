@@ -16,9 +16,11 @@ Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/workpool-bridge.ts` | `pools`; the pools are in `omb_ca_task` | `pools_tests` |
 | `eval/judgment-bridge.ts`, `judgment-batch-bridge.ts` | `judging`, `requests` | `judging_tests` |
-| `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
+| `commit/selective/prelude-definition.ts`, `prelude.py`, `prelude.js` | `omb_ca_commit`, `bridge_calls`; the preludes are the same text with one later fix, in `sources.blood` | `commit_tests`, and the stories of `omb_ca_commit` |
 | `eval/touch-log.ts`, `touch-hook/*`, `js/shared/file-tracking.ts`, `exec/file-change-privacy.ts` | `changes`, with the names and places from `omb_ca_exec`, `kernel/changes.py`; `file-changes.ts` in `omb_ca_exthost` | `changes_tests`, `commit_tests` |
 | `prompts/tools/eval.md`, `eval-agents.md`, `eval-judge.md`, `eval-helpers.md`, `eval-doc-topics.ts` | `EVAL_PROMPT` and `eval_docs`, without what omb lacks. A page also says what sets the number of agents, and how to wait for a pool | `pieces_tests`; `help_tests` of `omb_ca_builder` |
+
+Ahead of the pin, from 19.9.x: `commit.draft()` says where the cell is, and is refused when that makes its repository unclear (`2db98d39`, `64d8eac6`, `9a0c6243`; the sentence in the document is `def829f6`). `kernel/embed.py` puts the change into the pinned preludes. For JavaScript, omp's worker offers `__omp_process_cwd__`; here `js_kernel` defines it. Both go once the pin has them.
 
 The recorder runs offline in a scratch home, with the published package in `node_modules` (`packages/ca_models/oracle/README.md`). `S` is an empty directory outside the repository, with `oracle/cells.*` and `packages/ca_contract_data/oracle/scratch_only.ts` in it:
 
@@ -117,6 +119,6 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 | `completion-bridge`, `judgment-bridge`, `judgment-batch-bridge` | `completion_tests`, `judging_tests` |
 | `eval-auto-background` | `cell_jobs_tests` |
 | `js-*` | `js_tests` for state, errors, tools, stopping; the rest tests code that is the same here |
-| `commit-selective-prelude` | `commit_tests` |
+| `commit-selective-prelude` | `commit_tests`, with the later test about moving into another repository. Its case of two JavaScript cells at the same time is not played |
 | `workpool-*` | `pools_tests`; the rest in `omb_ca_task` |
 | `agent-*`, `browser-*`, `dsm-prelude`, `budget-bridge`, `touch-hook`, `ovnfs-touch`, `file-changes`, `write-journal`, `python-memory-guard` and the rest | come with what they test |
