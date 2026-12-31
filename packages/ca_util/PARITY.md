@@ -110,7 +110,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `ssh-control-path` | | those of `owner-private-dir` | the paths of SSH |
 | `session/session-worktree`, `task/ovnfs` | | making, looking at, the end, removing | the hook (`omb_vcs`), pickers, isolated tasks |
 | `stream/paint-encoder`, `redactor`, `publisher`, `streamer` | 12 | 11 | a renderer without frames |
-| `stream/player` | 3 | | cleaning up belongs to the command; `playback` has a test of its own |
+| `stream/player` | 3 | 3 | in `omb_ca_cli` (`play_command_tests`), where the command is |
 | `parent-watchdog` | 5 | 2 | with recorded signals only: no real process was left without its parent |
 | `telemetry-export` | 14 | 12 | the console exporters, which need a program; the price resolver goes through the agent loop there and through `record_chat_usage` here |
 

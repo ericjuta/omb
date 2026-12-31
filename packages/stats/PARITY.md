@@ -79,4 +79,5 @@ Storing 85,404 requests took 10.7 s, and 14.2 to 14.5 s in upstream, on a busy h
 
 Not compared: the order in which Bun writes response headers, progress events between the first and the last of a sync, and a real judge, broker or older dashboard.
 
+- The page takes `route` beside the token behind the `#`, the part of the dashboard to begin with. `/trace` uses it.
 - Unlike omp, `omb stats` binds only to `127.0.0.1` and requires a random token in API request headers and single-use tickets for the event stream.
