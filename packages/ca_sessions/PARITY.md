@@ -110,7 +110,7 @@ These are ported by what they check:
 | `session-manager/labels` | 4 | 4 | |
 | `agent-session-tree-landing` | 3 | 3 | they check `landing` and `turn_for_rewind`; the move itself is in `omb_ca_session` |
 | `session-manager/migration` | 2 | 2 | |
-| `session-manager/move-to` | 27 | 3 | moves across devices and during a write; pausing other processes |
+| `session-manager/move-to` | 27 | 5 | writes during a move, which cannot happen here; pausing other processes. Merging two directories in full (607-743): one test has the case of a taken name |
 | `session-manager/new-session-boundary` | 5 | 2 | other terminals and other projects |
 | `session-manager/save-entry` | 1 | 1 | |
 | `session-manager/session-id` | 3 | 2 | the form of new ids |
