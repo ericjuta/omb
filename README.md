@@ -49,7 +49,7 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 - `omb ssh add NAME --host ADDRESS` saves a host for this project, or with `--scope user` for all of them.
 - `omb usage reset` lists the rate-limit resets that your accounts have saved, and `omb usage reset PROVIDER/ACCOUNT:RESET` spends one. It asks first, because a spent reset is gone; in a script `--yes` with the full name answers for you.
 
-None of these commands runs in the shell of an agent or in its `eval` cells.
+omb refuses these commands in the shell of an agent and in its `eval` cells. That stops accidents. It is no security boundary: an agent's commands run as you, so a command that sets out to can still read your keys and logins.
 
 ## Run one tool yourself
 
