@@ -7,7 +7,7 @@ Upstream: `crates/shell/src/{host,session}.rs`, what keeps a session in `shell.r
 | What | Where | Test |
 |---|---|---|
 | `>`, `>\|`, `&>` empty a file, with `noclobber` only `>\|` | `omb_shell_vm`, `redirect` | the comparison below, which also compares all files; `run_tests` |
-| `kill` in a script | `host`, `signal_own` | "the shell signals nobody that it did not start" |
+| `kill` in a script | `host`, `signal_own` | "the shell signals nobody that it did not start", "a group is the shell's own though it changes while the shell looks, and a stranger in it is refused", "kill reaches a child that starts while the shell looks who is in the group" |
 | A stopped command: `TERM`, a second later `KILL`, to the programs that it started and what descends from them | `room`, `hall.stop_and_wait`, `omb_shell_sys.Spawner` | "a stopped command takes along what it started, but not older jobs"; in `omb_ca_exec` "embedded: nothing is left of a command that is stopped while it starts" |
 | A service that is stopped: the shell of its process gets `TERM` alone, and gives one `TERM` to each program that it runs, `nohup`'s and `setsid`'s too, to all that descends from them, and to what else is in the session that it leads. It never sends a `KILL` for it | `process`, `Hall.stay`, `room.ask_all` | "a service that is stopped has time for its traps, and a closed terminal ends a command at once" |
 | A closed shell: the same for all its jobs, but for those of `nohup` and `setsid` | `room`, `keep_room` | "background work goes on between commands and ends with the shell" |
