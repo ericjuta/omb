@@ -176,7 +176,6 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 | | omp | omb |
 |---|---|---|
-| `--preset` and `/modelpreset` | the file of the session learns of a switch at once | when the session ends, so a switch is lost when omb is killed |
 | A preset that a project defines, or one of your own that a project picks with `modelPreset` | is used without a word | is used too, and a line on stderr names the model that answers, because it may cost more. The same line comes after `--preset` |
 | `--offline` (`models.offline`) | services that read web pages, lists of models and the look for a newer Codex at npm still go out | none of these: pages are read without such a service, `models.dev` is taken from the disk, and only the session's own provider is asked for its models. Each request that a session makes beside its conversation, also for an extension, goes to that provider or fails |
 | `--no-spotlight`, `--no-prewalk` | turn these off | are taken and change nothing, because omb has neither |
@@ -284,6 +283,10 @@ Not here: `/login` and `/logout`, and the logins of extensions.
 - `/stats` listens on `127.0.0.1` only and refuses another `--host`. Its page "Frustration" has no judge, as with `omb stats`. Without a browser on this machine the address goes to your clipboard, and omb says which `ssh` command to run on your own machine. `/trace` opens the same page at this session. The address on the screen does nothing without the key, which is never shown there.
 - A recording and the page of `/stats` end with the screen of the session, so also at `/new` and `/resume`. In omp they go on.
 - `/commit` without changes says so. omp pays for a turn that finds that out.
+- `/force` (`dials_command.blood`) says too, once a conversation has begun, that naming a tool can make the provider read it anew once at the full price. The call is judged and asked about like any other. As in omp, a model that can only be told to call some tool, and not which one, is refused.
+- `/extended-context` says too which window the model has now, whether that counts only from the next prompt on, and from which size a request costs more. omp says only that it is on or off.
+- `/skillful off` in a conversation that has the list says too that the list stays in it until the next session, because taking it out would break the prompt cache. `/skillful on` says that the list comes with the next prompt. omp does the same with the prompt and says neither.
+- `--provider-session-id` takes only printable characters of Latin-1, and ends with status 2 at others. omp takes any, and then no request can carry it in a header.
 
 ## /todo
 

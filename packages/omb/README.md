@@ -153,6 +153,37 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 `oracle/handoff.py <empty scratch directory> <omb program>` makes the conversation smaller with `/handoff`, `/handoff --local` and `/compact <method>` on a terminal of its own, and looks at what the model gets afterwards.
 
 `oracle/typed_ahead.py <empty scratch directory> <omb program>` types a second message at many moments while a program of `bash` with `pty: true` opens and ends. Each must reach the model, or the screen must say that keys were not taken. A password that is typed beyond the end of its program, or only after it, may be nowhere.
+`oracle/search_cap.py <empty scratch directory> <omb program>` looks that a web search with a key is refused at the cost limit, and that one without a key is sent all the same.
+
+`oracle/project_rules.py <empty scratch directory> <omb program>` plays a project whose settings loosen the user's rules: the question at 80 columns, a no, a yes, a changed value, and the line that a run with `-p` writes.
+
+`oracle/linked_home.py <empty scratch directory> <omb program>` starts omb with an extension where `~/.bun` and other parts of the home are links to another disk, with and without a `.git` beside them, and looks which Bun runs.
+
+`oracle/agent_keys.py <empty scratch directory> <omb program>` runs agents with the models of four providers and two accounts of one of them at the same time, and reads from each request whose key it brought. Play it when something changes in how requests get their keys.
+
+`oracle/envrc.py <empty scratch directory> <omb program>` plays a project with an `.envrc` and a `direnv` of its own. With `secrets.enabled: on` no request may hold the password that the file sets, though each command has it. On a small screen the question takes no yes before the end of the file was seen, and a file that is too long is refused.
+
+`oracle/agent_threads.py <empty scratch directory> <omb program>` counts the threads that an agent really holds, while it waits for its model and while it runs a command, and compares them with `SESSION_TASKS`. It prints who holds them. Play it when a stage of a session gets or loses a task. The program needs its symbols.
+
+`oracle/mcp_room.py <empty scratch directory> <omb program>` adds MCP servers while as many agents work as fit: the one without threads waits, Escape ends the wait with nothing written, and it goes on when agents are done. It does that also with an extension and a memory, ends omb by a signal meanwhile, and without any server.
+
+`oracle/command_words.py <empty scratch directory> <omb program>` gives omb the words that omp takes as commands. At one that omb lacks it must end with status 2 before it writes a file or sends a request, and behind `--` the same word must reach the model. A slash command after `-p` must end the same way, and a path that looks like one must be sent.
+
+`oracle/many_commands.py <empty scratch directory> <omb program>` works on the screen while agents run more commands than the host has processors: a command of the user, an answer of the model and Escape must each come within a second, `/exit` and SIGTERM must end omb within five. Then beside eight agents with one command each, which take the last tasks: a prompt is answered, and a tool asks another model about a picture.
+
+`oracle/plugins.py <empty scratch directory> <omb program>` plays `omb plugin` and `omb install` at a real terminal, with a folder and with Git repositories of this machine: the question, a no, a yes, `doctor` with a changed file, `disable`, `enable` and `uninstall`, that an extension on trial has no terminal and may not change its own files, and the refusals without a terminal and in the shell of an agent. It needs Bun.
+
+`oracle/worktree.py <empty scratch directory> <omb program>` plays agents with a copy of the repository: the question about a patch with a link, and `omb worktree` with a copy in use and one left by an omb that was killed.
+
+`oracle/pictures.py <empty scratch directory> <omb program>` pastes pictures on a terminal of its own: by path, as a terminal sends them (OSC 5522), and broken ones; then `-c` must still have them. It also gives pictures as `@file`, on the screen and with `-p`, and one on stdin, which is refused.
+
+`oracle/folders.py <empty scratch directory> <omb program>` plays `--add-dir`, `/add-dir`, `/remove-dir`, `/dirs` and `/move`: what the model gets of further folders, that nothing of another project starts or loosens a rule before a yes, and that the password of the first project and the user's own stay hidden after a move, from an agent and in a new process.
+
+`oracle/restart.py <empty scratch directory> <omb program>` enters `/restart` on a terminal of its own: the same process must go on as a new run with the same session.
+
+`oracle/handoff.py <empty scratch directory> <omb program>` makes the conversation smaller with `/handoff`, `/handoff --local` and `/compact <method>` on a terminal of its own, and looks at what the model gets afterwards.
+
+`oracle/dials.py <empty scratch directory> <omb program>` plays `/shake`, `/force`, `/sampling` and `/skillful`: what the next requests have and lack, that a forced call still waits for a yes, what is left after `-c`, and that `-p` refuses all of them.
 
 `oracle/own_words.py <empty scratch directory> <omb program>` checks that words of a file name no files.
 
