@@ -189,7 +189,7 @@ def main():
         type_("/plan")
         check("leaving asks, because there are plans", until(lambda: "Exit plan mode?" in text(), 15), text())
         s.settle()
-        key("home")
+        key("down")
         key("enter")
         check("and a yes ends it", until(lambda: "Plan mode disabled." in text(), 15), text())
         s.settle()
