@@ -1,6 +1,6 @@
 # Parity of omb_ca_files
 
-Upstream: omp 19.8.11 (6259f67), `packages/coding-agent/src`.
+Upstream: omp 19.8.11 (6259f67), `packages/coding-agent/src`; the folder `edit` is that of 19.9.1.
 
 The answers to 1433 calls in 42 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
 
@@ -18,6 +18,7 @@ Each of these is refused by an error that names it, unless the table says otherw
 | edits of files on another machine | `edit/remote-mirror.ts` |
 | the code of an executable (`tool:main`, `tool:imports`): only its headers are shown, and the answer says so where upstream offers its disassembler | `tools/read-binary.ts`, `disasm/*` |
 | previews while the arguments of an edit still arrive | `edit/index.ts` |
+| `editedPaths` in the details of an edit, by which a summary of the conversation lists the files that a patch has changed; nothing in omb reads it yet | `edit/index.ts`, `agent/src/compaction/utils.ts` |
 | writing through an extension after the disk refused | `file-write-fallback.ts` |
 | `ast_grep` and `ast_edit` on addresses that no file is behind | `tools/ast-*.ts` |
 | grammars that omb does not contain are not downloaded; the answer says which files were left out | `tools/ast-*.ts` |
@@ -30,7 +31,7 @@ Terminal rendering belongs to the terminal interface.
 
 ## Different on purpose
 
-- **One edit in the modes `sloppy` and `magic` stays inside one repository** (omp since `912419108`, after 19.8.11). A payload often quotes a file that itself has a payload for `edit`, and its `@@:open` rows then name files elsewhere. When a file of the call is not in the repository of the first (a git directory and a folder outside of all count as places of their own), nothing is written, and the model hears how to mark such a row as text. The description of `edit` says so.
+- **One edit in the modes `sloppy` and `magic` stays inside one repository**, as in omp 19.9.1. A payload often quotes a file that itself has a payload for `edit`, and its `@@:open` rows then name files elsewhere. When a file of the call is not in the repository of the first (a git directory and a folder outside of all count as places of their own), nothing is written, and the model hears how to mark such a row as text. The description of `edit` says so.
 - **An edit is judged as the file that the engine opens for it.** `PathPolicy.opens` in `omb_edit` reads a target, and the engine, the check for one repository, approvals and described edits all go by it. omp, also at 19.9.0, reads the target a second time for its checks, without taking `[path]` or `[path#TAG]` apart, so a copied row `@@:open [~/.bashrc]` gets past them. Nor does omb let an edit of several files go on with a file in another repository because the one that it names is missing.
 - **A write is judged as the file that it changes.** `WriteTarget` reads the path of `write` once, and approvals, plan mode and the write go by it. omp, also at 19.9.0, takes `[path]` off once for its checks and twice for the write, so `[[/restricted/x]]` is judged as a file named `[/restricted/x]` below the working directory and written to the real one. In omb it is that file with brackets in both places; the same holds for an `edit` in plan mode. A member of an archive and a row of a database are judged by the file that a link leads to; omp takes the link for a file of its own. A link to something that is not there yet counts twice for `write` and `edit`: as the file that they make through it, and as the link. omp judges only the link.
 - **Who deletes or moves a link is asked about the link**, and not only about the file that it leads to. omp asks only about that file, though the link is what goes. For Cursor's delete it is the same.
@@ -67,6 +68,7 @@ Terminal rendering belongs to the terminal interface.
 - In plan mode Cursor's server cannot delete files. Upstream checks this only in its tools, and deleting for Cursor is none, so it deletes there.
 - Whether Cursor's server may delete a file is asked of the tools `write` and `edit` of the session. A refusal, an unknown tool and a read of no lines are told without an event, as upstream does.
 - In the edit mode `magic`, sizes of texts for the second model are counted in bytes, not in UTF-16 units. Drafts for several files are made at the same time, eight at most, and written in the order of the call.
+- In the edit mode `magic`, the requests about each file go out under an id of their own, as in omp 19.9.1, so that no provider takes them for the conversation or for those about another file. omp also keeps the state of the provider from one request to the next, such as a WebSocket, and closes it when the file is done. omb closes it after each request, however that ended, and uses no WebSocket. The key, the limit on cost, the hiding of secrets and the record of the usage stay those of the conversation.
 - The file with the picture of a PDF page is removed after the read, and the source of the result is the PDF. Upstream leaves the picture in the temporary directory and names it. What the picture lacks is told below it.
 - An edit that has begun to write is not stopped between two files; the end of the call's own task still stops it.
 
@@ -110,7 +112,9 @@ Ported, by upstream file:
 | `tools/read-video` | the brightness of the second picture in the grid |
 | `edit/auto-repair`, `edit-auto-repair-region` | the count of requests to the model |
 | `edit-auto-repair-cost-gate` | limits on cost, the journal and repeated requests, which belong to `omb_ca_session.SideRequests.Session` |
-| `edit-magic` | the choice of the model by a role in a whole session; the journal, which `omb_ca_session` tests |
+| `edit-magic` (19.9.1) | the choice of the model by a role in a whole session; the journal, which `omb_ca_session` tests; one session at the provider for all turns about a file: here each request opens its own and closes it, so the Antigravity CLI starts again for each turn |
+| `edit-payload-scope` (19.9.1) | the names of a git directory on Windows |
+| `edit-internal-url-targets` (19.9.1) | `editedPaths`; previews of arguments that still arrive; the question about a move in the modes patch and apply_patch |
 | `edit-blackbox` | the edit modes other than replace |
 | `cursor-exec` | what the program wires together in upstream (`bridgeToolMap`, wrappers of extensions, tools made for one call); the order of requests and their answers on the wire, which `omb_ai_agents` tests; resources of MCP servers; added context; the advisor; a `todo` tool, which is not ported |
 | `cursor-todo-persistence` | the session file and the card, which belong to `omb_ca_session` and the terminal interface; a session without a list |
