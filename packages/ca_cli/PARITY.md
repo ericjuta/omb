@@ -125,12 +125,19 @@ What omb does with the settings about accounts:
 
 Not here: `/login` and `/logout`, and the logins of extensions.
 
+
+## Local commands
+
+`commands/grep.ts` and `cli/grep-cli.ts` at `6259f67`. This uses the command parser and returns before loading environment files, settings, credentials, extensions or sessions. As with `models`, put the command first, optionally after a profile. Use `omb -- grep` to send the word as a prompt.
+
+- `grep [pattern] [path]` searches from `.` by default. Hidden files are eligible; `--no-gitignore` disables ignore filtering. `-g` filters by glob, `-l` limits matches (default 20), `-C` sets context (default 2). Count mode (`-c`) wins over files (`-f`); neither shows context. See `packages/xfs/PARITY.md` for search and walker differences.
+
 ## Differs
 
 - When the project's `.env` has variables that omb does not use, one line on stderr says so at the start: at most eight names, and no values. The rule stands at `project_env` in `packages/utils/env.blood`.
 - `--version` prints `omb/<version>`; `--help` lists only what works.
 - Without `-p` and with a terminal, omb opens its interactive mode. `packages/ca_tui/PARITY.md` says what that lacks.
-- `login`, `ps`, `worktree`, `stats`, `launch`, `models`, `config`, `agents`, `session`, `skill` and `usage` are the only commands. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- models`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
+- `login`, `ps`, `worktree`, `stats`, `launch`, `models`, `config`, `agents`, `session`, `skill`, `usage` and `grep` are the only commands. At any other command of omp, such as `omp bench`, omb stops with status 2 before it starts a session, and says how to send the word as a prompt (`omb -- models`). It takes a word as a command exactly where omp does, so also behind flags: `omb -p stats` is none of omb's prompts. `oracle/subcommands.ts` recorded omp's table and 1527 command lines. Run it again with each new omp, the way `packages/ca_memory/PARITY.md` says, with `OUT` for `fixtures/subcommands.json`.
 - `ps`, `worktree` and `login` go first; only `--profile` may stand before `login`. omp finds them behind other flags too and drops those.
 - `omb help` prints the same as `--help`, whatever follows. For words of `omp plugin` such as `omp list`, omp ends with status 1 and names the command that it has; omb has none and ends with 2.
 - The name in hints is `omb`.

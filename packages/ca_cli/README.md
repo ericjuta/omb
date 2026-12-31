@@ -18,6 +18,7 @@ The command line of omb, and the one place where all services of the program mee
 | `shared_servers.blood` | MCP servers in omb's daemon: how a session gets there, and what the daemon has for them |
 | `ps_command.blood` | `omb ps`, which shows and changes services from outside a session |
 | `top_screen.blood` | the screen of the session at the top, for the questions of its agents |
+| `grep_command.blood` | `omb grep`: regex search with `omb_xfs`, independent of the agent's grep tool |
 | `subcommands.blood` | the commands of omp, and where omb stops because it does not have one |
 | `worktree_command.blood` | `omb worktree`, which shows the copies of agents and removes those left by an omb that has ended |
 | `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |

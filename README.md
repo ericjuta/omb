@@ -33,9 +33,13 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 - The tools `debug`, `github` and others, and parts of `eval` ([packages/ca_eval/PARITY.md](packages/ca_eval/PARITY.md)). omb has `read`, `write`, `edit`, `grep`, `glob`, `find` when a judge model is available, `ast_grep`, `ast_edit`, `bash`, `eval` with Python and JavaScript, `web_search`, `lsp`, `task`, `wait`, `todo`, `ask`, the tools of MCP servers, and with their settings `checkpoint` and `rewind` (`checkpoint.enabled`), `context_notes` and `new_context` (`compaction.experimentalContextManagement`), `manage_skill` and `learn` (`autolearn.enabled`), `recall`, `retain`, `reflect` and `memory_edit` (`memory.backend: mnemopi`).
 - The login of a Claude subscription. omb neither makes nor uses one, because only Anthropic's own programs may.
 - Many of omp's commands and flags, and the modes `rpc` and `acp`. omb names what it lacks when you use it.
-- All commands but `login`, `ps` and `worktree`. At others, such as `omb models`, omb stops and says so.
+- For an unsupported command such as `omb bench`, omb stops rather than sending the command as a prompt.
 
 `packages/ca_cli/PARITY.md` and `packages/ca_tui/PARITY.md` have the details.
+
+## Search locally
+
+`omb grep -g '*.blood' -C 1 'fn run_' packages/ca_cli` searches files and shows one line of context. Use `-f` for file names or `-c` for counts per file.
 
 ## Status
 
