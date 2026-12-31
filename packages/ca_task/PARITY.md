@@ -82,6 +82,7 @@ With `models.offline` an agent runs on a model of its parent's provider, whateve
 - Agents from plugins, extensions and `m<N>` model mentions; `task.prewalk`, `task.agentAdvisor`, `task.agentServiceTierOverrides`, `task.agentCompactionThresholdOverrides`, `task.agentCacheRetentionOverrides`, `task.agentAccountPools`, `task.promptCacheFanout`: they have no effect.
 - Fallback to the next model of an agent's list when a request fails. Only the choice at the start goes through the list.
 - `solutionSpace` reaches the session with the prompt, but nothing chooses an effort by it yet.
+- Another effort for an agent that is there already. Its model the user can change (`m` in `/hub`, or its card in Tern): from its next turn on, not in the middle of one, because the key of the other provider may have to be renewed first. An agent of an earlier omb process keeps its model.
 - Live progress of agents in the transcript of their parent (the list of `/hub` has it), completion estimates, labels made by a small model, job widgets, and starts while the call still arrives.
 - Agents of other omp or omb processes (`agent://<pid>`, `agent://peers`, `task.crossInstance`). A number is looked up as the name of an agent.
 - `cmd &` in a shell is no job of its own. `proc://<id>/streams` has one stream, the output of the command, and none for its pipes and files.
@@ -91,6 +92,8 @@ With `models.offline` an agent runs on a model of its parent's provider, whateve
 
 - Of a work pool: new items are a call of `task`, so the user is asked as for any agent, and what the session may not do its pool may not either. omp starts them with the approval of the cell. Its agents count in the one limit of `task.maxConcurrency`; omp counts each pool by itself. As in omp, only an agent that is gone from the roster is not used again.
 - When the user stops an agent of a pool, no new agent takes its place: what waited for it goes to those that are there, or is not done, and the result says who was stopped. omp starts a new one.
+- When the user ends only the turn of an agent (`s` in `/hub`, "Stop turn" in Tern), the agent is not reminded of its result and stays. Its parent reads that the user did it. In a work pool the agent gets no more items. When the agent had its result before the stop reached it, nothing was stopped: the user is told, and the parent gets the result as always.
+- The user can give an agent another model from its next turn on. When that model cannot be had then, for example because its login has ended, he is told, and all lists have the old model again. If the old one costs more, the prompt is not sent to it, and whoever wrote it gets the reason.
 - When the user stops the pool itself (`/jobs kill`), each of its agents is stopped by him, also those at rest, and the result says so. omp only cancels what runs, and a message can make its agents go on. No pool can take the name of an agent that he stopped, nor one after which its own agents would get such a name.
 - An agent of a pool that answers a message gets its next batch when that turn is over, however long it takes. omp gives up after three such turns.
 - Without a limit on agents `pool.limit` is `null` for JavaScript, in omp `Infinity`. Python has `None` in both.
