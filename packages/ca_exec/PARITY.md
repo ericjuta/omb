@@ -1,5 +1,9 @@
 # Parity with upstream `packages/coding-agent`, slice A4
 
+Taken over early from omp 19.9.x:
+
+- `2c4119b0`: `wait` shows a job's own output or a file it writes, and never what crosses one of its pipes. Its address (`proc://<id>/streams/<n>`) still reads it.
+
 Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The state handling of `bash_engine` was written from bash's manual and the behaviour of the installed bash, not from upstream's shell.
 
 ## What is here
