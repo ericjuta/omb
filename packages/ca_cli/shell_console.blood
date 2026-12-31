@@ -1,0 +1,456 @@
+/// `omb shell`: a console for the shell that runs the commands of `bash`, without a session or a model. Port of `commands/shell.ts` and
+/// `cli/shell-cli.ts`.
+///
+/// The user runs his own commands here, so nothing is asked. What a project brings along is another matter: its `.envrc` counts only once he
+/// has allowed it, as in a session.
+namespace omb_ca_cli
+
+/// What `omb shell` was asked for.
+struct ShellLine {
+    cwd: Option<str> = .None,
+    /// For each command, in milliseconds. None for as long as it takes.
+    timeout_ms: Option<i64> = .None,
+    /// Whether the user's own functions and aliases are there.
+    snapshot: bool = true,
+}
+
+fn shell_cli() -> omb_utils.cli.Command {
+    omb_utils.cli.Command {
+        description: "Interactive shell console",
+        flags: [
+            omb_utils.cli.Flag.string("cwd", omb_utils.cli.StringFlag { char: "C", description: "Set working directory for commands" }),
+            omb_utils.cli.Flag.integer("timeout", omb_utils.cli.IntegerFlag { char: "t", description: "Timeout per command in milliseconds" }),
+            omb_utils.cli.Flag.boolean("no-snapshot", omb_utils.cli.BooleanFlag { description: "Skip sourcing snapshot from user shell" }),
+        ],
+    }
+}
+
+fn shell_wish(p: omb_utils.cli.Parsed) -> Result<CliCommand, u8> needs { std.sys.Stdio, omb_utils.Env } {
+    if !std.sys.Stdio.is_tty(0) {
+        complain("Error: shell console requires an interactive TTY.")
+        return .Err(1)
+    }
+    if omb_ca_exec.shell_of_launch() is .Err(why) {
+        complain("Error: $why")
+        return .Err(2)
+    }
+    .Ok(.Shell(ShellLine { cwd: filled_flag(p, "cwd"), timeout_ms: p.integer("timeout"), snapshot: !(p.boolean("no-snapshot") ?? false) }))
+}
+
+// ---- the terminal -------------------------------------------------------------------------------
+
+/// The terminal that the console talks to. Its keys arrive one by one, and none of them sends a signal.
+shareable service ConsoleTerminal {
+    /// What has been typed, after at most `wait_ns`. Empty when that is nothing, and `None` when nothing will come any more.
+    fn read(wait_ns: u64) -> Option<Vec<u8>> from {}
+    fn write(text: str)
+    /// A line that is no output of a command.
+    fn warn(text: str)
+    fn columns() -> u64
+}
+
+layer ConsoleTerminal.Keyboard: ConsoleTerminal needs { std.sys.Stdio, std.sys.Poll, omb_shell_sys.Sys } {
+    fn read(wait_ns: u64) -> Option<Vec<u8>> {
+        // Every wait would end at once then.
+        if std.tasks.scope_cancelled() { return .None }
+        match (try typed_within(wait_ns)) { .Ok(bytes) => .Some(bytes), .Err(_) => .None }
+    }
+    fn write(text: str) { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text)) }
+    fn warn(text: str) { std.sys.Stdio.eprintln(text) }
+    fn columns() -> u64 {
+        let size: Option<omb_shell_base.TtyInfo> = try omb_shell_sys.window_size(1)
+        if size is .Some(s) && s.cols > 0 { s.cols.to_u64() } else { 80 }
+    }
+}
+
+priv fn keys_ended() -> omb_utils.Error { omb_utils.Error.new("the terminal has closed") }
+priv fn typed_within(wait_ns: u64) -> Vec<u8> needs { std.sys.Stdio, std.sys.Poll } fails { omb_utils.Error } {
+    let poll = std.sys.Poll.open() catch { _ => fail keys_ended() }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    if (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) { fail keys_ended() }
+    let events: Vec<std.sys.PollEvent> = []
+    if (std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns)) ?? 0) == 0 { return [] }
+    let into = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in_max(mut into, 4096) ?? 0
+    if count == 0 { fail keys_ended() }
+    into.view_of().to_vec()
+}
+
+// ---- typing -------------------------------------------------------------------------------------
+
+/// What a key has done to the line.
+@derive(Copy, std.Eq, std.Show)
+enum KeyEffect {
+    More,
+    /// Enter.
+    Line,
+    /// Ctrl+C.
+    Stop,
+    /// Ctrl+D on an empty line.
+    Leave,
+}
+
+/// A line that is being typed, cut where the cursor stands.
+struct ConsoleLine {
+    before: str = "",
+    after: str = "",
+    /// The start of a character.
+    priv partial: Vec<u8> = [],
+    priv in_escape: bool = false,
+    priv sequence: Vec<u8> = [],
+    /// How far back in the history it is, and what was typed before that.
+    priv back: u64 = 0,
+    priv draft: str = "",
+}
+
+fn ConsoleLine.text(e: ConsoleLine) -> str { "${e.before}${e.after}" }
+priv fn ConsoleLine.set(mut e: ConsoleLine, text: str) { e.before = text.clone(); e.after = "" }
+
+/// Where the last character before `at` begins.
+priv fn char_start(text: str, at: u64) -> u64 {
+    let from = at
+    while from > 0 { from -= 1; if text.byte(from) & 0xC0 != 0x80 { break } }
+    from
+}
+/// Where the character at `at` ends.
+priv fn char_end(text: str, at: u64) -> u64 {
+    let to = at
+    while to < text.len() { to += 1; if to == text.len() || text.byte(to) & 0xC0 != 0x80 { break } }
+    to
+}
+
+/// Takes one byte. `history` has the oldest line first.
+fn ConsoleLine.feed(mut e: ConsoleLine, b: u8, history: Vec<str>) -> KeyEffect {
+    if e.in_escape { e.feed_escape(b, history); return .More }
+    if b >= 0x80 { e.feed_part(b); return .More }
+    e.partial = []
+    match b {
+        '\r' | '\n' => return .Line,
+        0x03 => return .Stop,
+        0x04 => if e.before == "" && e.after == "" { return .Leave } else { e.erase_after() },
+        0x7F | 0x08 => { e.before = e.before[0..char_start(e.before, e.before.len())].clone() },
+        // Ctrl+A, E, B, F, U, K, W, P and N, as in a shell.
+        0x01 => e.go_home(),
+        0x05 => e.go_end(),
+        0x02 => e.go_left(),
+        0x06 => e.go_right(),
+        0x15 => { e.before = "" },
+        0x0B => { e.after = "" },
+        0x17 => e.erase_word(),
+        0x10 => e.recall(history, true),
+        0x0E => e.recall(history, false),
+        0x1B => { e.in_escape = true; e.sequence = [] },
+        _ => if b >= 0x20 || b == '\t' { e.before.push(std.text.from_utf8_lossy([b])) },
+    }
+    .More
+}
+
+/// A character may come in several reads.
+priv fn ConsoleLine.feed_part(mut e: ConsoleLine, b: u8) {
+    if b >= 0xC0 { e.partial = [b] } else if !e.partial.is_empty() { e.partial.push(b) } else { return }
+    let lead = e.partial[0]
+    let need: u64 = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else { 2 }
+    if e.partial.len() < need { return }
+    let whole = std.text.from_utf8_lossy(e.partial)
+    e.partial = []
+    e.before.push(whole)
+}
+
+priv fn ConsoleLine.feed_escape(mut e: ConsoleLine, b: u8, history: Vec<str>) {
+    e.sequence.push(b)
+    let n = e.sequence.len()
+    if n == 1 && (b == '[' || b == 'O') { return }
+    if n > 1 && n < 32 && e.sequence[0] == '[' && (b < 0x40 || b > 0x7E) { return }
+    let key = std.text.from_utf8_lossy(e.sequence)
+    e.in_escape = false
+    e.sequence = []
+    match key {
+        "[A" | "OA" => e.recall(history, true),
+        "[B" | "OB" => e.recall(history, false),
+        "[C" | "OC" => e.go_right(),
+        "[D" | "OD" => e.go_left(),
+        "[H" | "OH" | "[1~" | "[7~" => e.go_home(),
+        "[F" | "OF" | "[4~" | "[8~" => e.go_end(),
+        "[3~" => e.erase_after(),
+        _ => {},
+    }
+}
+/// Nothing came after an escape: it was the Escape key, and the next key counts again.
+fn ConsoleLine.settle_escape(mut e: ConsoleLine) { if e.sequence.is_empty() { e.in_escape = false } }
+
+priv fn ConsoleLine.go_home(mut e: ConsoleLine) { e.after = e.text(); e.before = "" }
+priv fn ConsoleLine.go_end(mut e: ConsoleLine) { e.before = e.text(); e.after = "" }
+priv fn ConsoleLine.go_left(mut e: ConsoleLine) {
+    let at = char_start(e.before, e.before.len())
+    let moved: str = e.before[at..e.before.len()].clone()
+    e.after = "$moved${e.after}"
+    e.before = e.before[0..at].clone()
+}
+priv fn ConsoleLine.go_right(mut e: ConsoleLine) {
+    let at = char_end(e.after, 0)
+    let moved: str = e.after[0..at].clone()
+    e.before = "${e.before}$moved"
+    e.after = e.after[at..e.after.len()].clone()
+}
+priv fn ConsoleLine.erase_after(mut e: ConsoleLine) { e.after = e.after[char_end(e.after, 0)..e.after.len()].clone() }
+priv fn ConsoleLine.erase_word(mut e: ConsoleLine) {
+    let at = e.before.len()
+    while at > 0 && e.before.byte(at - 1) == ' ' { at -= 1 }
+    while at > 0 && e.before.byte(at - 1) != ' ' { at -= 1 }
+    e.before = e.before[0..at].clone()
+}
+priv fn ConsoleLine.recall(mut e: ConsoleLine, history: Vec<str>, older: bool) {
+    if older {
+        if e.back >= history.len() { return }
+        if e.back == 0 { e.draft = e.text() }
+        e.back += 1
+    } else {
+        if e.back == 0 { return }
+        e.back -= 1
+    }
+    let line: str = if e.back == 0 { e.draft.clone() } else { history[history.len() - e.back].clone() }
+    e.set(line)
+}
+
+priv const CONSOLE_PROMPT: str = "omb shell> "
+
+/// What has been typed or pasted moves no cursor.
+priv fn harmless(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() { if c < 0x20 || (c >= 0x7F && c <= 0x9F) { out.push(" ") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+/// The line on one row, around the cursor when it does not fit. `prompt` may have colours.
+fn ConsoleLine.draw(e: ConsoleLine, prompt: str, columns: u64) -> str {
+    let room = std.num.max(columns, CONSOLE_PROMPT.len() + 9) - CONSOLE_PROMPT.len() - 1
+    let (before, after) = (harmless(e.before), harmless(e.after))
+    let from = before.len()
+    let used: u64 = 0
+    while from > 0 {
+        let start = char_start(before, from)
+        let width = omb_xutf.width_str(before[start..from])
+        if used + width > room { break }
+        used += width
+        from = start
+    }
+    let to: u64 = 0
+    let behind: u64 = 0
+    while to < after.len() {
+        let end = char_end(after, to)
+        let width = omb_xutf.width_str(after[to..end])
+        if used + behind + width > room { break }
+        behind += width
+        to = end
+    }
+    let cursor: str = if behind > 0 { "\u{1b}[${behind}D" } else { "" }
+    "\r$prompt${before[from..before.len()]}${after[0..to]}\u{1b}[K$cursor"
+}
+/// All of the line, as it stays on the screen.
+priv fn ConsoleLine.finished(e: ConsoleLine, prompt: str) -> str { "\r$prompt${harmless(e.text())}\u{1b}[K\n" }
+
+priv const PROMPT_WAIT_NS: u64 = 100_000_000
+priv const LEAVE_HINT: str = "To leave, press Ctrl+C again or type .exit"
+
+/// Asks for a line. `None` when the user leaves. `unread` has what was typed already and keeps what comes after the line.
+fn read_console_line(mut unread: Vec<u8>, history: Vec<str>, prompt: str) -> Option<str> needs { ConsoleTerminal, omb_utils.chalk.Chalk } {
+    let line = ConsoleLine {}
+    // A Ctrl+C that comes just after its command has ended must not end the console.
+    let warned = false
+    ConsoleTerminal.write(line.draw(prompt, ConsoleTerminal.columns()))
+    loop {
+        let bytes = std.mem.replace(mut unread, Vec.new<u8>())
+        if bytes.is_empty() {
+            let .Some(more) = ConsoleTerminal.read(PROMPT_WAIT_NS) else { ConsoleTerminal.write("\n"); return .None }
+            if more.is_empty() { line.settle_escape(); continue }
+            bytes = more
+        }
+        for i in 0..bytes.len() {
+            match line.feed(bytes[i], history) {
+                .More => { warned = false },
+                .Line => {
+                    unread = bytes[i + 1..bytes.len()].to_vec()
+                    ConsoleTerminal.write(line.finished(prompt))
+                    return .Some(line.text())
+                },
+                .Leave => { ConsoleTerminal.write("\n"); return .None },
+                .Stop => {
+                    if line.text() == "" {
+                        ConsoleTerminal.write("\n")
+                        if warned { return .None }
+                        warned = true
+                        ConsoleTerminal.write("${omb_utils.chalk.paint([.Dim], LEAVE_HINT)}\n")
+                    } else { ConsoleTerminal.write(line.finished(prompt)) }
+                    line = ConsoleLine {}
+                },
+            }
+        }
+        ConsoleTerminal.write(line.draw(prompt, ConsoleTerminal.columns()))
+    }
+}
+
+// ---- commands -----------------------------------------------------------------------------------
+
+/// All commands of the console share one shell, which has this name.
+priv const CONSOLE_SHELL: str = "console"
+/// How long a key may wait while a command runs, and the console after it.
+priv const WATCH_NS: u64 = 30_000_000
+/// More than this is not typed ahead.
+priv const MOST_TYPED_AHEAD: u64 = 65_536
+
+/// The keys that came while a command ran.
+struct ConsoleKeys { typed: Vec<u8> = [], stopped: bool = false }
+/// Ctrl+C stops the command, and what was typed before it is gone. The rest is for the next prompt.
+priv fn watch_console_keys(stop: std.tasks.CancelSource, done: std.sync.WaitFlag) -> ConsoleKeys needs { ConsoleTerminal } {
+    let out = ConsoleKeys {}
+    while !done.is_set() {
+        let .Some(bytes) = ConsoleTerminal.read(WATCH_NS) else { break }
+        for i in 0..bytes.len() {
+            if bytes[i] == 0x03 {
+                out.typed = []
+                out.stopped = true
+                stop.cancel()
+            } else if out.typed.len() < MOST_TYPED_AHEAD { out.typed.push(bytes[i]) }
+        }
+    }
+    out
+}
+
+/// Shows a piece of the output, and notes whether its last line is still open.
+priv fn show_console_piece(piece: str, open: std.sync.Atomic<u32>) needs { ConsoleTerminal } {
+    if piece == "" { return }
+    ConsoleTerminal.write(piece)
+    open.store(if piece.ends_with("\n") { 0 } else { 1 }, .Release)
+}
+
+priv fn run_console_command(command: str, timeout_ms: Option<i64>, cwd: str, settings: omb_ca_settings.Scope) -> ConsoleKeys needs { omb_ca_exec.BashHost, ConsoleTerminal, omb_utils.chalk.Chalk } {
+    let open = std.sync.Atomic.new<u32>(0)
+    let stop = std.tasks.CancelSource.new()
+    let done = std.sync.WaitFlag.new()
+    // The user reads the output, not a model, so it is not shortened.
+    let run = omb_ca_exec.BashExecution { command: command.clone(), cwd: cwd.clone(), timeout_ms, session_id: CONSOLE_SHELL.clone(), shortens: false, settings }
+    let (ended, keys): (Result<omb_ca_exec.BashResult, omb_agent.ToolError>, ConsoleKeys) = scope {
+        let watcher = fork { watch_console_keys(stop, done) }
+        wake_pool()
+        let ended = try omb_ca_exec.execute_bash_tapped(run, omb_utils.Signal.of(stop.token()), false, { piece => show_console_piece(piece, open) }, { _ => () })
+        done.notify_all()
+        (move ended, watcher.join_ok())
+    }
+    stop.close()
+    if open.load(.Acquire) != 0 { ConsoleTerminal.write("\n") }
+    match ended {
+        .Err(e) => ConsoleTerminal.warn(omb_utils.chalk.paint([.Red], "Error: ${omb_utils.sanitize_text(e.message)}")),
+        .Ok(r) => {
+            if r.output_incomplete { console_warns("Some of its output is lost.") }
+            if r.timed_out { console_warns("Command timed out.") } else if r.cancelled { console_warns("Command cancelled.") } else if r.exit_code is .Some(code) && code != 0 { console_warns("Exit code: $code") }
+        },
+    }
+    keys
+}
+priv fn console_warns(text: str) needs { ConsoleTerminal, omb_utils.chalk.Chalk } { ConsoleTerminal.warn(omb_utils.chalk.paint([.Yellow], text)) }
+
+priv fn bold(text: str) -> str needs { omb_utils.chalk.Chalk } { omb_utils.chalk.paint([.Bold], text) }
+priv fn console_help() -> str needs { omb_utils.chalk.Chalk } {
+    "${bold("Shell Console Commands")}\n\n${bold("Special Commands:")}\n  .help           Show this help\n  .exit, exit     Exit the console\n  Ctrl+C          Stop the running command\n\n${bold("Options:")}\n  --cwd, -C <path>     Set working directory for commands\n  --timeout, -t <ms>   Timeout per command in milliseconds\n  --no-snapshot        Skip sourcing snapshot from user shell\n\n${bold("Notes:")}\n  Runs in a persistent bash session: the one that bash.engine names.\n  Variables and functions defined in one command persist for the next.\n  Each command starts in the same directory and gets no input.\n\n"
+}
+
+/// Why commands run without the `.envrc` of the project. The console does not ask, because the question has to show all of the file.
+priv fn envrc_left_out(settings: omb_ca_settings.Scope, cwd: str) -> Option<str> needs { omb_ca_exec.BashHost } {
+    let found = omb_ca_exec.unallowed_envrc(settings, cwd, omb_utils.Signal.never().within(5_000))?
+    let path = omb_ca_contract_api.display_line(found.path)
+    .Some(if found.refusal is .Some(why) { "Commands run without $path: $why. To be told no more, set bash.direnv to off." }
+        else { "Commands run without $path, because you have not allowed omb to load it. Run omb in this directory to be asked, or set bash.direnv to off." })
+}
+
+/// Runs what the user types until he leaves.
+fn run_console(line: ShellLine, cwd: str, settings: omb_ca_settings.Scope) -> u8 needs { omb_ca_exec.BashHost, ConsoleTerminal, omb_utils.chalk.Chalk } {
+    ConsoleTerminal.write("${omb_utils.chalk.paint([.Dim], "Type .help for commands.")}\n")
+    if envrc_left_out(settings, cwd) is .Some(why) { console_warns(why) }
+    let prompt = omb_utils.chalk.paint([.Cyan], CONSOLE_PROMPT)
+    let history: Vec<str> = []
+    let unread: Vec<u8> = []
+    while read_console_line(mut unread, history, prompt) is .Some(typed) {
+        let command = omb_utils.js.trim(typed).to_owned()
+        if command == "" { continue }
+        if history.is_empty() || history[history.len() - 1] != command { history.push(command.clone()) }
+        if command is ".exit" | "exit" | "quit" { break }
+        if command == ".help" { ConsoleTerminal.write(console_help()); continue }
+        let keys = run_console_command(command, line.timeout_ms, cwd, settings)
+        if keys.stopped { unread = [] }
+        for b in keys.typed { unread.push(b) }
+    }
+    omb_ca_exec.release_shell_sessions(CONSOLE_SHELL)
+    0
+}
+
+// ---- the program --------------------------------------------------------------------------------
+
+/// The functions and aliases of the user, or none with `--no-snapshot`.
+layer omb_ca_exec.ShellSnapshots.Wanted(on: bool): omb_ca_exec.ShellSnapshots needs { omb_ca_exec.ShellSnapshots } {
+    fn get(shell: str, env: std.OrderedMap<str, str>, timeout_ms: u64) -> Option<str> { if on { omb_ca_exec.ShellSnapshots.get(shell, env, timeout_ms) } else { .None } }
+}
+
+bundle ConsoleGround = {
+    OnGround, omb_utils.chalk.Chalk, omb_shell_sys.Procs, omb_shell_base.Bells, omb_utils.WorkerHost, omb_agent.ToolSlots, omb_ca_contract_data.OutputHost, omb_ca_exec.SessionShells, omb_ca_exec.Consoles, omb_ca_exec.Services, ConsoleTerminal,
+}
+bundle ConsoleTools = { ConsoleGround, omb_ca_exec.ShellSnapshots, omb_ca_exec.ProjectEnvs, omb_ca_exec.GitReviewer }
+
+fn run_shell_console(line: ShellLine, cwd: str, settings: omb_ca_settings.Scope) -> u8 needs { OnGround, omb_utils.chalk.Chalk } {
+    provide {
+        omb_shell_sys.Procs.Live, omb_shell_base.Bells.Live, omb_utils.WorkerHost.Cli, omb_agent.ToolSlots.Of(omb_agent.default_tool_slots()), omb_ca_contract_data.OutputHost.Unsaved, omb_ca_exec.SessionShells.Live,
+        omb_ca_exec.Consoles.None, omb_ca_exec.Services.None, ConsoleTerminal.Keyboard,
+    } { with_console_tools(line, cwd, settings) }
+}
+fn with_console_tools(line: ShellLine, cwd: str, settings: omb_ca_settings.Scope) -> u8 needs { ConsoleGround } {
+    provide { omb_ca_exec.ShellSnapshots.Live, omb_ca_exec.ProjectEnvs.Direnv, omb_ca_exec.GitReviewer.Live } { provide { omb_ca_exec.ShellSnapshots.Wanted(line.snapshot) } { with_console_engine(line, cwd, settings) } }
+}
+/// The same engines as for a session: see [[with_engine]].
+fn with_console_engine(line: ShellLine, cwd: str, settings: omb_ca_settings.Scope) -> u8 needs { ConsoleTools } {
+    let scratch = omb_utils.tmp_dir()
+    let shell = omb_ca_builder.session_shell(settings)
+    let hall: Option<omb_shell_host.Hall> = match omb_ca_exec.shell_for_session(settings) {
+        .Bash => .None,
+        .Embedded => .Some(omb_shell_host.Hall.new(shell_facts(scratch))),
+        .EmbeddedProcess => .Some(far_hall(scratch)),
+    }
+    let code = scope {
+        let keeper = fork { omb_shell_host.keep_shells(hall) }
+        wake_pool()
+        let own: Option<omb_shell_host.Hall> = if hall is .Some(h) { .Some(h.share()) } else { .None }
+        let code = provide { omb_ca_contract_api.ShellEngine.Chosen(shell, scratch, move own) } { with_console_keys(line, cwd, settings) }
+        if hall is .Some(h) { h.end() }
+        keeper.join_ok()
+        code
+    }
+    if move hall is .Some(h) { h.release() }
+    code
+}
+
+/// Takes the terminal for as long as the console runs. Ctrl+C is a key here, so that it can never end omb in the place of a command.
+priv fn with_console_keys(line: ShellLine, cwd: str, settings: omb_ca_settings.Scope) -> u8 needs { ConsoleTools, omb_ca_contract_api.ShellEngine } {
+    let saved = try omb_shell_sys.TermiosGuard.save(0)
+    match move saved {
+        .Err(_) => {
+            complain("Error: omb cannot read the settings of this terminal.")
+            1
+        },
+        .Ok(guard) => {
+            let modes = guard.saved_modes()
+            modes.set(.Echo, false)
+            modes.set(.Icanon, false)
+            modes.set(.Isig, false)
+            modes.min = 1
+            modes.time = 0
+            if (try omb_shell_sys.set_tty_attrs(0, modes, .Now)) is .Err(_) {
+                guard.restore_and_close()
+                complain("Error: omb cannot change the settings of this terminal.")
+                return 1
+            }
+            let code = omb_utils.postmortem.with_cleanup("shell-terminal", omb_utils.postmortem.CleanupOptions {}, { _ =>
+                let _ = try guard.restore()
+                .Ok(())
+            }, { => run_console(line, cwd, settings) })
+            guard.restore_and_close()
+            code
+        },
+    }
+}
