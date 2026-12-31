@@ -4,7 +4,7 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 
 - Upstream: `can1357/oh-my-pi` at `6259f67` (19.8.11), checked out at `~/.cache/omb/oh-my-pi`. The pin moves only on purpose.
 - Bun for oracles and fixtures: 1.5.0 (SQLite 3.54.1, Unicode 18.0, but its `RegExp` still uses Unicode 17.0 properties). Each package's `PARITY.md` names the Bun version its fixtures were recorded with. After a Bun upgrade, regenerate them and explain every difference.
-- Compiler: Blood 0.0.25, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
+- Compiler: Blood 0.0.28, `~/.cache/omb/blood`. Its source and libraries: `~/.cache/omb/blood-src`.
   On the shared host both are links into `~/.cache/omb/current`, itself a link to the directory of one version. `ln -sfn blood-0.0.19 ~/.cache/omb/current` goes back to 0.0.19, and only commits from before the switch compile with that. `chmod g+w` on `~/.cache/blood` and on `bin-id`, `k2-std`, `objs`, `pkgs` and `toolchain` in it gives the permissions of before; 0.0.19 needs neither.
   There `blood` is a small script that sets `BLOOD_CACHE_MAX_GB=0` and starts `blood.real`: without that Blood deletes from a cache of more than 10 GB during every build and test. A compiler from elsewhere needs the variable. It also refuses `cache prune` on a cache that holds stores (`v1/ws`), because Blood would delete those of all projects: use `scripts/prune-cache`.
 
@@ -64,7 +64,17 @@ omb is oh-my-pi (omp) rewritten in Blood, functionally the same as omp.
 - Object keys keep insertion order: use `std.OrderedMap` when order can be observed.
 - File, network, clock, process and random access goes through `std.sys` services, so tests can replace it.
 
-## Blood 0.0.25 gaps
+## Rules that Blood 0.0.28 checks
+
+- A package that uses `omb_x`, or a method that `omb_x` adds to another type, lists `Dep { name: "omb_x" }` itself, also when it gets it through another package. What only tests use goes into `test_deps`.
+- A generic value that is changed in place needs the bound `std.Storable`. With several bounds write `Trait.method<T>()`, not `T.method()`.
+- A function that is neither `main` nor a test and provides a layer with C code behind it (`extern service`) names that service in its own `needs`. The error names the layer, not the C service: look at what the layer needs.
+- A grant in `scripts/grants` names its `source`.
+- `scripts/pkg check <p> --all-errors` stops at the package that fails first and at the first error in a definition. `blood check --all-errors` in a copy of the whole workspace shows more at once.
+
+## Blood gaps
+
+Found with 0.0.25 or earlier. The workarounds pass on 0.0.28; which of them it no longer needs has not been looked at.
 
 - `check` can pass on code that `test` or `build` then refuses. Run the tests before calling anything done.
 - Generic code cannot keep a value that a trait method borrowed (`moved_read_param`). Write one function per concrete type and share the logic that holds no views.

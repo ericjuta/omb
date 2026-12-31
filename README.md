@@ -68,10 +68,10 @@ omb tracks omp 19.8.11. Linux x86_64 is the reference platform. [macOS arm64](do
 
 ## Build and test
 
-Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) exactly. Other versions can reject the same source.
+Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) exactly. Other versions can reject the same source.
 
-- Linux x86_64 with glibc: install Git and Clang 16 or later. At runtime you need OpenSSL 3 and libsecret. Download `blood-0.0.25-linux-x86_64.tar.gz`.
-- macOS arm64: install the Xcode Command Line Tools with `xcode-select --install`. Run `brew install openssl@3`. Download `blood-0.0.25-macos-arm64.tar.gz`. The [Mac guide](docs/macos.md) has the full commands and known limits.
+- Linux x86_64 with glibc: install Git and Clang 16 or later. At runtime you need OpenSSL 3 and libsecret. Download `blood-0.0.28-linux-x86_64.tar.gz`.
+- macOS arm64: install the Xcode Command Line Tools with `xcode-select --install`. Run `brew install openssl@3`. Download `blood-0.0.28-macos-arm64.tar.gz`. The [Mac guide](docs/macos.md) has the full commands and known limits.
 
 Check the archive against `SHA256SUMS.txt` in the release. Unpack it into `~/.cache/omb` with `blood` directly in that directory. From the root of the repository, run:
 

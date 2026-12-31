@@ -8,7 +8,7 @@ Keys come from the command line, `models.yml`, the environment, or the logins th
 
 ## Build
 
-Follow the [build instructions](../../README.md#build-and-test) for Linux x86_64 or the [experimental macOS arm64 guide](../../docs/macos.md). With Blood 0.0.25 on `PATH`, run this at the root of the repository:
+Follow the [build instructions](../../README.md#build-and-test) for Linux x86_64 or the [experimental macOS arm64 guide](../../docs/macos.md). With Blood 0.0.28 on `PATH`, run this at the root of the repository:
 
 ```sh
 export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0

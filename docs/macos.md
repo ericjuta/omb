@@ -23,15 +23,15 @@ Install OpenSSL 3:
 brew install openssl@3
 ```
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Keep the compiler and its libraries together. This checks the download against the Mac entry in the release's `SHA256SUMS.txt` before unpacking it.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Keep the compiler and its libraries together. This checks the download against the Mac entry in the release's `SHA256SUMS.txt` before unpacking it.
 
 ```sh
 (
   set -e
   mkdir -p "$HOME/.cache/omb"
   cd "$HOME/.cache/omb"
-  archive=blood-0.0.25-macos-arm64.tar.gz
-  curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive"
+  archive=blood-0.0.28-macos-arm64.tar.gz
+  curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive"
   printf '%s  %s\n' d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 "$archive" | shasum -a 256 -c -
   tar -xzf "$archive"
 )
