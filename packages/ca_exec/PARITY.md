@@ -168,9 +168,14 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 
 - Upstream's shell has `git` built in. Here a read-only function stands in its place, which asks the engine and waits. A function `git` of the user's own is not used while the setting is on.
 - **Nobody is asked because of it**, in no approval mode: git is judged where it runs, and what may not run is refused with the reason, as in upstream.
-- `command git` is judged like `git`, also when a variable holds one of the words. omb's own shell, the default, judges `builtin command git` and `env git` too. With `bash.engine: bash` a second function takes the place of `command` while a command has that word. `env git` and `builtin command git` cannot be judged there, so a call in which one of them would throw work away does not run at all, and the model reads how to write it.
+- `command git` is judged like `git`, also when a variable holds one of the words. omb's own shell judges `builtin command git` too, and `env git` when it runs in a process of its own, which is the default. With `bash.engine: bash` a second function takes the place of `command`, also for a function or an alias that an earlier command made.
+- Where `env git` or `builtin command git` cannot be judged, a call in which one of them would throw work away does not run at all, and the model reads how to write it. For `env git` that is so with `bash.engine: bash`, with `bash.engine: embedded`, in a service and on a terminal; for `builtin command git` only with `bash.engine: bash`.
 - Only what stands where a command stands counts. The text of a heredoc, a comment or an argument is no command.
-- With `bash.engine: bash` an alias or function of the user's own that says `command git` is not noticed unless the call has the word too. Git by its path, behind `exec`, or started by another program or script is not judged; upstream does not judge it either.
+- **omp judges more of the git that other commands start.** Its shell runs `timeout`, `nohup`, `setsid`, `env`, `xargs`, `find -exec`, `bash -c` and `sh -c` itself, so git behind them is judged. In omb:
+  - `timeout 60 git …`, `bash -c 'git …'`, `sh -c 'git …'` and shell scripts are not judged with any engine.
+  - `nohup git …` and `setsid git …` are judged in omb's own shell, but not with `bash.engine: bash`, in a service or on a terminal.
+  - `xargs git …` and `find … -exec git …` are judged only in omb's own shell with a process of its own, and only while they are not in the background. `env git … &` in the background is not judged there either.
+- Git by its path or behind `exec` is not judged, as in upstream.
 - Text that is typed into a running program (`proc://`) is refused when one of its commands is git that the guard would judge. The model reads that it can run it with the tool `bash`. Everything else is typed, also when it has a `$`, a backslash or control keys.
 - Git that is still running in the background after its shell command has ended is refused.
 

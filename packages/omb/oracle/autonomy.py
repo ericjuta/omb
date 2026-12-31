@@ -34,9 +34,14 @@ CALLS = [
     ("bash", {"command": "true && command -p git reset --hard"}, "discards the working tree/index wholesale", ""),
     ("bash", {"command": "env A=b git stash"}, "bash.gitGuard|git stash is blocked", ""),
     ("bash", {"command": "builtin command git stash"}, "bash.gitGuard|git stash is blocked", ""),
+    # A function that an earlier command made.
+    ("bash", {"command": "gs() { command git stash; }; echo made"}, "made", ""),
+    ("bash", {"command": "gs"}, "git stash is blocked", ""),
+    ("bash", {"command": "env git stash", "name": "envy"}, "cannot judge git that `env` starts", ""),
+    ("bash", {"command": "env git stash", "pty": True}, "cannot judge git that `env` starts", ""),
     ("bash", {"command": "bash --norc -i", "name": "term", "ready": {"log": "[$#]"}}, "term", "requires approval"),
     ("write", {"path": "proc://term", "content": "echo \"command $((40 + 2))\" `echo git`\n"}, "", "blocked"),
-    ("write", {"path": "proc://term", "content": "git stash\n"}, "with the tool `bash`", ""),
+    ("write", {"path": "proc://term", "content": "git stash\n"}, "with the tool `bash`", 'Tool "bash" is blocked'),
     ("bash", {"command": "sleep 1; cat work.txt; git stash list; echo end"}, "mine\nend", ""),
 ]
 
