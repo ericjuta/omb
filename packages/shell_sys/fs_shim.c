@@ -22,20 +22,80 @@ typedef uint8_t open_error;
 typedef int32_t open_error;
 #endif
 
+// What interrupts the open of a FIFO in its thread. Nothing else uses it, and a program that is started has its default again.
+#if defined(__APPLE__)
+#define INTERRUPT SIGEMT
+#else
+#define INTERRUPT (SIGRTMIN + 7)
+#endif
+
+static void interrupted(int signal) { (void)signal; }
+
+static void catch_interrupt(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    // Without SA_RESTART, so that the open fails.
+    act.sa_handler = interrupted;
+    sigemptyset(&act.sa_mask);
+    sigaction(INTERRUPT, &act, NULL);
+}
+
+static pthread_once_t interrupt_once = PTHREAD_ONCE_INIT;
+
+static void let_interrupt_in(void) {
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, INTERRUPT);
+    pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+}
+
+// An interrupt that comes before the open waits is lost, so it is sent again: often at first, then each millisecond.
+static void interrupt_pause(int tries) {
+    struct timespec pause = {0, tries < 20 ? 50000 : 1000000};
+    nanosleep(&pause, NULL);
+}
+
+enum { INTERRUPT_TRIES = 2000 };
+
 // An open under way in a thread of its own. Its result goes over a socket: the descriptor beside an
 // empty error, so that the kernel closes it when nobody takes it.
 struct opening {
+    struct opening *next; // in `openings`, which holds those whose open has not ended
+    pthread_t thread;
+    int asker; // the other end of `sock`
+    int given_up;
     int sock;
     int flags;
     mode_t mode;
     char path[];
 };
 
+static pthread_mutex_t openings_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct opening *openings;
+
+static int is_given_up(struct opening *o) {
+    pthread_mutex_lock(&openings_lock);
+    int given_up = o->given_up;
+    pthread_mutex_unlock(&openings_lock);
+    return given_up;
+}
+
 static void *open_main(void *arg) {
     struct opening *o = arg;
     int fd;
-    do { fd = open(o->path, o->flags | O_CLOEXEC, o->mode); } while (fd < 0 && errno == EINTR);
+    let_interrupt_in();
+    do { fd = open(o->path, o->flags | O_CLOEXEC, o->mode); } while (fd < 0 && errno == EINTR && !is_given_up(o));
     open_error error = fd < 0 ? errno : 0;
+    pthread_mutex_lock(&openings_lock);
+    if (o->given_up && fd >= 0) {
+        close(fd);
+        fd = -1;
+        error = ECANCELED;
+    }
+    struct opening **at = &openings;
+    while (*at != o) at = &(*at)->next;
+    *at = o->next;
+    pthread_mutex_unlock(&openings_lock);
     struct iovec iov = {&error, sizeof error};
     union {
         char room[CMSG_SPACE(sizeof(int))];
@@ -96,8 +156,16 @@ int64_t omb_shell_sys_open_start(const uint8_t *path, size_t len, int32_t flags,
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-    pthread_t thread;
-    int failed = pthread_create(&thread, &attr, open_main, o);
+    pthread_once(&interrupt_once, catch_interrupt);
+    o->asker = ends[0];
+    o->given_up = 0;
+    pthread_mutex_lock(&openings_lock);
+    int failed = pthread_create(&o->thread, &attr, open_main, o);
+    if (!failed) {
+        o->next = openings;
+        openings = o;
+    }
+    pthread_mutex_unlock(&openings_lock);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     pthread_attr_destroy(&attr);
     if (failed) {
@@ -107,6 +175,22 @@ int64_t omb_shell_sys_open_start(const uint8_t *path, size_t len, int32_t flags,
         return -failed;
     }
     return ends[0];
+}
+
+// Interrupts the open of `sock` if it still waits, and returns when it has ended.
+void omb_shell_sys_open_stop(int32_t sock) {
+    for (int tries = 0; tries < INTERRUPT_TRIES; tries++) {
+        pthread_mutex_lock(&openings_lock);
+        struct opening *o = openings;
+        while (o != NULL && o->asker != sock) o = o->next;
+        if (o != NULL) {
+            o->given_up = 1;
+            pthread_kill(o->thread, INTERRUPT);
+        }
+        pthread_mutex_unlock(&openings_lock);
+        if (o == NULL) return;
+        interrupt_pause(tries);
+    }
 }
 
 // The opened descriptor, `-EAGAIN` while the open waits, or the error it failed with.

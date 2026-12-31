@@ -593,13 +593,50 @@ int64_t omb_vfs_copy(int32_t from, int32_t to) {
     }
 }
 
+// What interrupts the open of a FIFO in its thread. Nothing else uses it, and a program that is started has its default again.
+#if defined(__APPLE__)
+#define INTERRUPT SIGEMT
+#else
+#define INTERRUPT (SIGRTMIN + 7)
+#endif
+
+static void interrupted(int signal) { (void)signal; }
+
+static void catch_interrupt(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    // Without SA_RESTART, so that the open fails.
+    act.sa_handler = interrupted;
+    sigemptyset(&act.sa_mask);
+    sigaction(INTERRUPT, &act, NULL);
+}
+
+static pthread_once_t interrupt_once = PTHREAD_ONCE_INIT;
+
+static void let_interrupt_in(void) {
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, INTERRUPT);
+    pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+}
+
+// An interrupt that comes before the open waits is lost, so it is sent again: often at first, then each millisecond.
+static void interrupt_pause(int tries) {
+    struct timespec pause = {0, tries < 20 ? 50000 : 1000000};
+    nanosleep(&pause, NULL);
+}
+
+enum { INTERRUPT_TRIES = 2000 };
+
 // An `open` running on a detached helper thread, so its caller can stop waiting for a FIFO's
-// other end. The caller and the helper each hold the record; the last one frees it. A result
+// other end. A caller that gives up interrupts it. The caller and the helper each hold the record; the last one frees it. A result
 // nobody takes is closed.
 struct opening {
     pthread_mutex_t lock;
     int holders;
     int done;
+    int given_up;
+    pthread_t thread; // there while `done` is not set
     int result; // descriptor, or -errno
     int flags;
     mode_t mode;
@@ -621,16 +658,20 @@ int64_t omb_vfs_open_apart(const char *, size_t, int32_t, uint32_t, int32_t);
 
 static void *opening_run(void *arg) {
     struct opening *o = arg;
-    int result;
+    int result, given_up;
+    let_interrupt_in();
     do {
         if (o->console >= 0) {
             result = (int)omb_vfs_open_apart(o->path, strlen(o->path), o->flags, o->mode, o->console);
         } else {
             result = (int)answer(open(o->path, o->flags | O_CLOEXEC, o->mode));
         }
-    } while (result == -EINTR);
+        pthread_mutex_lock(&o->lock);
+        given_up = o->given_up;
+        pthread_mutex_unlock(&o->lock);
+    } while (result == -EINTR && !given_up);
     pthread_mutex_lock(&o->lock);
-    if (o->holders == 1 && result >= 0) {
+    if (o->given_up && result >= 0) {
         // The caller gave up: this end closes before anything else can meet it.
         close(result);
         result = -ECANCELED;
@@ -648,6 +689,7 @@ static int64_t start_open(const char *path, size_t len, int32_t flags, uint32_t 
     pthread_mutex_init(&o->lock, NULL);
     o->holders = 2;
     o->done = 0;
+    o->given_up = 0;
     o->result = -ECANCELED;
     o->flags = flags;
     o->mode = (mode_t)mode;
@@ -663,8 +705,8 @@ static int64_t start_open(const char *path, size_t len, int32_t flags, uint32_t 
     sigset_t all, old;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-    pthread_t thread;
-    int code = pthread_create(&thread, &attr, opening_run, o);
+    pthread_once(&interrupt_once, catch_interrupt);
+    int code = pthread_create(&o->thread, &attr, opening_run, o);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     pthread_attr_destroy(&attr);
     if (code) {
@@ -692,7 +734,23 @@ int64_t omb_vfs_open_ended(int64_t handle, int32_t *result) {
     return done;
 }
 
-void omb_vfs_open_end(int64_t handle) { opening_release((struct opening *)(intptr_t)handle); }
+// An open that still waits is interrupted first. So this process no longer counts as an end of the FIFO, and others that
+// wait there notice nothing.
+void omb_vfs_open_end(int64_t handle) {
+    struct opening *o = (struct opening *)(intptr_t)handle;
+    for (int tries = 0; tries < INTERRUPT_TRIES; tries++) {
+        pthread_mutex_lock(&o->lock);
+        int done = o->done;
+        if (!done) {
+            o->given_up = 1;
+            pthread_kill(o->thread, INTERRUPT);
+        }
+        pthread_mutex_unlock(&o->lock);
+        if (done) break;
+        interrupt_pause(tries);
+    }
+    opening_release(o);
+}
 
 // What belongs to this process below /proc. A shell inside of it stands for a process of its own,
 // so its scripts must not get the descriptors, variables or memory of the program around it.
