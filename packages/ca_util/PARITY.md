@@ -73,7 +73,8 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - Screens of a stream or recording that are wider or higher than 65,535 are refused. An invalid last line of a recording is ignored when no line break follows it.
 - `StreamRedactor.new` gets the patterns of credentials and the secrets from the package that knows them.
 - A secret is also hidden when it stands on several rows, behind frames and line numbers too, when its beginning has scrolled away, and when the address of a link has it. Upstream looks at each row alone. A piece from the middle of a secret counts from 8 bytes on. The first five characters of a known secret that is being typed can be in a frame, as upstream.
-- Rows of a stream or recording lose links and colours that have control characters in them, and `Playback` reduces the rows of a file the same way: a recording from somebody else gives no other orders to the terminal.
+- A row of a stream or recording has only text, tabs, styles (`ESC [`, digits, `;` and `:`, `m`) and links to `http:`, `https:` and `mailto:`, also where it stood inside of another escape. `Playback` reduces the rows of a file the same way: a recording from somebody else gives no other orders to the terminal. Upstream lets the text of `OSC 66`, private sequences that end in `m` and links with any address through.
+- The newest recording is only taken from a directory of the user's own.
 - A recording can be read by its user only, never replaces a file, and its directory must be the user's own (`own_recordings_dir`). Its title is rid of secrets too. Upstream writes it with the usual rights into a directory that anybody can have made.
 - `StreamPublisher`, `SessionRecorder` and `Playback` have no timers: they say when they are due.
 - A frame to the stream server that is not taken within 10 seconds is dropped.
