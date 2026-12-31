@@ -37,9 +37,11 @@ In the interactive mode tools run without a question, as in omp. `--approval-mod
 
 `packages/ca_cli/PARITY.md` and `packages/ca_tui/PARITY.md` have the details.
 
-## Search locally
+## Search and count locally
 
 `omb grep -g '*.blood' -C 1 'fn run_' packages/ca_cli` searches files and shows one line of context. Use `-f` for file names or `-c` for counts per file.
+
+`omb toks README.md` compares token counts by encoding. `omb toks --json "hello world"` counts literal text unless it names a file. Estimates are marked separately. Neither command needs a login or starts a session.
 
 ## Status
 
