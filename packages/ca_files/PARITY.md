@@ -56,6 +56,7 @@ Terminal rendering belongs to the terminal interface.
 - `read` stops after 256 GiB of one file.
 - A summary is made again on every read; upstream keeps some in memory. The answer is the same.
 - The arguments are checked again when a tool runs, and wrong kinds are refused in words.
+- For both `conflict://N` and `conflict://*`, the disk writer checks the original text before replacing the file. If it detects an intervening edit or deletion, it rejects the resolution and keeps that file’s conflict numbers for retry.
 - A conflict in a file that is not UTF-8 text is not resolved. Upstream writes such a file with its bytes damaged.
 - `glob` does not follow links below `skill://`; `grep` does.
 - Several replacements in one request of Cursor's server are carried out. Upstream sends them to a tool whose schema has only one replacement, which refuses them; its own test has a tool that takes anything.
