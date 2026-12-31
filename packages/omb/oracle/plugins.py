@@ -56,11 +56,13 @@ def plain(raw):
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw.decode(errors="replace")).replace("\r", "")
 
 
-def write(path, text, mode=0o644):
+def write(path, text, mode=None):
+    """A file that is there keeps its mode, unless one is given: an approval of omb is for the modes of the files too."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
-    os.chmod(path, mode)
+    if mode is not None:
+        os.chmod(path, mode)
 
 
 def at_terminal(command, cwd, env, answer=None, early=None, seconds=90):
