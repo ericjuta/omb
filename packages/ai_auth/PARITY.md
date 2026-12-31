@@ -77,6 +77,7 @@ Usage reports and saved resets:
 - Secrets in a quoted error of Copilot and Muse Code are `<redacted>`.
 - A Copilot plan, user or model that is no text is left out of a limit's scope.
 - `usage/claude_reset.blood` ports `claude-reset.ts`: the `cedar_ember` grants and the `juniper_tide` session reset of `GET /api/oauth/usage`, organization resolution, and the spend at `POST /api/organizations/{org}/reset_rate_limits`. A usage report whose programs are unevaluated (`null`) probes for them, and a failed probe keeps the inventory the previous report carried. `list_resets("anthropic")` probes the session's account first, shares one pass among callers with the same active account, and the pass goes on when a caller leaves. After a spend only the block scopes the reset restored are lifted; a live Fable/Mythos wall the reset did not clear is kept as its own `tier:` block. Unlike upstream, a usage request is sent once: the usage service's own backoff and hold decide when to ask again.
+- `ResetCreditTarget.request_id` is the id under which a provider is asked to use a saved reset. A caller that writes it down can ask again after a lost answer, also from another process, without using a second one. omp keeps the id in memory only.
 
 ## Missing
 
