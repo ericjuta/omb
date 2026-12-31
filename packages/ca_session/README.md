@@ -23,6 +23,7 @@ line.release()
 | `todo_reminder.blood` | open tasks: the reminder when the agent stops, the word during long work, and changes of the user |
 | `loop_guard.blood` | what a model hears that makes the same calls turn after turn |
 | `reminder.blood` | the date and the directory in front of the user's first message |
+| `picture_limits.blood` | how many pictures a provider takes in one request: the oldest give way, always the same ones |
 | `head.blood` | the entry that keeps the prompt and the tools as they were sent |
 | `compaction.blood` | what happens when the conversation gets too large: one method after the other, until one works |
 | `compaction_methods.blood` | `compaction.methodOrder`: which methods can be used now, and what `/compact` and `/handoff` ask for |
