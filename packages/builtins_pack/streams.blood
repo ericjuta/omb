@@ -1,0 +1,388 @@
+/// Compressed and plain bytes on their way through: the same for a file and for the shell's streams, and never more than a few
+/// pieces in memory.
+namespace omb_builtins_pack
+
+/// What running these utilities needs.
+pub bundle PackNeeds = { omb_builtins_host.Running, omb_shell_sys.Sys, omb_shell_sys.Procs, omb_vfs.Host, std.sys.Fs, std.os.Libc }
+
+/// How much one read asks for.
+const READ_SIZE: u64 = 65_536
+/// Decoded bytes one step of a decoder gives at most, so that no input grows in memory.
+const STEP: u64 = 262_144
+/// Plain bytes that are compressed at once by one thread.
+const PART: u64 = 1_048_576
+/// The largest window a zstd frame may ask for, as in `zstd` without `--long`.
+const ZSTD_WINDOW: u64 = 134_217_728
+/// The window that `zstd -3` takes for large files.
+const ZSTD_WINDOW_LOG: u64 = 21
+
+/// Where the bytes go.
+enum Sink {
+    Stdout { writer: omb_builtins_host.StreamWriter },
+    File { file: omb_vfs.File },
+    /// `-t` and `-l`.
+    Nowhere,
+}
+
+fn Sink.release(move s: Sink) needs { omb_vfs.Vfs } {
+    match move s {
+        .Stdout { writer } => writer.release(),
+        .File { file } => file.release(),
+        .Nowhere => {},
+    }
+}
+
+fn Sink.into_file(move s: Sink) -> Option<omb_vfs.File> needs { omb_vfs.Vfs } {
+    match move s {
+        .File { file } => .Some(move file),
+        .Stdout { writer } => {
+            writer.release()
+            .None
+        },
+        .Nowhere => .None,
+    }
+}
+
+/// Why a stream was not handled to its end.
+enum Stop {
+    Read { e: omb_vfs.VfsError },
+    Write { e: omb_vfs.VfsError },
+    /// It does not start as one of its kind.
+    Foreign,
+    /// Too short to tell of what kind it is.
+    Short,
+    Early,
+    Checksum,
+    Broken,
+    /// A zstd frame asks for more memory than `ZSTD_WINDOW`.
+    Window,
+    /// `text` is about a kind of gzip that nobody has.
+    Method { text: str },
+    /// The file is not as long as it was when it was opened.
+    Changed,
+}
+
+fn Sink.put(s: Sink, bytes: [u8]) needs { omb_vfs.Vfs } fails { Stop } {
+    if bytes.is_empty() { return }
+    let done: Result<(), omb_vfs.VfsError> = match s {
+        .Stdout { writer } => try writer.write_now(bytes),
+        .File { file } => try file.write_all(bytes),
+        .Nowhere => .Ok(()),
+    }
+    if done is .Err(e) { fail .Write { e } }
+}
+
+/// An input whose first bytes were looked at.
+struct Source {
+    input: omb_builtins_host.Input,
+    raw: std.bytes.Bytes,
+    ended: bool = false,
+    /// All bytes that were read.
+    taken: u64 = 0,
+    cancel: std.tasks.CancelSource,
+}
+
+/// Reads the first piece; at least `least` bytes, if there are so many.
+fn Source.open(move input: omb_builtins_host.Input, move cancel: std.tasks.CancelSource, least: u64) -> Source needs { omb_vfs.Vfs } fails { Stop } {
+    let s = Source { input: move input, raw: std.bytes.Bytes.new(), cancel: move cancel }
+    while s.raw.len() < least && !s.ended {
+        if (try s.more()) is .Err(e) {
+            s.release()
+            fail e
+        }
+    }
+    s
+}
+
+fn Source.release(move s: Source) needs { omb_vfs.Vfs } {
+    s.input.release()
+    s.cancel.close()
+}
+
+/// Reads another piece behind what is there.
+fn Source.more(mut s: Source) needs { omb_vfs.Vfs } fails { Stop } {
+    if s.cancel.is_cancelled() { fail .Read { e: omb_vfs.cancelled() } }
+    match (try s.input.read(mut s.raw, READ_SIZE)) {
+        .Ok(n) => {
+            s.taken += n
+            if n == 0 { s.ended = true }
+        },
+        .Err(e) => fail .Read { e },
+    }
+}
+
+/// Copies everything as it is.
+fn copy_through(mut s: Source, sink: Sink) -> u64 needs { omb_vfs.Vfs } fails { Stop } {
+    loop {
+        sink.put(s.raw.view_of())?
+        s.raw.clear()
+        if s.ended { return s.taken }
+        s.more()?
+    }
+}
+
+/// What came out of a compressed stream.
+@derive(Copy)
+struct Unpacked {
+    size: u64,
+    /// Members of gzip or frames of zstd.
+    members: u64,
+    /// CRC-32 of all that came out.
+    crc: u32 = 0,
+    /// Something else came behind the last member.
+    garbage: bool = false,
+}
+
+// gzip.
+
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b]
+
+fn starts_as_gzip(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, GZIP_MAGIC) }
+
+/// The header of a member, as far as it is of use.
+struct GzipHeader { method: u8, flags: u8, time: u32, name: Vec<u8> = [], size: u64 }
+
+/// `None` when `bytes` end before the header does.
+fn GzipHeader.read(bytes: [u8]) -> Option<GzipHeader> {
+    if bytes.len < 10 { return .None }
+    let h = GzipHeader { method: bytes[2], flags: bytes[3], time: std.bytes.load_u32_le(bytes, 4), size: 10 }
+    if h.flags & 4 != 0 {
+        if bytes.len < 12 { return .None }
+        h.size = 12 + bytes[10].to_u64() + (bytes[11].to_u64() << 8)
+    }
+    for (bit, is_name) in [(8u8, true), (16u8, false)] {
+        if h.flags & bit == 0 { continue }
+        if h.size >= bytes.len { return .None }
+        let end = std.bytes.find_byte(bytes, h.size, bytes.len, 0)
+        if end >= bytes.len { return .None }
+        if is_name { h.name = bytes[h.size..end].to_vec() }
+        h.size = end + 1
+    }
+    if h.flags & 2 != 0 { h.size += 2 }
+    .Some(h)
+}
+
+/// A decoder of gzip and where its output goes.
+struct Gunzip { decoder: std.compress.gzip.Decoder, out: Vec<u8> = [], size: u64 = 0, crc: u32 = 0, wants_crc: bool = false }
+
+fn Gunzip.deliver(mut g: Gunzip, sink: Sink) needs { omb_vfs.Vfs } fails { Stop } {
+    g.size += g.out.len()
+    if g.wants_crc { g.crc = std.hash.crc32_from(g.crc, g.out) }
+    sink.put(g.out)?
+    g.out.clear()
+}
+
+/// Decodes `bytes`, and gives all that comes of them to `sink`. Behind a whole member `.Foreign` tells that no other starts.
+fn Gunzip.feed(mut g: Gunzip, bytes: [u8], sink: Sink, cancel: std.tasks.CancelSource) needs { omb_vfs.Vfs } fails { Stop } {
+    let rest = bytes
+    loop {
+        if cancel.is_cancelled() { fail .Read { e: omb_vfs.cancelled() } }
+        let step = try g.decoder.push_bounded(rest, STEP, mut g.out)
+        g.deliver(sink)?
+        match step {
+            .Ok((taken, made)) => {
+                rest = rest[taken..]
+                if made == 0 && rest.is_empty() { return }
+            },
+            .Err(e) => fail gzip_stop(e),
+        }
+    }
+}
+
+priv fn gzip_stop(e: std.compress.gzip.Error) -> Stop {
+    match e {
+        .BadMagic => .Foreign,
+        .Truncated => .Early,
+        .ChecksumMismatch => .Checksum,
+        .Corrupt | .OutputTooLarge => .Broken,
+    }
+}
+
+const NOTHING: [u8; 4096] = [0u8; 4096]
+
+fn Gunzip.feed_zeros(mut g: Gunzip, count: u64, sink: Sink, cancel: std.tasks.CancelSource) needs { omb_vfs.Vfs } fails { Stop } {
+    let left = count
+    while left > 0 {
+        let n = std.num.min(left, NOTHING.len)
+        g.feed(NOTHING[..n], sink, cancel)?
+        left -= n
+    }
+}
+
+/// Ends a stream whose last `zeros` bytes were zeros and are not decoded yet.
+fn Gunzip.finish(mut g: Gunzip, zeros: u64, sink: Sink, cancel: std.tasks.CancelSource) needs { omb_vfs.Vfs } fails { Stop } {
+    if zeros == 0 {
+        let ended = try g.decoder.finish(mut g.out)
+        g.deliver(sink)?
+        if ended is .Err(e) { fail gzip_stop(e) }
+        return
+    }
+    let before = g.decoder.members()
+    let fed = try g.feed_zeros(zeros, sink, cancel)
+    if g.decoder.members() > before { return }
+    if fed is .Err(e) {
+        if e is .Foreign && before > 0 { return }
+        fail e
+    }
+    // Too few to tell. If a member would start here, more of them are refused at once.
+    let nowhere: Sink = .Nowhere
+    let more = try g.feed_zeros(16, nowhere, cancel)
+    nowhere.release()
+    if !(more is .Err(.Foreign)) || before == 0 || g.decoder.members() > before { fail .Early }
+}
+
+/// Decodes all members. Zeros behind the last one are padding, as on a tape, and anything else there is `garbage`.
+fn unpack_gzip(mut s: Source, sink: Sink, wants_crc: bool) -> Unpacked needs { omb_vfs.Vfs } fails { Stop } {
+    let g = Gunzip { decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }), wants_crc }
+    // Zeros at the end of what was read: they may be the last of the member, or behind it.
+    let zeros: u64 = 0
+    loop {
+        let end = s.raw.len()
+        while end > 0 && s.raw.byte(end - 1) == 0 { end -= 1 }
+        if end > 0 {
+            let fed = try g.feed_zeros(zeros, sink, s.cancel)
+            zeros = 0
+            if fed is .Ok { fed = try g.feed(s.raw.view_range(0, end), sink, s.cancel) }
+            if fed is .Err(e) {
+                let members = g.decoder.members()
+                if e is .Foreign && members > 0 { return Unpacked { size: g.size, members, crc: g.crc, garbage: true } }
+                fail e
+            }
+        }
+        zeros += s.raw.len() - end
+        s.raw.clear()
+        if s.ended { break }
+        s.more()?
+    }
+    g.finish(zeros, sink, s.cancel)?
+    Unpacked { size: g.size, members: g.decoder.members(), crc: g.crc }
+}
+
+/// A piece of the text that one thread compresses.
+struct Part { from: u64, to: u64, ends: bool, scratch: omb_deflate.Scratch, out: Vec<u8> = [] }
+
+fn header_of(name: [u8], time: u32, level: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x1f, 0x8b, 8, if name.is_empty() { 0 } else { 8 }]
+    for shift in [0u32, 8, 16, 24] { out.push((time >> shift & 255).to_u8()) }
+    out.push(if level >= 9 { 2 } else if level == 1 { 4 } else { 0 })
+    out.push(3)
+    if !name.is_empty() {
+        out.push_bytes(name)
+        out.push(0)
+    }
+    out
+}
+
+/// What a stream was, and what became of it.
+@derive(Copy)
+struct Packed { size: u64, packed: u64, header: u64 = 0 }
+
+/// Writes one member. Up to `workers` threads compress a part each, so four of them hold 4 MiB of text.
+fn pack_gzip(mut s: Source, sink: Sink, header: [u8], level: u8, workers: u64) -> Packed needs { omb_vfs.Vfs } fails { Stop } {
+    let parts: Vec<Part> = []
+    let (size, packed): (u64, u64) = (0, header.len)
+    let crc: u32 = 0
+    sink.put(header)?
+    loop {
+        while !s.ended && s.raw.len() < PART * workers { s.more()? }
+        let len = s.raw.len()
+        crc = std.hash.crc32_from(crc, s.raw.view_of())
+        size += len
+        let count = std.num.max(1, (len + PART - 1) / PART)
+        while parts.len() < count { parts.push(Part { from: 0, to: 0, ends: false, scratch: omb_deflate.Scratch.new() }) }
+        for i in 0..count {
+            parts[i].from = i * PART
+            parts[i].to = std.num.min(len, (i + 1) * PART)
+            parts[i].ends = s.ended && i + 1 == count
+        }
+        let text = s.raw.view_of()
+        std.tasks.par_for_chunks_mut(mut parts.slice_mut(0, count), 1) { _, mut one =>
+            one[0].out.clear()
+            omb_deflate.append_part(text[one[0].from..one[0].to], level, one[0].ends, mut one[0].scratch, mut one[0].out)
+        }
+        for i in 0..count {
+            sink.put(parts[i].out)?
+            packed += parts[i].out.len()
+        }
+        s.raw.clear()
+        if s.ended { break }
+    }
+    let trailer: Vec<u8> = []
+    for word in [crc, (size & 0xffff_ffff).to_u32()] { for shift in [0u32, 8, 16, 24] { trailer.push((word >> shift & 255).to_u8()) } }
+    sink.put(trailer)?
+    Packed { size, packed: packed + 8, header: header.len + 8 }
+}
+
+// zstd.
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd]
+
+/// A frame, or one that a decoder skips.
+fn starts_as_zstd(bytes: [u8]) -> bool {
+    std.bytes.starts_with(bytes, ZSTD_MAGIC) || bytes.len >= 4 && std.compress.zstd.is_skippable_magic(std.bytes.load_u32_le(bytes, 0).to_u64())
+}
+
+priv fn zstd_stop(e: std.compress.zstd.Error) -> Stop {
+    match e {
+        .BadMagic => .Foreign,
+        .Truncated => .Early,
+        .ChecksumMismatch => .Checksum,
+        .WindowTooLarge => .Window,
+        _ => .Broken,
+    }
+}
+
+fn unpack_zstd(mut s: Source, sink: Sink) -> Unpacked needs { omb_vfs.Vfs } fails { Stop } {
+    let d = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_WINDOW))
+    let out: Vec<u8> = []
+    let size: u64 = 0
+    loop {
+        let rest = s.raw.view_of()
+        loop {
+            if s.cancel.is_cancelled() { fail .Read { e: omb_vfs.cancelled() } }
+            let step = try d.push_bounded(rest, STEP, mut out)
+            size += out.len()
+            sink.put(out)?
+            out.clear()
+            match step {
+                .Ok((taken, made)) => {
+                    rest = rest[taken..]
+                    if made == 0 && rest.is_empty() { break }
+                },
+                .Err(e) => fail zstd_stop(e),
+            }
+        }
+        s.raw.clear()
+        if s.ended { break }
+        s.more()?
+    }
+    let members = d.frames()
+    let ended = try d.finish(mut out)
+    size += out.len()
+    sink.put(out)?
+    if ended is .Err(e) { fail zstd_stop(e) }
+    Unpacked { size, members }
+}
+
+/// Writes one frame. `length` is that of the text where it is known, which the frame then tells.
+fn pack_zstd(mut s: Source, sink: Sink, checksum: bool, length: Option<u64>) -> Packed needs { omb_vfs.Vfs } fails { Stop } {
+    let e = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: ZSTD_WINDOW_LOG, checksum, content_size: length })
+    let out: Vec<u8> = []
+    let (size, packed): (u64, u64) = (0, 0)
+    loop {
+        size += s.raw.len()
+        if length is .Some(n) && size > n { fail .Changed }
+        e.push(s.raw.view_of(), mut out)
+        s.raw.clear()
+        if out.len() >= READ_SIZE {
+            packed += out.len()
+            sink.put(out)?
+            out.clear()
+        }
+        if s.ended { break }
+        s.more()?
+    }
+    if (try e.finish(mut out)) is .Err { fail .Changed }
+    sink.put(out)?
+    Packed { size, packed: packed + out.len() }
+}
