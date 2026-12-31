@@ -36,6 +36,7 @@ Port of `cli/args.ts`, `cli/flag-tables.ts`, `cli/initial-message.ts`, `cli/star
 
 - `async.maxJobs` limits the jobs of the session at the top and its agents together, as in omp. A command without a place is waited for.
 - The jobs of a session end with it, whatever their command does. omp can hand some to its daemon; in omb `o2ctl services add` does that, by request.
+- When the transcript of an agent cannot be saved, or was deleted with the session above it, the user is told once in the session at the top. omp writes it to its log only.
 - Approvals that the user has stored for good in omp count in `always-ask-cached`. omb asks nobody and stores none.
 
 

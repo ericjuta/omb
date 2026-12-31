@@ -30,7 +30,7 @@ Before the first write the manager claims the session. When another live process
 
 Entries that a program without a claim has added are taken into the tree beside the active path. What an append reported as saved is there after the process is killed; a power failure can still take the last lines.
 
-A file that was removed is written again with all entries. One whose directory went with it was deleted for good, as an agent's session is with the one above it: it stays away, and the manager keeps what follows in memory only.
+A file that was removed is written again with all entries, and with its directory when that is gone too. Only the session of an agent can be deleted for good while it is open: when the file of the session above it is gone and that one's directory, in which the agent's file was, has been removed. The file then stays away and the manager keeps what follows in memory only. A `PersistenceError` event of the kind `Deleted` is there once, and `persistence_error()`, `flush()?` and `close()?` tell it from then on.
 
 For a switch to another session: `take_session_claim()`, `set_session_file(file)?`, then `commit_session_claim(..)`, or `restore_state(..)` and `restore_session_claim(..)` when something failed.
 
