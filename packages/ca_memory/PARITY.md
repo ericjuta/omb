@@ -98,9 +98,9 @@ The jobs are in omp's own tables of `agent.db`, so an omp and an omb share them 
 - **`/memory clear` ends the memory of the session** and says that everything stays on the server. In omp it does that too, but only the log says so.
 - `/memory sync` sends what waits, and the conversation after the next answer.
 - With `models.offline`, or when `hindsight.apiUrl` is no address, nothing is remembered, and a warning at the start says so.
-- **When the server could not work on what it had taken, omb names only the id of that work.** The server's own words can quote the conversation; omp shows them. A mental model that is refreshed no more is named by its id alone, as in omp, without known secrets.
+- **When the server could not work on what it had taken, omb names only the id of that work.** The server's own words can quote the conversation; omp shows them. The notice names the first id, and the log all of them. A mental model that is refreshed no more is named by its id alone, as in omp, without known secrets.
 - What has failed is told when omb learns of it, and once in each session for a mental model. omp waits with a mental model until the next prompt.
-- omb asks about such work one by one, for up to ten seconds, and stops after eight questions in a row without an answer; omp asks eight at a time. A session that ends asks nothing more, and after `/memory clear` nothing is asked. When the ids could not be written down, only the log says so.
+- omb asks about such work one by one, for up to ten seconds, and stops after eight questions in a row without an answer; omp asks eight at a time. A session that begins to end breaks such a question off and leaves the ids for the next one. After `/memory clear` nothing is asked. When the ids could not be written down, only the log says so.
 - When the list of mental models was too slow for the prompt, omb asks once more for it without their texts, also with `hindsight.mentalModelAutoSeed: false`. omp waits on for the first answer.
 - A file in the outbox may be lost with the power; omp waits for the disk each time.
 - Of what is put aside only the files of memories go after 30 days. omp removes everything in that directory.
