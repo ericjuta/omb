@@ -28,6 +28,9 @@ The session that wrote the scheduler had seen upstream's versions of three thing
 The pin is 19.8.11. These changes of 19.9 are here already. Some of them are in functions that were not opened, see above: of those only the lines that the commits change were read, and what stands here was written over this engine and compared with bash 5.3.
 
 - `4b1047f97b` and `1666bd12f1`: a job that is a subshell runs it itself, so `kill $!`, its traps and `wait` meet the subshell. The number of a pipeline is that of its last command, also when that is no program; `kill` of it finds nobody once that command has ended. A number reaches one process, and `%1` the whole job. `!` before a job changes nothing but that `set -e` lets the job fail, and `lastpipe` does not hold for it. `CONT` lets a stopped process go on also when it is trapped.
+- `180ba0581b`, `b846829188` and `ddb8b7ec60`, for hosts with `end_orphan_jobs`: what a subshell or a job left running is judged also when the job was one that the host tracked, once that has ended. The reader of a `>( .. )` and a coprocess read on to the end of their input, unless they loop and never looked at it. A trap that is due or runs is finished first.
+
+  One thing is not upstream's. A signal that ends a job goes on to what the job waited for (`Shell.pass_on`): in `{ server | tee log; :; } &`, upstream's `kill $!` leaves both programs running, as bash does, with nothing left to name them. Here they get the signal too, and so do the traps of a subshell in the job. Jobs that the job started itself do not.
 
 ## Checked against bash 5.3
 
@@ -161,7 +164,9 @@ The scripts of the suites `getopts` 5, `vars` 51, `expand` 53, `executor` 14 of 
 - `kill`: signals of macOS;
 - `kill -l RTMAX-30`: bash 5.3.15 calls it invalid, upstream and this engine say 34;
 - `vars`: two bare `declare -p`, whose list names the machine; computed variables are not in it here;
-- `coproc_jobs` and `orphan_jobs`: those whose order bash leaves open.
+- `coproc_jobs`: those whose order bash leaves open.
+
+The suite `orphan_jobs`, and the tests of `session` about jobs that a signal ended, are in `orphan_tests`, but for their scripts in zsh.
 
 All 12 tests of the suite `jobs` are in `jobctl_tests`; the two that came with 19.9, and those of `kill` about jobs, are in `kill_tests`.
 

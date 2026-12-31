@@ -36,6 +36,7 @@ zsh's option table and its bucket hash come from zsh: `LICENSE-ZSH`.
 - The levels an expression may nest count parentheses, unary operators, `?:`, `**`, assignments and variables whose values are expressions, 256 together. A variable's level counts before its text is read, so a message for too much nesting can come before another one.
 - In pseudocode, comparisons read `(a < b)`; upstream's tests do not cover them. [inferred]
 - `Recent`, upstream's memo of the last expressions, is not there: the cache serves them.
+- A pipe in memory remembers whether anybody tried to read it (`Fds.ended_unread`), also in a snapshot. That is from 19.9 (`ddb8b7ec60`); the rest is 19.8.11.
 
 ## Tests
 
