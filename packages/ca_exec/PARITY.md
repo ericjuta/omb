@@ -167,7 +167,11 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 **`bash.gitGuard`.** The judgement is upstream's. How a command gets there differs:
 
 - Upstream's shell has `git` built in. Here a read-only function stands in its place, which asks the engine and waits. A function `git` of the user's own is not used while the setting is on.
-- `command git` passes by the function, so it is asked about in every mode, whatever a rule allows. An alias or function of the user's own that says `command git` is not noticed. Git by its path or started by another program is not judged; upstream does not judge it either.
+- **Nobody is asked because of it**, in no approval mode: git is judged where it runs, and what may not run is refused with the reason, as in upstream.
+- `command git` is judged like `git`, also when a variable holds one of the words. omb's own shell, the default, judges `builtin command git` and `env git` too. With `bash.engine: bash` a second function takes the place of `command` while a command has that word. `env git` and `builtin command git` cannot be judged there, so a call in which one of them would throw work away does not run at all, and the model reads how to write it.
+- Only what stands where a command stands counts. The text of a heredoc, a comment or an argument is no command.
+- With `bash.engine: bash` an alias or function of the user's own that says `command git` is not noticed unless the call has the word too. Git by its path, behind `exec`, or started by another program or script is not judged; upstream does not judge it either.
+- Text that is typed into a running program (`proc://`) is refused when one of its commands is git that the guard would judge. The model reads that it can run it with the tool `bash`. Everything else is typed, also when it has a `$`, a backslash or control keys.
 - Git that is still running in the background after its shell command has ended is refused.
 
 **Commands on a terminal** (`pty: true`).

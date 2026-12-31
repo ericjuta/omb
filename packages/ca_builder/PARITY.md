@@ -78,7 +78,7 @@ There while the session has a goal that goes on, or while the agent asks for one
 
 - Typing and `/mode` need two permissions, that of `write` and that of `bash`. The stricter one counts. A session without `bash` may do neither.
 - The user's rules for `bash` forbid typed text and ask about it. A rule that allows a command does not allow the text: the program that reads it need not be a shell.
-- With `bash.gitGuard` on, text is asked about in every mode when it names git or may hide it: `$`, backticks, a backslash, Tab, arrow keys and other control keys but Enter, Ctrl-C and Ctrl-D.
+- With `bash.gitGuard` on, text with a git command that the guard would judge is refused, and the model reads to run it with the tool `bash`. Nobody is asked, and what may only hide such a command is typed: `packages/ca_exec/PARITY.md`.
 - An approval is for one write. omp remembers it for the address in `always-ask-cached`, also for `/kill`.
 - The question names the service and shows all keys.
 - Not judged: what the program makes of the text, such as a Python call that starts git. Plan mode changes nothing here, as it changes nothing for `bash`.

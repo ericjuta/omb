@@ -120,6 +120,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/one_tool.py <empty scratch directory> <omb program>` runs `omb read`, `find`, `search` and `render-system` without a login and with a judge that is played on 127.0.0.1: what they print, their status, when MCP servers start, that secrets stay hidden, and that no session is left.
 
+`oracle/autonomy.py <empty scratch directory> <omb program>` plays a session in the mode `yolo` with `bash.gitGuard` on, in which nobody presses a key after `/goal set`: programs in heredocs that only speak of git, git in every plain way of writing it, and a project whose question stays open. No call may wait, the goal must be reached, and what git would throw away must still be there. It does so with omb's own shell and with bash.
+
 `oracle/search_cap.py <empty scratch directory> <omb program>` looks that a web search with a key is refused at the cost limit, and that one without a key is sent all the same.
 
 `oracle/project_rules.py <empty scratch directory> <omb program>` plays a project whose settings loosen the user's rules: the question at 80 columns, a no, a yes, a changed value, and the line that a run with `-p` writes.

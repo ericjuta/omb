@@ -35,4 +35,4 @@ Substitutions that begin with a subshell, `$((a); b)` and `<((a); b)`, and those
 
 ## Approval
 
-`analyze_approval(command, .Bash)` says whether the command parses, whether it is one plain command or a chain of them, and which commands it would run, also in substitutions, here-documents, arithmetic and the arguments of `eval`, `trap` and `alias`. `valid: false` means that the user must be asked.
+`analyze_approval(command, .Bash)` says whether the command parses, whether it is one plain command or a chain of them, and which commands it would run, also in substitutions, here-documents, arithmetic and the arguments of `eval`, `trap` and `alias`. `commands` has the words of each. `valid: false` means that the user must be asked.
