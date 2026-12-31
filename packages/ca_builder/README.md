@@ -6,6 +6,7 @@ What a session is made of before it runs: the system prompt, the tools, and the 
 |---|---|
 | `system_prompt.blood`, `prompts.blood` | `build_system_prompt(SystemPromptOptions)`: the blocks of the prompt. The texts are upstream's |
 | `prompt_context.blood` | `find_prompt_context(cwd, settings, flags)`: the context files, rules and skills of a session, and what to tell the user about them |
+| `rule_list.blood` | `find_all_rules(cwd, settings)`: the rules of a folder without a session, for `omb ttsr` |
 | `prompt_files.blood` | the user's texts for the prompt: `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, and the options that replace them |
 | `skill_urls.blood` | `skill://` and `rule://` addresses |
 | `workspace_tree.blood` | `find_workspace_tree`: the files of the working directory, for `includeWorkspaceTree` |

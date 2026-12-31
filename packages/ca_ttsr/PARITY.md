@@ -14,9 +14,9 @@ Port of `export/ttsr.ts`, `export/ttsr-scope.ts`, `session/ttsr-coordinator.ts`,
 
 ## Missing
 
-- Rules with a `question`: they need the judge. The user gets a warning with their names. A `condition` next to it only decides in omp whether to ask, so such a rule does nothing at all here.
+- Rules with a `question`: they need the judge. The user gets a warning with their names. A `condition` next to it only decides in omp whether to ask, so such a rule does nothing at all here. `omb ttsr` shows these rules and says that they need the judge (`can_register` takes them, `RuleMatcher.add` does not).
 - Calls that `eval` or Cursor's server make (`beforeBridgedToolCall`).
-- `omp ttsr`, and `/omfg`, which writes a rule.
+- `/omfg`, which writes a rule. `omp ttsr` is in `omb_ca_cli` (`ttsr_command.blood`, `ttsr_scan.blood`), with the matcher of this package.
 - `/reload` of rules in a session.
 
 ## Tests
@@ -32,4 +32,4 @@ Port of `export/ttsr.ts`, `export/ttsr-scope.ts`, `session/ttsr-coordinator.ts`,
 | `ttsr-judged-rules.test.ts` (4) | not ported: no judge |
 | `ttsr-live-settings.test.ts` (2) | not ported: settings are read once |
 | `ttsr-bridged-passive-context.test.ts`, `ttsr-eval-bridge.test.ts` | not ported: no bridged calls |
-| `cli/ttsr-cli.test.ts` (10) | belongs to `omp ttsr` |
+| `cli/ttsr-cli.test.ts` (10) | `ttsr_command_tests.blood` of `omb_ca_cli` |

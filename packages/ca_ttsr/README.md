@@ -13,7 +13,7 @@ watcher.on_piece(.Text, piece, message.timestamp)
 let todo = watcher.take_outbox()     // stop the agent, show an event, queue a message, note names in the file
 ```
 
-`omb_ca_session` does this for every session whose `SessionPlan` has `rules`. Everything else is in its `rules.blood`.
+`omb_ca_session` does this for every session whose `SessionPlan` has `rules`. Everything else is in its `rules.blood`. `omb ttsr` tries rules on a whole text with `RuleMatcher.check_whole`, without a watcher.
 
 | File | Holds |
 |---|---|

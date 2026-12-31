@@ -20,6 +20,7 @@ The command line of omb, and the one place where all services of the program mee
 | `top_screen.blood` | the screen of the session at the top, for the questions of its agents |
 | `grep_command.blood` | `omb grep`: regex search with `omb_xfs`, independent of the agent's grep tool |
 | `toks_command.blood` | `omb toks`: file or literal text counts with `omb_utok` |
+| `ttsr_command.blood`, `ttsr_scan.blood` | `omb ttsr`: the rules that watch what a model writes, listed, tried on a text, and on the files of a folder |
 | `subcommands.blood` | the commands of omp, and where omb stops because it does not have one |
 | `worktree_command.blood` | `omb worktree`, which shows the copies of agents and removes those left by an omb that has ended |
 | `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |
