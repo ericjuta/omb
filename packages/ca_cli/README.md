@@ -29,7 +29,9 @@ The command line of omb, and the one place where all services of the program mee
 | `ttsr_command.blood`, `ttsr_scan.blood` | `omb ttsr`: the rules that watch what a model writes, listed, tried on a text, and on the files of a folder |
 | `shell_console.blood` | `omb shell`: a console for the shell of `bash`, without a session |
 | `subcommands.blood` | the commands of omp, and where omb stops because it does not have one |
-| `worktree_command.blood` | `omb worktree`, which shows the copies of agents and removes those left by an omb that has ended |
+| `worktree_command.blood` | `omb worktree`, which shows the copies of agents, removes those left by an omb that has ended, and adds a worktree |
+| `session_worktree.blood` | `/wt`, and the settings `worktree.{clone,cleanSource,onStart,onExit}`: the worktrees that sessions go to |
+| `commit_command.blood` | `/commit`, which asks the agent to commit its own changes |
 | `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |
 
