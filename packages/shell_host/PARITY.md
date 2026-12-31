@@ -78,6 +78,8 @@ Compared on Linux with bash 5.2.21 and GNU `ls` 9.4 (`descriptor_listings` in `n
 
 The built-in uses the current invocation after redirections, as for a numbered operand. It has no separate table for the parent named by `$$`. It does not show an extra descriptor for reading the directory, which GNU `ls` shows for `/proc/self/fd`. An explicit `/bin/ls` or a fallback to `PATH` runs outside this view. A synthetic `$$` has no kernel directory there (status 2). A real PID names the actual process.
 
+`descriptor_trees` checks explicit operands and directory entries with `-l`, `-L`, `-F` and `-d`. A link to a descriptor stays a link without dereferencing. Following it, including with a trailing slash, uses the shell's own target. On Linux `ls -RL` lists an open directory through its pinned file. It prints the spelling from the script for each alias, lists duplicate descriptors separately and stops a link back to an ancestor with status 2. A descriptor for `/proc/self/fd` still gets the shell's list. The host's raw descriptor number never goes to the utility.
+
 ## Other differences from upstream
 
 - A shell whose command ends waits up to 1.3 seconds for programs that ignore `TERM`, so that none is left when the caller goes on. Upstream does it in the background.
