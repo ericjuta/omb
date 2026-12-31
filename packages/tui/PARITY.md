@@ -60,6 +60,8 @@ The operations sent to Tern are checked against the expectations of upstream's `
 - Markdown goes to Tern without anything that Tern would load or run by itself. Upstream sends it as it is, and Tern then fetches a picture in an answer from the web without a click. An invisible character (U+2060) breaks pictures, HTML with attributes that may load something, and links with other schemes than `http`, `https`, `mailto` and `file`; blocks that Tern draws (`svg`, `mermaid`, `html`) lose their language; `run` is always `false`. A copy of such a place has that character in it, also of code in the middle of a paragraph or a list.
 - `Ui.markdown` gives Tern the code blocks between paragraphs as `code` nodes, whole and unchanged. A Mermaid diagram is its source there.
 - `Ui.is_native`, `supports` and `has` tell a view who draws. Upstream asks the host.
+- `Screen.watch` and `Screen.take_frames` give the frames that the terminal has shown, for a recording. Tern draws from the tree, so there are none then.
+- With `spinner_interval: 0` a spinner asks for no timer. What counts seconds then draws twice a second. What the user types is drawn at 30 frames a second at least, however low `frame_interval` puts the rate.
 - Style sheets for Tern belong to the `Screen` (`set_stylesheet`), not to the process.
 - The focus on Tern changes only through the view. A click that a modal sheet covers is dropped before it reaches a component, as upstream does.
 
