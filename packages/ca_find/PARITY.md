@@ -20,7 +20,6 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 ## Missing
 
 - Spotlight as the one that ranks the names (`spotlight.ts`), and its entry in the session's file. The judge ranks them, as in omp without Spotlight.
-- The command `omp find`.
 - Telemetry spans.
 - A card of its own on the screen. The call shows its description and path, the result its text.
 - `omp://`: omb has no such documents. Every other scheme whose handler can list its documents is searched like them.
@@ -31,6 +30,7 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 - **A link in a folder that leads out of it is not read**, and none to a file with the name of a credential. omp reads both: the question about the call named only the folder. In a skill, links may lead to other places of that skill.
 - **A place that may hold logins is refused when it is named** or is the working directory, by its given and its real path: `.ssh`, `.aws`, `.kube`, `.env`, those of `gh` and `gcloud` below `.config`, files such as `~/.codex/auth.json` or those that `NETRC` and other variables name, and omb's own state (`file_change_privacy` in `omb_ca_exec`). Below a root such files are passed over. omp goes by the names of files alone, and says of such a file that nothing is eligible. Folders above and below a root may have names like `credentials`. What an address of the session such as `local://` shows is searched.
 - **A named file that cannot be read is an error** (omp since `b96834c4b2`, in 19.9.1). 19.8.11 answers that nothing was found. In a folder such a file is listed under `failures:`, as in omp.
+- `omb find` (`find_for_user`, printed by `omb_ca_cli`) takes the settings of the folder where it runs, not those of the folder that is searched: a folder that somebody names does not choose the judge.
 - When the judge refuses the account, the tool stays in the session and answers that it is disabled. omp takes it away.
 - Requests share places with the cells of `eval`: 8 for the process, 4 with a limit on cost, and always one for each call. omp has 16 for each session.
 - When a `find.verifyModel` fits no judge, each request warns in the log. omp warns once for each call.

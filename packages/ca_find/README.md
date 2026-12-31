@@ -4,7 +4,7 @@ The tool `find`: the model describes what code does and gets files and lines wit
 
 | File | Holds |
 |---|---|
-| `find_tool.blood` | `find_tool()`, `is_find_enabled(env)`, `run_find(run, turn, args)`: what the model gives and reads |
+| `find_tool.blood` | `find_tool()`, `is_find_enabled(env)`, `run_find(run, turn, args)`: what the model gives and reads. `find_for_user(run, turn, search)`: the same search for `omb find`, without a limit of time |
 | `cascade.blood` | the search: rank by words, by names, by some lines, then judge whole passages |
 | `find_judges.blood` | `FindJudges`, the door to the judge: many questions at once. omb has it behind the desk of the tools (`omb_ca_session`) |
 | `wave.blood` | one round of questions, and what became of each |
