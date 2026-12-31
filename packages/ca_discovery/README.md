@@ -82,7 +82,7 @@ Those in the last column take no lock, change nothing and fetch nothing. Nothing
 
 Each installed plugin has a `PluginApproval`. Show its `label()` in lists: "not checked by omb" for one that omp has installed, which is loaded as always.
 
-Errors, questions and the checks of `doctor` can be printed as they are. Lists hold names, versions and descriptions as a plugin or catalog has written them, so show each through `visible_text`, or it can draw over the screen.
+Errors, questions and the checks of `doctor` can be printed as they are. An error can have several lines, and what a server or an extension has said is indented after the first. Lists hold names, versions and descriptions as a plugin or catalog has written them, so show each through `visible_text`, or it can draw over the screen.
 
 These say what a plugin is before it may be used. None of them runs anything of it:
 
@@ -95,7 +95,7 @@ These say what a plugin is before it may be used. None of them runs anything of 
 | `fetch_npm_plugin(name, version, to, work)` | puts an npm package into the new folder `to`, without what it needs |
 | `add_plugin_packages(dir, work)` | fetches what the copy of a plugin needs from npm into its `node_modules`, and lists it with versions and checksums |
 
-Bun never works in a plugin's folder: a plugin's `.npmrc`, `bunfig.toml`, `.env` or linked `node_modules` would tell it where to send keys, what to run and where to write. It gets a folder in `work` with a `package.json` that omb wrote, and what it leaves is taken back with `copy_plugin_tree`. Repositories, archives, addresses and folders are refused as dependencies, also deeper down.
+Bun never works in a plugin's folder: a plugin's `.npmrc`, `bunfig.toml`, `.env` or linked `node_modules` would tell it where to send keys, what to run and where to write. It gets a folder in `work` with a `package.json` that omb wrote, and what it leaves is taken back with `copy_plugin_tree`. Repositories, archives, addresses and folders are refused as dependencies. Deeper down that is known only when Bun has contacted them already.
 
 Addresses of repositories and catalogs must be `https://`, `ssh://` or `git@host:path`, without a login, a query or a `#` part, and no archive. Only a folder that the user has typed may be on this machine.
 
