@@ -134,6 +134,7 @@ Port of the parts of `packages/coding-agent/src/modes` and `src/ui` that a conve
 - `/plugins` alone opens a list; omp prints one, as `/plugins list` does here. `/plugins show`, `update` and `uninstall` are omb's own. Plugins that omb did not install are marked "not checked by omb".
 - A change to plugins counts from the next session or after `/reload`, and omb says so each time.
 - At the start omb only says which newer versions the catalogs on this machine have. omp fetches old catalogs again, and with `marketplace.autoUpdate: auto` installs what it finds.
+- Where omb marks a "no" from the start (before a plugin is changed, and when you leave plan mode without a plan), the no stands first and the arrow keys do not go round. So Up and Enter never say yes.
 
 ## Missing
 
