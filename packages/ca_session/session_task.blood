@@ -36,12 +36,13 @@ pub bundle SessionFileNeeds = {
 }
 
 /// What a session needs beside its layers of its own.
-pub bundle SessionNeeds = { MailRoom, SessionFileNeeds, omb_ai_auth.AuthHost, omb_agent.AgentServices, omb_ca_secrets.Secrets, omb_ca_exec.SessionShells, omb_ca_exec.Consoles, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, omb_ca_contract_api.SessionState, omb_ca_exec.JobManager, omb_ca_exec.Services, SessionModel, omb_ca_contract_data.MessageProjection, omb_ca_contract_api.Extensions }
+pub bundle SessionNeeds = { SideStreams, MailRoom, SessionFileNeeds, omb_ai_auth.AuthHost, omb_agent.AgentServices, omb_ca_secrets.Secrets, omb_ca_exec.SessionShells, omb_ca_exec.Consoles, omb_ca_contract_api.ShellEngine, CompactionNeeds, omb_ca_secrets.CostGate, omb_ca_contract_api.SessionState, omb_ca_exec.JobManager, omb_ca_exec.Services, SessionModel, omb_ca_contract_data.MessageProjection, omb_ca_contract_api.Extensions }
 
 /// How often the session offers its claim to a daemon that may have started.
 const ENROLL_EVERY_NS: u64 = 500_000_000
 
 enum RunRequest {
+    Capture(CaptureBudget),
     Prompt(Vec<omb_agent.AgentMessage>),
     Continue,
     /// Take out old results, and look whether the conversation must be made smaller.
@@ -124,6 +125,11 @@ struct SessionTask {
     /// The entry of `last`; `None` when it is not in the file.
     last_entry: Option<str> = .None,
     closing: Option<Closing> = .None,
+    /// Only a typed prompt can arm capture. Consume its budget once, before the private worker starts.
+    pending_capture: Option<CaptureBudget> = .None,
+    capture: Option<CaptureBudget> = .None,
+    capture_calls: u64 = 0,
+    capturing: bool = false,
     /// Calls of the last response whose beginning is in the file, and that have not asked for it yet.
     begun: Vec<str> = [],
     /// Tokens of the prompt and the tools, for the counts in the file.
@@ -305,6 +311,13 @@ priv fn run_agent(runs: std.sync.Channel<RunRequest>, line: SessionLine, agent: 
         defer source.close()
         let signal = omb_utils.Signal.of(source.token())
         SessionModel.before_requests(signal)
+        if request is .Capture(budget) {
+            if !signal.is_aborted() && SessionModel.compaction(compaction) is .Some(p) {
+                let _capture: Option<()> = try capture_lessons(door, p, budget, signal)
+            }
+            door.post(.CaptureFinished)
+            continue
+        }
         if request is .SummarizeBranch(left) {
             let plan = SessionModel.compaction(compaction)
             door.post(.BranchSummarized(if plan is .Some(p) { p.summarize_left(left.view(), signal) } else { .Failed("No model available for summarization") }))
@@ -393,6 +406,7 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
     t.finish_open_rewind(mut manager, agent, runs)
     let next_enroll = std.sys.Clock.now() + ENROLL_EVERY_NS
     loop {
+        if std.mem.replace(mut t.pending_capture, .None) is .Some(budget) { t.start(runs, .Capture(budget.clone())) }
         let now = std.sys.Clock.now()
         if t.closing is .Some(c) {
             if now >= c.deadline || (!t.running && (t.left || t.heard.is_empty()) && !(now < c.listens_until && SessionModel.is_listening())) { break }
@@ -450,6 +464,14 @@ priv fn serve(line: SessionLine, mut manager: omb_ca_sessions.SessionManager, ag
                 let _ = manager.append_custom_entry(note.kind, note.data)
                 t.tell_persistence(mut manager)
                 acknowledge(move ack, true)
+            },
+            .Some(.CaptureFinished) => {
+                t.capturing = false
+                t.running = false
+                askers.refuse_beginners()
+                t.begun = []
+                t.unsent.append_cloned(take_user_messages(agent))
+                t.end_run(mut askers)
             },
             .Some(.RunEnded { error, unsent }) => {
                 t.keep_unsent(agent, unsent)
@@ -546,6 +568,15 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
     }
     // What a request has cost is noted to the last, and the memory that the end waits for may still ask a model. Nobody else.
     if t.closing is .Some(c) && !(request is .Spent(_)) && !(request is .Standing && std.sys.Clock.now() < c.listens_until && SessionModel.is_listening()) { return answer(move reply, .Err(SessionEnded {})) }
+    // The private worker still needs the same durable start marker before Recorded can ask for approval.
+    if request is .CaptureBegin(id, name) {
+        if !t.capturing || t.stop_asked || t.rules.is_stopping() || !(name is "manage_skill" | "learn") { return answer(move reply, .Err(SessionEnded {})) }
+        let note = tool_start_note(omb_agent.ToolExecutionStart { tool_call_id: id.clone(), tool_name: name.clone(), args: .None }, omb_ca_sessions.now_iso())
+        let _ = manager.append_custom_entry(note.kind, note.data)
+        t.tell_persistence(mut manager)
+        askers.let_begin(mut t, id)
+        return answer(move reply, .Ok(.Done))
+    }
     if request is .Begin(call_id) {
         let known = t.begun.find_index({ id => id == call_id })
         if known is .Some(at) {
@@ -554,6 +585,8 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
         } else { askers.beginners.push_linear(Beginner { call_id: call_id.clone(), reply: move reply }) }
         return
     }
+    // A private worker cannot consume input for the primary agent. Stop it and return the queued input.
+    if t.capturing && request is .Prompt(_) | .Steer(_) | .FollowUp(_) { t.compaction_stop.fire() }
     match request {
         .Prompt(messages) => {
             // The goal has ended or rests since the turn for it was due.
@@ -587,6 +620,8 @@ fn SessionTask.on_request(mut t: SessionTask, mut manager: omb_ca_sessions.Sessi
             t.held_end = .None
             t.compaction_stop.arm()
             askers.settled.push_linear(move reply)
+            t.capture_calls = 0
+            t.capture = if t.plan.interactive && t.plan.rules is .None && t.plan.compaction is .Some(_) && !t.goal.is_active() && !omb_ca_builder.is_planning() && capture_prompt(messages) { SessionModel.capture_budget() } else { .None }
             t.start(runs, .Prompt([concealed(m) for m in messages]))
         },
         .Steer(message) => {
@@ -989,6 +1024,8 @@ fn SessionTask.begin_close(mut t: SessionTask, mut manager: omb_ca_sessions.Sess
 
 fn SessionTask.on_event(mut t: SessionTask, mut manager: omb_ca_sessions.SessionManager, agent: omb_agent.Agent, event: omb_agent.AgentEvent) needs { SessionNeeds } {
     t.handle_event(mut manager, agent, event)
+    if t.capture is .Some(_) && event is .ToolExecutionEnd(_) { t.capture_calls += 1 }
+    if event is .MessageEnd(e) && (is_failed(e.message) || (is_from_user(e.message) && !capture_prompt([e.message.clone()]))) { t.capture = .None }
     t.watch_goal(mut manager, agent, event)
     for m in std.mem.replace(mut t.reminders, []) { agent.follow_up(concealed(.Custom(Box.new(m.clone())))) }
     if t.plan.rules is .Some(_) && !t.stop_asked {
@@ -1103,6 +1140,7 @@ fn SessionTask.on_run_ended(mut t: SessionTask, mut manager: omb_ca_sessions.Ses
     let missed: str = error ?? "The run ended before it took the message"
     t.jobs.started(.Some(missed.clone()))
     if error is .Some(why) && t.held_end is .None {
+        t.capture = .None
         t.rules.cancel_retry()
         askers.answer_settled(.Some(why.clone()))
         askers.answer_run_ends()
@@ -1287,6 +1325,7 @@ fn SessionTask.settle(mut t: SessionTask, mut manager: omb_ca_sessions.SessionMa
         t.last_entry = .Some(manager.append_message(omb_agent.AgentMessage.assistant(m.clone())))
         t.tell_persistence(mut manager)
     }
+    let capture = std.mem.replace(mut t.capture, .None)
     let told = final_error.clone()
     // The file has the provider's own words only.
     if std.mem.replace(mut t.hint, .None) is .Some(line) && t.last.clone() is .Some(m) {
@@ -1301,6 +1340,13 @@ fn SessionTask.settle(mut t: SessionTask, mut manager: omb_ca_sessions.SessionMa
         t.paused = true
         t.jobs.rest()
         askers.answer_settled(.None)
+        return
+    }
+    // Consume the ticket before dispatch. CaptureFinished cannot enter the primary stop path again.
+    if capture is .Some(budget) && told is .None && !t.stop_asked && t.closing is .None && !t.paused && !t.plan_watch.proposed && !t.goal.is_active() && !omb_ca_builder.is_planning() && t.unsent.is_empty() && t.held_end is .Some(_) && t.last is .Some(last) && last.stop_reason == .Stop && !omb_ca_contract_data.is_empty_assistant_stop(last) && t.capture_calls >= budget.minimum && omb_ca_secrets.CostGate.check() is .None {
+        t.capturing = true
+        t.compaction_stop.arm()
+        t.pending_capture = .Some(budget.clone())
         return
     }
     t.end_run(mut askers)

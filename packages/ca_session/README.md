@@ -18,6 +18,7 @@ line.release()
 |---|---|
 | `mail.blood` | `SessionLine` and `SessionDoor`: how everyone else talks to the session |
 | `session_task.blood` | the task itself, and `run_session` |
+| `autolearn.blood` | the private capture after a successful interactive run, with its own tool list and request limit |
 | `recovery.blood` | what follows a run: nothing, another try, or a word to a model that said nothing |
 | `todo_reminder.blood` | open tasks: the reminder when the agent stops, the word during long work, and changes of the user |
 | `loop_guard.blood` | what a model hears that makes the same calls turn after turn |

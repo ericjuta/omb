@@ -1,0 +1,114 @@
+/// A private worker for the terminal primary stop (autolearn/controller.ts and sdk.ts).
+namespace omb_ca_session
+
+pub struct CaptureBudget { pub minimum: u64, pub turns: u64 }
+
+/// No project, runtime override or overlay can buy requests or increase their number.
+pub fn capture_budget(s: omb_ca_settings.Scope) -> Option<CaptureBudget> needs { omb_ca_settings.SettingsStore } {
+    if !omb_ca_settings.cfg.autolearn_enabled(s) || !omb_ca_settings.cfg.autolearn_auto_continue(s) { return .None }
+    for key in [omb_ca_settings.key.AUTOLEARN_ENABLED, omb_ca_settings.key.AUTOLEARN_AUTO_CONTINUE] {
+        if !(omb_ca_settings.SettingsStore.provenance(s, key) is .Global) { return .None }
+    }
+    for key in [omb_ca_settings.key.AUTOLEARN_MIN_TOOL_CALLS, omb_ca_settings.key.AUTOLEARN_MAX_TURNS] {
+        if !(omb_ca_settings.SettingsStore.provenance(s, key) is .Global | .Default) { return .None }
+    }
+    let minimum = omb_ca_settings.cfg.autolearn_min_tool_calls(s)
+    let turns = omb_ca_settings.cfg.autolearn_max_turns(s)
+    if !(minimum >= 0.0 && minimum <= 1000000.0 && turns >= 1.0 && turns <= 1000.0) { return .None }
+    .Some(CaptureBudget { minimum: minimum.ceil().to_u64(), turns: turns.floor().to_u64() })
+}
+
+/// Do not let synthetic prompts, file contents or exit commands start paid work.
+fn capture_prompt(messages: [omb_agent.AgentMessage]) -> bool {
+    let typed = false
+    for m in messages {
+        if typed_words(m) is .Some(text) {
+            let command = std.text.lower(omb_utils.js.trim(text))
+            if command is "stop" | "/stop" | "quit" | "/quit" | "exit" | "/exit" | "/abort" | "/cancel" { return false }
+            if !command.is_empty() { typed = true }
+        }
+    }
+    typed
+}
+
+priv const CAPTURE_PROMPT: str = r##"Automated capture turn — not a user reply; user has not responded to your previous turn. Do not treat this prompt as their answer, approval to continue, or acceptance of any pending action; only the user can do so.
+
+If your previous turn produced reusable output, capture it now only if it will genuinely help next time: repeatable procedure → managed skill (`manage_skill`); durable fact, convention, or user preference → remember with `learn` when memory enabled. If nothing worth keeping, do nothing.
+
+Then stop. Do not run other tools, resume prior work, answer pending questions, or produce a continuation reply. Yield; wait for the user's next prompt."##
+
+priv fn detached(m: omb_ai.Message) -> omb_ai.Message {
+    match m {
+        .User(u) => .User(Box.new(omb_ai.UserMessage { provider_payload: .None, ..u.view().to_owned() })),
+        .Developer(d) => .Developer(Box.new(omb_ai.DeveloperMessage { provider_payload: .None, ..d.view().to_owned() })),
+        .Assistant(a) => {
+            let message = a.view().to_owned()
+            message.response_id = .None
+            message.provider_payload = .None
+            if message.api is "openai-responses" | "openrouter" {
+                message.content = [block.clone() for block in message.content if !(block is .Thinking(_) | .RedactedThinking(_))]
+            }
+            .Assistant(Box.new(message))
+        },
+        _ => m.clone(),
+    }
+}
+
+fn capture_lessons(d: SessionDoor, p: CompactionPlan, budget: CaptureBudget, signal: omb_utils.Signal) needs { SessionNeeds } fails { SessionEnded, omb_ai.Error } {
+    if signal.is_aborted() || omb_ca_secrets.CostGate.check() is .Some(_) { return }
+    let live = match d.ask(.Weigh)? { .Weighed(boxed) => boxed.take(), _ => return }
+    let tools = [t.clone() for t in live.tools if omb_ca_builder.is_capture_tool(t)]
+    if tools.is_empty() { return }
+    let .Standing { leaf } = d.ask(.Standing)? else { return }
+    let messages = [detached(m) for m in as_sent(live.messages, p.model, p.ways.blocks_images)]
+    messages.push(.User(Box.new(omb_ai.UserMessage { content: .Blocks([omb_ai.UserContentBlock.text(CAPTURE_PROMPT.clone())]), attribution: .Some(.Agent), synthetic: .Some(true), timestamp: now_ms() })))
+    let options = p.beside_stream()
+    options.parent_provider_session = .None
+    options.provider_session = .None
+    options.redact_credentials = omb_ca_secrets.Secrets.active()
+    let seen: Vec<str> = []
+    for turn in 0..budget.turns {
+        let context = concealed_context(omb_ai.Context { system_prompt: .Some(live.system_prompt.clone()), messages: messages.clone(), tools: .Some([t.tool.clone() for t in tools]) })
+        if !still_allowed(budget, signal) || omb_ca_secrets.CostGate.check() is .Some(_) { return }
+        let answer = omb_ca_secrets.Secrets.mask_reply(SideStreams.complete(p.model, context, options, signal)?)
+        // Account even for an interrupted response. Never persist its text or provider error.
+        let billed = omb_ai.AssistantMessage { content: [], error_message: .None, ..answer.clone() }
+        let _ = d.ask(.Spent(Box.new(ModelSpend { purpose: "autolearn", parent: .Entry(leaf.clone()), message: billed })))?
+        if answer.stop_reason != .ToolUse || !still_allowed(budget, signal) { return }
+        messages.push(.Assistant(Box.new(answer.clone())))
+        let before = seen.len()
+        for block in answer.content {
+            let .ToolCall(c) = block else { continue }
+            let call = c.view()
+            let .Some(at) = tools.find_index({ t => t.tool.name == call.name }) else { return }
+            let signature = "${call.name}:${omb_utils.js.stringify(call.arguments)}"
+            if !still_allowed(budget, signal) { return }
+            if seen.any({ previous => previous == signature }) {
+                d.tell("Auto-learn capture stopped: it repeated ${call.name} 2 times.")
+                return
+            }
+            seen.push(signature)
+            // A local id prevents provider-controlled ids from colliding with primary calls or leaking into the log.
+            let id = "capture-${omb_ai_openai.random_uuid()}"
+            let _ = d.ask(.CaptureBegin(id.clone(), call.name.clone()))?
+            if signal.is_aborted() { return }
+            let tool = tools[at]
+            let batch = omb_agent.ToolBatch.of_one(id, tool, call.arguments)
+            let ctx = omb_agent.ToolCallContext.outside_loop(id, signal, omb_agent.ToolReports.unread())
+            let result = try omb_agent.AgentTools.execute(tool, call.arguments, ctx, batch)
+            ctx.release()
+            let .Ok(done) = result else { return }
+            if done.is_error == .Some(true) { return }
+            d.tell("Auto-learn: ${call.name} completed.")
+            messages.push(.ToolResult(Box.new(omb_ai.ToolResultMessage { tool_call_id: call.id.clone(), tool_name: call.name.clone(), content: done.content.clone(), is_error: false, timestamp: now_ms() })))
+        }
+        if before == seen.len() { return }
+        if turn + 1 == budget.turns { d.tell("Auto-learn capture stopped after ${budget.turns} model requests (autolearn.maxTurns).") }
+    }
+}
+
+priv fn still_allowed(budget: CaptureBudget, signal: omb_utils.Signal) -> bool needs { SessionModel, std.sys.Clock, std.tasks.Tasks } {
+    if signal.is_aborted() { return false }
+    let .Some(live) = SessionModel.capture_budget() else { return false }
+    live.minimum == budget.minimum && live.turns == budget.turns
+}
