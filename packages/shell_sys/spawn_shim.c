@@ -44,6 +44,7 @@ struct plan {
     int32_t ignored_low, ignored_high;  // signals to ignore: bit n - 1 for signal n
     int32_t fds, closed, limits, steps;  // how many of each follow
     int32_t forked;          // whether it opens redirections itself
+    int32_t nice;            // added to its niceness
 };
 
 struct child {
@@ -387,6 +388,8 @@ static int child_main(void *arg) {
     install_fds(c, pairs);
     for (int i = 0; i < p->closed; i++) close(closed[i]);
     umask((mode_t)p->umask);
+    // It is never less than 0, and raising it needs no right.
+    if (p->nice > 0) (void)!nice(p->nice);
 #if !defined(__APPLE__)
     if (p->raise_oom) raise_oom_score();
 #endif

@@ -39,7 +39,7 @@ A command with a builtin takes 0.4 ms from call to answer, one with a program 4 
 `process` is `exec/shell-process-worker.ts` with the arguments of `shell-process-protocol.ts`. `oracle/shell_process.py` runs it as a real process, on pipes and as the leader of a pseudo-terminal, and passed on 2026-12-24 with omb itself, but for one case: `^C` while a pipeline was starting. That was fixed afterwards, and tests in the process cover it. bash gives the same answers in its terminal cases, but that an interrupt ends bash by the signal, and this shell with 130 or 131, as upstream. When no program is in front, an interrupt ends the command and the `TERM` trap runs, not the one for `INT`, as upstream.
 
 - `--cwd` with a URL is refused, and `urlmap` in the script of `--source` is no command yet: there are no URL paths.
-- `nohup` and `setsid` are the programs of the machine, which fit a shell with a terminal. Upstream has its own there too.
+- `nohup`, `setsid` and `nice` are the programs of the machine, which fit a shell with a terminal. Upstream has its own `nohup` and `setsid` there too.
 - `^C` follows the rule of the bash manual (3.7.6): the shell waits for the program in front. If the program died of the interrupt, the shell acts on it before anything else runs, with its trap or by ending with 130; if it ended in another way, it took the interrupt for itself. Upstream looks 250 ms later whether the program is gone, and what follows it may have run by then. That look stays as a second one, for programs that end by themselves after an interrupt, and for scripts without a program in front.
 - Jobs that the command leaves in the background go on when the process ends. A terminal that closes then sends them `HUP`.
 - A `TERM` alone is the stop of a service, as in 19.9 (`9c77e1e69e`, `95556b7f86`, `4c2c1a0454`; the rest is 19.8.11). Everything that runs then gets one `TERM`, a script before the program that it waits for. What traps start later gets none. The process ends once all of it is gone, however long that takes: whoever stops the service has to send `KILL` when the time is up. Before, the process here ended with its script, which cut off the traps of jobs.
@@ -89,6 +89,7 @@ The built-in uses the current invocation after redirections, as for a numbered o
 - A shell whose command ends waits up to 1.3 seconds for programs that ignore `TERM`, so that none is left when the caller goes on. Upstream does it in the background.
 - `exec 5>file` and the like last from command to command, as upstream; so do traps, but for `EXIT`, which ends with the command it was set in.
 - `nohup --version` and `setsid --version` name omp's version.
+- `nice` is one of the shell's own commands; omp runs the program. It starts the program of that name, never a function or a utility of the shell, whose work would keep the shell's priority. Without a command, with a negative number, which needs a right, and with what GNU refuses, the `nice` on `PATH` runs. A command that the caller judges, such as `git`, is asked about behind `nice` too.
 - At most 64 shells at a time.
 - Options of the host that nobody uses here are not there: decoding of output in other character sets, speech.
 

@@ -50,7 +50,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 
 ## Files
 
-`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup` and `setsid`, `reroute` what other programs and shells are started with so that they ask about judged commands, `reach` which scripts can start one, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
+`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup`, `setsid` and `nice`, `reroute` what other programs and shells are started with so that they ask about judged commands, `reach` which scripts can start one, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
 
 ## Tests
 
