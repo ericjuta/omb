@@ -4,7 +4,7 @@ Counterparts of `strings.rs`, `column.rs` and `env.rs` in upstream's `crates/bui
 
 ## Written without upstream's source
 
-Upstream's `strings.rs` and `column.rs` follow GPL sources of GNU binutils and util-linux, and a part of `ls.rs` follows GNU coreutils. Nobody who wrote the files here has read those, the GNU programs' source, or `env.rs`. Each file comes from these:
+Upstream's `strings.rs` and `column.rs` follow GPL sources of GNU binutils and util-linux, and a part of `ls.rs` follows GNU coreutils. Nobody who wrote the files here has read those or the GNU programs' source. `env.rs` was not read either when `env.blood` was written; for the bytes of names and values (see below) the change `e9329f36` to it was, which is about upstream's own type for environment changes. Each file comes from these:
 
 | File | Written from |
 |---|---|
@@ -19,6 +19,7 @@ Upstream's utilities answered inside a small program made from omp's own crate (
 
 - `column` with a `width=` of many billions writes spaces until it is stopped; upstream hangs without output.
 - `env` says "No such file or directory" and "Permission denied" for these errors whatever words the shell's error has.
+- `env` hands a command the bytes of names and values that are not UTF-8, as omp since `e9329f36` (19.8.15). 19.8.11 replaces them with U+FFFD. The three recorded calls with such bytes have been changed by hand for it. A variable that `env` prints or inherits is text to it, as in omp.
 - `env` leaves out an inherited variable whose name contains `=`; upstream passes it on.
 
 ## Tests
