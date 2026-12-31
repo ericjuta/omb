@@ -45,6 +45,7 @@ Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11, and of 1
 - A connection has 10 seconds for its greeting; at most 32 may wait with that, and at most 1024 be connected. A client that leaves much unread for 30 seconds is given up. Upstream has no such limits.
 - `upgrade` always answers that the daemon is busy.
 - Until the first request, and not only until the first greeting, the daemon stays for three seconds at least: whoever starts it here connects once to see that it is there, and once more to ask.
+- An `open` that still waits behind another one for the same service is dropped when its connection is lost. Upstream carries it out, and so replaces what the other one has just got with a service that nobody holds. An `open` that has begun goes on, as in upstream, also when its client is gone before the daemon has read it.
 - A client learns of new completions within 100 ms, not at once.
 - A failed start is remembered without its error code.
 - At most five daemons are started in a minute by all clients together, not counting those that ended as they should. omp has no such limit.
