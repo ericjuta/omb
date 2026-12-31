@@ -20,6 +20,10 @@ The command line of omb, and the one place where all services of the program mee
 | `top_screen.blood` | the screen of the session at the top, for the questions of its agents |
 | `grep_command.blood` | `omb grep`: regex search with `omb_xfs`, independent of the agent's grep tool |
 | `toks_command.blood` | `omb toks`: file or literal text counts with `omb_utok` |
+| `secrets_cli.blood` | `omb secrets`, and for every command with credentials: where it does not run, and how a secret comes in and goes out |
+| `token_command.blood` | `omb token`: the key or the login of a provider for another program |
+| `auth_command.blood` | `omb auth export`, `import` and `key` |
+| `ssh_command.blood` | `omb ssh` and `/ssh`: the hosts in `ssh.json` |
 | `tool_once.blood`, `run_once.blood` | `omb read`, `find`, `search` and `render-system`: a session in memory that runs one tool for the user, or shows its prompt |
 | `ttsr_command.blood`, `ttsr_scan.blood` | `omb ttsr`: the rules that watch what a model writes, listed, tried on a text, and on the files of a folder |
 | `shell_console.blood` | `omb shell`: a console for the shell of `bash`, without a session |
