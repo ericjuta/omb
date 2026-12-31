@@ -8,7 +8,7 @@ databases are made here; nothing of the user's omp is read. Needs `openssl` and 
 
 It runs inside `scripts/offline`, which PORTING.md explains.
 """
-import base64, hashlib, json, os, pty, pwd, re, select, shutil, signal, socket, sqlite3, ssl, subprocess, sys, termios, threading, time, urllib.parse, urllib.request
+import base64, gzip, hashlib, json, os, pty, pwd, re, select, shutil, signal, socket, sqlite3, ssl, subprocess, sys, termios, threading, time, urllib.parse, urllib.request
 
 OFFLINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../scripts/offline")
 if "OMB_OFFLINE" not in os.environ:
@@ -171,6 +171,8 @@ def serve_connection(world, via, c, context):
                 accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
                 c.sendall(("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: %s\r\n\r\n" % accept).encode())
                 return world.serve_socket(c, path)
+            if headers.get("content-encoding") == "gzip":
+                body = gzip.decompress(body)
             world.raw = body
             status, kind, text = world.answer(via, host, method, path, headers, body.decode("utf8", "replace"))
             out = text if isinstance(text, bytes) else text.encode()
@@ -319,7 +321,7 @@ def claude():
           and "You are Claude Code, Anthropic's official CLI for Claude." in sent[0]["body"], sent[0]["body"][:300] if sent else "")
     got = h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="sk-ant-oat01-from-a-variable")
     sent = [r for r in h.world.log if r["host"] == "api.anthropic.com"]
-    check("and from a variable", len(sent) == 2 and sent[1]["headers"].get("authorization") == "Bearer " + "sk-ant-oat01-from-a-variable", sent)
+    check("and from a variable", len(sent) == 2 and sent[1]["headers"].get("authorization") == "Bearer " + "sk-ant-oat01-from-a-variable", (got, len(sent), sent[-1:]))
     h.add_codex(int(time.time() * 1000) + 3600_000)
     h.run(*SAY, "--model", CODEX, "hi")
     other = [r for r in h.world.log if r["host"] != "api.anthropic.com"]

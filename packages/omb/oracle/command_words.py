@@ -43,9 +43,9 @@ def main():
         check(f"{name}: status 2, and one line says why", r["code"] == 2 and r["out"] == "" and says in r["err"] and r["err"].strip().count("\n") == 0, r)
         check(f"{name}: no file, no request, no process", files == [] and bodies == [] and r["left"] == [], (files, bodies, r["left"]))
 
-    for words, name in ((["search", "door"], "search"), ([*MODEL, "-p", "commit"], "commit"), (["--profile", "work", "update"], "update")):
+    for words, name in ((["bench", "door"], "bench"), ([*MODEL, "-p", "commit"], "commit"), (["--profile", "work", "update"], "update")):
         stops(words, LACKS % (name, name))
-    stops(["list"], "omb has no commands for plugins yet, so not `list` either.")
+    stops(["list"], "`omb list` is no command. Use `omb plugin list`.")
     stops(["-p", "ps"], "`ps` goes first: omb ps.")
     stops(["-p", "stats"], "`stats` goes first: omb stats.")
     stops([*MODEL, "-p", "/usage"], "omb runs /usage only when you type it on the screen, and did not send it to the model")
