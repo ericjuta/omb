@@ -36,6 +36,7 @@ Upstream loses work in these cases, or fails.
 - **Patches** that touch a `.git` directory are refused, as git does.
 - **`worktree_remove`** removes only what is registered at that path in this repository, with `force` too. It refuses the main worktree, directories inside a worktree, copied and moved worktrees, worktrees of other repositories, submodules and symbolic links, in git's words where git has any. Upstream deletes them, and with a copy also the registration of the original. git itself follows a link. A failed `worktree_add` cleans up after itself.
 - **`clone_repository`** that fails leaves a target alone that held files before. Upstream deletes it.
+- **Worktrees that are not cloned** give the reason as in 19.9.1: none when the disk cannot clone and nobody asked for it, so that every new worktree on such a disk does not come with a warning.
 - **Pinned clones** are those of 19.9.x, ahead of the pin: upstream `c520410e` takes a full commit id only and compares HEAD with it, because `git checkout <id>` prefers a branch of that name. Here the files of the tip are not written first either.
 - **What may be cloned** is narrower than upstream, which gives git any address and all variables:
   - Only `https`, `ssh` and `git@host:path` count, also after a redirect or an `insteadOf` of the user's settings. An address with a password, a token or a query is refused.
@@ -79,7 +80,7 @@ The formats are those of jj-lib 0.47. Another kind of store or working copy is r
 
 ## Tests
 
-All 167 upstream tests are ported, and the three of `c520410e` about pinned clones. `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path` is “staging a decomposed name keeps the composed index spelling” in `mutate_tests.blood` on macOS.
+All 167 upstream tests are ported, the three of `c520410e` about pinned clones, and the two of 19.9.1 about the reason for a worktree that is not cloned. `stage_all_does_not_add_nfd_duplicate_of_nfc_index_path` is “staging a decomposed name keeps the composed index spelling” in `mutate_tests.blood` on macOS.
 
 The rest cover what upstream leaves to its libraries: the formats of index, objects, operation log and views, interrupted operations, repositories of other users, and conflicts.
 
