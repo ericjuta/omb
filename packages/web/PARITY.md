@@ -1,8 +1,8 @@
 # omb_web parity
 
-Ports upstream `crates/web` (`omp-web`) at 19.8.11: HTML parsing, the reader selection, the Markdown, math and plain-text writers, text decoding, the web reader and its site handlers.
+Ports upstream `crates/web` (`omp-web`) at 19.9.1: HTML parsing, the reader selection, the Markdown, math and plain-text writers, text decoding, the web reader and its site handlers.
 
-Nothing is missing. All 418 upstream tests are ported under their own names, with the same inputs and expectations (three e-mail addresses aside), plus 37 of ours.
+Nothing is missing. All 421 upstream tests are ported under their own names, with the same inputs and expectations (three e-mail addresses aside), plus 37 of ours.
 
 ## Differences
 
@@ -18,7 +18,7 @@ Nothing is missing. All 418 upstream tests are ported under their own names, wit
 
 ## Checks against upstream
 
-The Rust crate, built from the upstream sources, answers the same inputs:
+The Rust crate, built from the upstream sources of 19.8.11, answers the same inputs. What 19.9.1 changed since (a linked document, versions of preprints and of packages on PyPI) has upstream's tests only:
 
 | Part | Compared | Differences |
 |---|---|---|
