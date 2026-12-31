@@ -23,10 +23,16 @@ Of the scheduler and the commands, upstream's functions that name a source of ba
 
 The session that wrote the scheduler had seen upstream's versions of three things before it was clear that they are on the list: the text of `time`, the `RETURN` trap and how often a `CHLD` trap runs. Another session that never opened upstream wrote them (`hooks.blood`), from the manual and the output of bash.
 
+## Taken from 19.9 before the pin moves
+
+The pin is 19.8.11. These changes of 19.9 are here already. Some of them are in functions that were not opened, see above: of those only the lines that the commits change were read, and what stands here was written over this engine and compared with bash 5.3.
+
+- `4b1047f97b` and `1666bd12f1`: a job that is a subshell runs it itself, so `kill $!`, its traps and `wait` meet the subshell. The number of a pipeline is that of its last command, also when that is no program; `kill` of it finds nobody once that command has ended. A number reaches one process, and `%1` the whole job. `!` before a job changes nothing but that `set -e` lets the job fail, and `lastpipe` does not hold for it. `CONT` lets a stopped process go on also when it is trapped.
+
 ## Checked against bash 5.3
 
 - `fixtures/expand.txt`: 3,594 scripts, 3,000 of them generated, with expansions of every operator over strings, arrays and parameters, under 8 values of `IFS` and 5 options.
-- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,037 do; `fixtures/run_skips.txt` lists the other 121 with a reason for each.
+- `fixtures/run.txt` and `fixtures/run_signals.txt`: 4,158 scripts, most of them generated, with control flow, functions, pipelines, jobs, traps, redirections and signals, under 9 options. Output, status and the line numbers of messages have to match, and nothing may stay open. 4,038 do; `fixtures/run_skips.txt` lists the other 120 with a reason for each.
 - `fixtures/job_control.txt`: 118 scripts about `set -m`, jobs that stop and go on, `jobs`, `fg`, `bg`, `disown`, `suspend`, `wait`, and what bash says about commands that a signal ended. All match but one: after `disown -r` bash marks no job as the current one. Scripts whose answer changes from run to run in bash are not among them.
 - `fixtures/builtins.txt`: 466 scripts about every builtin that is here, `set -x`, prompts, name references, lists, errors in subscripts and traps while `read`, `select` and `mapfile` wait, in a directory with links. About 220 of them are those of upstream's suites. All match but the two that `run_skips.txt` lists.
 - `hooks_tests.blood`: about 45 more scripts about `time` and traps.
@@ -152,12 +158,12 @@ The scripts of the suites `getopts` 5, `vars` 51, `expand` 53, `executor` 14 of 
 
 - `executor`: the two about a host's fallback and about commands that a host leaves to `PATH`;
 - `expand`: one whose files are in `/dir`;
-- `kill`: signals of macOS, and a job that ends while its shell is stored;
+- `kill`: signals of macOS;
 - `kill -l RTMAX-30`: bash 5.3.15 calls it invalid, upstream and this engine say 34;
 - `vars`: two bare `declare -p`, whose list names the machine; computed variables are not in it here;
 - `coproc_jobs` and `orphan_jobs`: those whose order bash leaves open.
 
-All 12 tests of the suite `jobs` are in `jobctl_tests`.
+All 12 tests of the suite `jobs` are in `jobctl_tests`; the two that came with 19.9, and those of `kill` about jobs, are in `kill_tests`.
 
 New are `expand_tests` with its fixture, the fixtures of `invocation` and `jobs`, and the tests of `fsreq` and `fdreq`; upstream tests the last two only through zsh's builtins.
 
