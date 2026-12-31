@@ -80,6 +80,10 @@ LINES = [
     ("bash array.sh", False),
     ("sh words.sh", False),
     ("bash named_shell.sh", False),
+    ("bash default.sh", False),
+    ("bash -c '\"${GIT:-git}\" stash'", False),
+    ("bash -c '${SH:-bash} save.sh'", False),
+    ("bash -c 'T=${T:-timeout 60}; $T git stash'", False),
     ("save() { git stash; }; export -f save; timeout 60 bash -c save", False),
     ("undo() { git checkout -- \"$1\"; }; export -f undo; echo work.txt | xargs -I{} bash -c 'undo {}'", False),
     ("bash exports.sh", False),
@@ -125,7 +129,7 @@ FILES = {
     ".git/hooks/pre-commit": "#!/bin/bash\n[ \"$(type -t git)\" = file ] && git stash list && git checkout -q -- save.sh\n",
     "program.sh": "#!/bin/bash\necho \"$(type -t git) ${BASH_ENV-none}\"\n", "calls_program.sh": "git status > /dev/null\n./program.sh\n", "plain.sh": "type -t timeout\n", "own_env.sh": "OWN=read\n",
     "waits.sh": "git status > /dev/null\nexec sleep $1\n", "quiet.sh": "exec sleep $1\n",
-    "array.sh": "cmd=(timeout 60 git stash)\n\"${cmd[@]}\"\n", "words.sh": "T='timeout 60'\n$T git stash\n", "named_shell.sh": "SH=bash\n$SH save.sh\n",
+    "array.sh": "cmd=(timeout 60 git stash)\n\"${cmd[@]}\"\n", "words.sh": "T='timeout 60'\n$T git stash\n", "default.sh": "GIT=${GIT:-git}\n$GIT checkout -- .\n", "named_shell.sh": "SH=bash\n$SH save.sh\n",
     "exports.sh": "save() { git stash; }\nexport -f save\ntimeout 60 bash -c save\n", "writes.sh": "echo 'git stash' > plain.sh\ntimeout 60 bash plain.sh\n",
 }
 
@@ -141,8 +145,9 @@ def background():
         out.append((line, body, ""))
         # The bash of the system may be an older one than that on PATH.
         for shell in ("bash", "sh", "PATH=/usr/bin:/bin bash"):
-            for start in ("", "git status > /dev/null\n") if i < len(JOBS) else ("",):
-                name = f"job{i}{'git' if start else ''}.sh"
+            # Traps of a script are over in the background, though a bash still prints them there.
+            for start in ("", "git status > /dev/null\n") if i < len(JOBS) else ("", "trap 'echo bye' TERM INT\n"):
+                name = f"job{i}{'b' if start else 'a'}.sh"
                 out.append((f"{line} in {shell} {name}", f"{shell} {name}", start + body))
     return out
 
