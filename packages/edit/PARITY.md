@@ -32,7 +32,7 @@ omp's host truncates a file and writes into it. `EditWriter.Disk` differs on pur
 
 An edit changes only what it was asked to change. `exact_bytes_tests.blood` checks this for all modes with tabs, blanks at the end of rows, both line endings, a byte order mark and a missing last newline. For that, omb differs from upstream:
 
-- In a file with both `\r\n` and `\n`, every line that an edit leaves alone keeps its ending. A new line gets that of the line whose place it takes, or of the one above. Upstream writes the whole file with the kind that comes first.
+- In a file with both `\r\n` and `\n`, every line that an edit leaves alone keeps its ending. A new line gets that of the line whose place it takes, or of the one above. Upstream writes the whole file with the kind that comes first. One limit: which lines were left alone is found by comparing the texts before and after. When neighbouring lines have the same text but different endings, and the edit removes or adds one of them, the one that stays can get the ending of the other.
 - A hunk that only removes rows removes them with their line break. In the mode `patch`, without context, upstream leaves a blank row in their place, and one line break when nothing else is left of the file.
 - When a patch removes the last row of a file without a final newline, the blank rows above it stay. Upstream removes them too.
 - When `patch` finds a hunk only after it has collapsed repeated rows, the unchanged ones left keep the text of the file too. Upstream adapts them to the patch.
@@ -45,7 +45,8 @@ Other differences:
 - An unchanged notebook cell keeps its numbers beyond the precision of a double, and its `\r\n`. Upstream rounds and rewrites them.
 - Arguments in JSON nested deeper than 256 levels are not repaired while they arrive.
 - In the modes `apply_patch` and `patch`, an added row that has the text of an old row at another indentation keeps the indentation of the patch, also when the hunk matched only loosely. Upstream then gives it the indentation of the old line, so a hunk that moves a line in or out can leave it where it was.
-- In the mode `patch`, a hunk is refused when one of its removed blank rows would fall on a line with text. When the file lacks the blank line, upstream deletes the line next to the hunk, or joins it to the new text if the hunk has no context.
+- In the mode `patch`, a hunk is refused when one of its blank rows would fall on a line with text, and the row is removed or a row below it is added or removed. When the file lacks the blank line, upstream deletes the line next to the hunk, joins it to the new text if the hunk has no context, or puts the new row below a line that the hunk does not name. An unchanged blank row at the end of a hunk, with no change after it, is accepted as in upstream.
+- A refusal shows a row of up to 240 characters whole. Of a longer one it says how long it is and, in `apply_patch`, at which character the first difference is. Upstream cuts rows after about 80 characters. omb hides secrets in the finished message, where it would not recognize a part of one.
 - In the retry that `sloppy` suggests for a missed find of several lines, a blank first row never takes in the text of the line above it.
 
 Kept from upstream, though you may not expect it:
@@ -62,6 +63,6 @@ All tests of upstream are here, some of them joined into one, but for three: `pl
 
 Added: `disk_writer_tests.blood` lets calls of the filesystem fail or change the file in between. `oracle_tests.blood` runs 300 generated edits, 60 for each mode, of which upstream refuses 132, and compares previews, replies, refusals and files with those of upstream. `fixtures/oracle.rs` made them. With `OMB_EDIT_ORACLE` it runs a longer file.
 
-`fixtures/oracle.jsonl` was recorded from `crates/edit` of 19.9.1, but with `crates/diff` and the other crates of 19.8.11: 19.9.1 takes its diff from `stencil-diff`, which is in another repository and was not at hand. Case 221 was changed by hand, because omb leaves no blank row there. Of 15,000 further edits, 80 differed, each for a reason named under "Behaviour".
+`fixtures/oracle.jsonl` was recorded from `crates/edit` of 19.9.1, but with `crates/diff` and the other crates of 19.8.11: 19.9.1 takes its diff from `stencil-diff`, which is in another repository and was not at hand. Case 221 was changed by hand, because omb leaves no blank row there. Of 15,000 further edits, 80 differed, each for a reason named under "Behaviour". That was before hunks with an unchanged blank row on a line with text were refused and long rows were no longer cut; the comparison was not made again since.
 
 `fixtures/apply_patch/scenarios` is from OpenAI Codex, under Apache-2.0; its licence is beside it.
