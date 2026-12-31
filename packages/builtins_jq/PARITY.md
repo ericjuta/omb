@@ -23,6 +23,8 @@ Port of `jq.rs` and `jq-help.txt` in upstream's `crates/builtins` (omp 19.8.11).
 
 The tests of `jq.rs` are ported, but those that check Rust: deep recursion on a thread with a small stack (here the same programs run on the shell's stack), the mapping of a file truncated after it was read (omb reads files, never maps them), and that each value is one write. The test of a failed write writes to `/dev/full`. Tests of omb's own: memory and cancellation with small heaps (`jq_limits_tests.blood`), `--stream`, `--stream-errors`, `--seq` and lines longer than jq's chunks against jq 1.8.2's answers, modules, data files, `modulemeta`, `get_search_list` and `~/.jq`, and `tonumber`.
 
+The test of a cancel waits for the first output of the filter.
+
 Not proven:
 
 - `--seq` and `--stream` beyond the recorded cases.

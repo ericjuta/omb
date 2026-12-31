@@ -52,6 +52,8 @@ Upstream looks up the lists of `-t`, `-u`, `-U` and `-G` while it reads the word
 
 The tests of the files above are ported, but those that check Rust or tokio: that a `pidwait` holds no thread of the blocking pool (here a test waits for an end and a cancellation instead), that the chain stays in inline storage, the parsing of macOS's `KERN_PROCARGS2`, `ps`'s start times of pid 1 against macOS's `/bin/ps`, `top`'s load and CPU lines of macOS, and `lsof`'s tests of macOS. `lsof`'s test that a device pair does not make a mount point calls `is_mount_point`, which needs a host of the shell here; the tests of `mount_root` (the kernel's answer it takes) and of a file operand beside another open file cover it. `lsof`'s test of a UDP socket uses a child of bash that holds one through `/dev/udp`, as omb opens no UDP socket of its own; the tests of the cwd row and of `-c` use a child `sleep`, not this process. The test of `sys::env_value`, `ignores_hangup` and `output_file` belongs to `omb_natives_sys`, where those live. Upstream's tests of the guard send `SIGCONT` across the user's whole process table; here they choose from made-up tables and send nothing, and every test that signals selects only its own children (`-P`). Tests of omb's own: the other shells of one omb, `pkill` refusing an ancestor and never selecting this process, `-q`, pidfiles, usage errors and help.
 
+The test of a cancelled `top` waits for the first snapshot.
+
 Not proven:
 
 - A process whose `stat` is not UTF-8 is left out of the snapshot, as upstream reads it as text.
