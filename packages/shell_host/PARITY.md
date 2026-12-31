@@ -60,10 +60,23 @@ Upstream knows the plain spellings of the descriptors only, by their text. What 
 
 - The tests of `[` and `[[` ask the shell's descriptors in every spelling, but for `[ -L ]`, which asks the system.
 - Utilities that omb runs itself, such as `stat`, `realpath` and `readlink`, find the shell's descriptors by every way to the directory (`/proc/$$/fd/N`, `d/N`); `realpath` and `readlink` name one `omp-descriptor://N`. Through a link to one of them `cat` fails, and `stat -L` and `realpath` tell of omb's.
-- Listings tell of omb: `ls /proc/$$/fd` and globs of `/proc/self/fd/*` have its numbers, but for the one that the listing itself needed, and `/proc/self/{comm,status,maps,exe}` are omb's.
+- Built-in `ls /proc/$$/fd` lists the open numbers passed to the utility, including `exec` redirections. `/proc/self/fd`, `/proc/thread-self/fd`, `/dev/fd` and links to the directory give the same list. `-l` names a borrowed file `omp-descriptor://N`. `-L` asks that file for its metadata. A real child's `/proc/PID/fd` remains the child's.
+- Globs of `/proc/self/fd/*` still use omb's numbers. `/proc/self/{comm,status,maps,exe}` are omb's too.
 - `$BASHPID` of a subshell is no process, so nothing is below `/proc/$BASHPID` there.
 - The user's terminal opens by its name (`/dev/pts/N`), for reading too. `/dev/console` needs root.
 - A program that the shell starts runs as the same user and can read `/proc/$PPID/environ`, which is omb's. Both are so with the installed bash as a child of omb.
+
+### Which descriptors `ls` sees
+
+Compared on Linux with bash 5.2.21 and GNU `ls` 9.4 (`descriptor_listings` in `native_utilities_tests`). Each bash script continues after `ls` so that `$$` still names the shell. With only 0, 1 and 2 open at the start:
+
+| Script | Built-in `ls` | bash and `/bin/ls` |
+|---|---|---|
+| `exec 87<f; ls -1 /proc/$$/fd; :` | 0, 1, 2, 87 | 0, 1, 2, 87 |
+| `exec 87<f; ls -1 /proc/$$/fd 87<&- 6<f; :` | 0, 1, 2, 6 | 0, 1, 2, 87 |
+| `(exec 87<f; ls -1 /proc/$$/fd); :` | 0, 1, 2, 87 | 0, 1, 2 |
+
+The built-in uses the current invocation after redirections, as for a numbered operand. It has no separate table for the parent named by `$$`. It does not show an extra descriptor for reading the directory, which GNU `ls` shows for `/proc/self/fd`. An explicit `/bin/ls` or a fallback to `PATH` runs outside this view. A synthetic `$$` has no kernel directory there (status 2). A real PID names the actual process.
 
 ## Other differences from upstream
 
