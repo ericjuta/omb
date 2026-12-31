@@ -85,7 +85,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 | A repository whose package calls itself like an installed plugin | takes its place, with its settings | refused, unless the plugin came from the same repository |
 | Installing a plugin or feature again that is off | turned on | a question, also for files that were approved before. An upgrade leaves it off |
 | A state without `enabled`, or with `null` there | off for a session; installing it again from a marketplace turns it on | off; installing it again leaves it off |
-| Installing a plugin of a marketplace again that is off in `omp-plugins.lock.json` alone | its extensions stay off, and its servers, hooks and skills on | all of it is off, as the question says, and none of its code is tried |
+| Installing a plugin of a marketplace again that is off in one of `omp-plugins.lock.json` and `installed_plugins.json` alone | with the first alone, its servers, hooks and skills stay on; with the second alone, its extensions stop without a word | all of it is off and none of its code is tried. That is a question also when the files are the same, and it names what runs now and will stop |
 | A registry that variables or settings choose | used without a word | used, and the question and the receipt name its server, with the number that Bun gives to its whole address. Another one than before is new. When Bun leaves no sign of the registry, as with its cache turned off in `bunfig.toml`, the question says that omb cannot tell, each time |
 | A version that is no version | shown as it is | `unknown` in the question |
 | A tag that names another commit than before | no word | the question says that it has moved |
