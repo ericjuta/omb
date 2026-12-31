@@ -122,6 +122,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/autonomy.py <empty scratch directory> <omb program>` plays a session in the mode `yolo` with `bash.gitGuard` on, in which nobody presses a key after `/goal set`: programs in heredocs that only speak of git, git in every plain way of writing it, and a project whose question stays open. No call may wait, the goal must be reached, and what git would throw away must still be there. It does so with omb's own shell and with bash.
 
+`oracle/guard_verdicts.py <empty scratch directory> <omb program> <omp program>` gives omp and omb the same fifty command lines with `bash.gitGuard` on, such as `timeout 60 git stash` and `bash -c 'git stash'`, and compares what became of the files. Play it when something changes in how a shell starts programs or in the guard.
+
 `oracle/dials.py <empty scratch directory> <omb program>` plays `/shake`, `/force`, `/sampling` and `/skillful`: what the next requests have and lack, that a forced call still waits for a yes, what is left after `-c`, and that `-p` refuses all of them.
 
 `oracle/search_cap.py <empty scratch directory> <omb program>` looks that a web search with a key is refused at the cost limit, and that one without a key is sent all the same.

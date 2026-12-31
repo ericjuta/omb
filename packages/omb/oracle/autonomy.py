@@ -37,8 +37,9 @@ CALLS = [
     # A function that an earlier command made.
     ("bash", {"command": "gs() { command git stash; }; echo made"}, "made", ""),
     ("bash", {"command": "gs"}, "git stash is blocked", ""),
-    ("bash", {"command": "env git stash", "name": "envy"}, "cannot judge git that `env` starts", ""),
-    ("bash", {"command": "env git stash", "pty": True}, "cannot judge git that `env` starts", ""),
+    ("bash", {"command": "env git stash", "name": "envy", "ready": {"log": "stash is blocked"}}, "git stash is blocked", ""),
+    ("bash", {"command": "timeout 9 git stash", "pty": True}, "git stash is blocked", ""),
+    ("bash", {"command": "timeout 9 bash -c 'git stash'; echo done"}, "git stash is blocked", ""),
     ("bash", {"command": "bash --norc -i", "name": "term", "ready": {"log": "[$#]"}}, "term", "requires approval"),
     ("write", {"path": "proc://term", "content": "echo \"command $((40 + 2))\" `echo git`\n"}, "", "blocked"),
     ("write", {"path": "proc://term", "content": "git stash\n"}, "with the tool `bash`", 'Tool "bash" is blocked'),
