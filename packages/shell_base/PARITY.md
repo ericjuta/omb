@@ -16,7 +16,7 @@ zsh's option table and its bucket hash come from zsh: `LICENSE-ZSH`.
 |---|---|
 | `Arc<dyn Host>`, `Box<dyn Task>`, … | services with ids; one host per `provide` scope |
 | `Context`, `Waker` | `Waker` names a bell of `Bells`, which also watches descriptors and an alarm |
-| `FdRef` (`Arc`) | a copied name with counts in `Fds` |
+| `FdRef` (`Arc`) | a copied name with counts in `Fds`. `vfs_read_dir_apart` asks the file owner for a guarded directory listing without exporting a raw handle. |
 | `CowMap`, `PVec` | layers in an arena, `CowMaps`; released by hand |
 | `StateStore` trait | the one implementation, a struct |
 | visitor closures (`scan`, `diff`) | lists |
