@@ -182,6 +182,9 @@ macOS can hide the environment of Apple programs. Before reaping Bash, omb recor
 - **Not judged**, but in omp:
   - git whose name comes only from data: `x=gi; ${x}t stash`, `eval "$x"`, or `xargs -a list env` where only `list` says `git`.
   - git behind `watchexec`, `entr -s`, and `system()` of `awk` and `perl`, when such a program of the machine runs them: in a script, in the background or with `bash.engine: bash`.
+  - in a script, in `bash -c`, and with `bash.engine: bash`: a program in front of git, or a shell, that stands in an array or a variable (`cmd=(timeout 60 git stash); "${cmd[@]}"`, `SH=bash; $SH save.sh`).
+  - a function that runs git and was handed on with `export -f`, when a shell below calls it: `export -f undo; xargs bash -c 'undo ..'`.
+  - in the same places, a script that the command itself writes and then runs, when a file of that name was there before and had no git: omb reads the old one.
   - a shell with `-i`, and a bash that reads what a person types.
   - `$(command -v git) stash` in omb's own shell, where that is a path. omp gives the name.
 - **Judged in omb only:** `timeout 60 git .. &`, `nohup sh -c 'git ..' &`, and, with `bash.engine: bash`, git behind `env -i`, which takes away the variable that turns the guard on.
