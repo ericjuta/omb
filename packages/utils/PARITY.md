@@ -189,6 +189,10 @@ Windows, musl and WebAssembly code is left out everywhere and is not listed agai
 
 - Handlers are cancelled when the connection closes; upstream lets them run on.
 
+## Limits of time in tests
+
+The limits of two seconds for `marked` and `math-delimiters` count the time that the thread worked (`/proc/thread-self/schedstat`), and the time by the clock where the system does not tell.
+
 ## Dropped tests
 
 | Upstream test | Reason |
