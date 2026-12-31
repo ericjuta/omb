@@ -25,7 +25,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 - Whoever starts a command reads its output meanwhile. A command that writes to a full pipe waits.
 - `stop` ends a command with `TERM` or `KILL`, `stop_and_wait` with the one and a second later the other. Jobs of earlier commands go on.
 - `ShellSetup.judged` names commands that the user of the hall decides about: take them with `take_questions` and answer with `rule`. The shell asks after it has expanded the command, also in functions, substitutions and behind `command`; not for a path such as `/usr/bin/git`, nor for `exec git`.
-- `ShellSetup.through` names the program that asks about a judged command which a program starts and not the shell (`timeout 60 git ..`, `bash -c`): `Reroute` puts it in front of that command when the program starts. omb gives its own worker, `omb_ca_exec.run_guarded_command`.
+- `ShellSetup.through` names the program that asks about a judged command which a program starts and not the shell (`timeout 60 git ..`, `bash -c`): `Reroute` puts it in front of that command when the program starts, and in front of a shell that has such a command in reach, also through the scripts that it calls. The program then asks `Reroute.shell_start` how that shell starts. omb gives its own worker, `omb_ca_exec.run_guarded_command`.
 - `copy_state` gives the state at the end of the last command, also while the next one runs. A shell opened with it is a copy, and `adopt` gives the first one what the copy changed.
 
 ## The shell of a whole process
@@ -50,7 +50,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 
 ## Files
 
-`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup` and `setsid`, `reroute` what other programs and shells are started with so that they ask about judged commands, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
+`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup` and `setsid`, `reroute` what other programs and shells are started with so that they ask about judged commands, `reach` which scripts can start one, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
 
 ## Tests
 

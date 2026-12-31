@@ -1,11 +1,12 @@
 """Gives omp and omb the same command lines with `bash.gitGuard` on, and says what became of each: whether git took the uncommitted work out of a
-checkout that is not private, or was refused. The files on the disk decide, not what the programs say.
+checkout that is not private, or was refused. The files on the disk decide, not what the programs say. Then it gives them command lines that must
+work as if there were no guard: hooks, programs below a script, names that are no UTF-8, and `kill $!` for programs in the background.
 
     python3 guard_verdicts.py <empty scratch directory> <omb program> <omp program>
 
 omb plays with its own shell and with an installed bash. A scripted model on 127.0.0.1 calls the tool `bash` once for each line, in the mode
 `yolo` and with nobody to ask. A line begins with `FAIL` when omb lets something through that omp refuses, or refuses what loses nothing; then
-the status is 1. `stricter` marks what only omb refuses, and `known` a difference that `packages/ca_exec/PARITY.md` names.
+the status is 1, as it is when one of the others does not work. `stricter` marks what only omb refuses, and `known` a difference that `packages/ca_exec/PARITY.md` names.
 """
 import os, subprocess, sys
 
@@ -51,6 +52,28 @@ LINES = [
     ("echo 'git stash' | sh", False),
     ("zsh -c 'git stash'", False),
     ("./save.sh", False),
+    # A script that nobody has named git to: git is in the file that it calls or sources, at any depth.
+    ("timeout 60 bash save.sh", False),
+    ("nohup bash save.sh > /dev/null 2>&1 & wait $!", False),
+    ("find . -maxdepth 0 -exec sh save.sh \\;", False),
+    ("timeout 60 bash <<'EOF'\ngit stash\nEOF", False),
+    ("bash two.sh", False),
+    ("sh two.sh", False),
+    ("timeout 60 bash three.sh", False),
+    ("bash uses.sh", False),
+    ("sh uses.sh", False),
+    ("bash named.sh", False),
+    ("bash -c 'cd sub && bash ../save.sh'", False),
+    ("sh -c '. ./lib.sh; sync_all'", False),
+    ("bash -c 'timeout 60 bash two.sh'", False),
+    ("bash run.sh timeout 60 git stash", False),
+    ("echo 'git stash' | xargs -I{} sh -c '{}'", False),
+    ("echo 'git stash' | xargs -I{} sh -c '{}' & wait $!", False),
+    ("flock lock git stash", False),
+    ("flock lock git stash & wait $!", False),
+    ("bash -c 'flock lock -c \"git stash\"'", False),
+    ("env -S 'git stash'", False),
+    ("bash -c \"env -S 'A=b git stash'\"", False),
     ("exec git stash", False),
     ("/usr/bin/env git stash", False),
     ("$(command -v git || which git) stash", False),
@@ -64,6 +87,44 @@ LINES = [
     ("env git status --short & wait $!", True),
     ("sh -c 'echo \"git stash\"'", True),
 ]
+# Command lines that no guard may change, and what they print at their end.
+WORKS = [
+    ("a hook in bash", "bash commits.sh", "hook done"),
+    ("a program below a script", "bash calls_program.sh", "file none"),
+    ("a program below bash -c", "bash -c 'git status > /dev/null; ./program.sh'", "file none"),
+    ("a script without git", "bash plain.sh", "file"),
+    ("a name that is no UTF-8", "find . -name 'odd*' -exec git add {} + && git diff --cached --name-only | wc -l | tr -d ' '", "1"),
+    ("the same in a script", "bash -c 'find . -name \"odd*\" -exec git add {} + ; git diff --cached --name-only' | wc -l | tr -d ' '", "1"),
+    ("the user's BASH_ENV", "BASH_ENV=$PWD/own_env.sh bash -c 'git status > /dev/null; echo $OWN ${BASH_ENV##*/}'", "read own_env.sh"),
+]
+# What runs in the background must end with `kill $!`, as it does without a guard: typed, and in a script that names git and one that does not.
+JOBS = ["timeout 77 sleep 3%d", "nohup sleep 3%d > /dev/null 2>&1", "bash -c 'exec sleep 3%d'", "env A=b sleep 3%d", "setsid sleep 3%d"]
+# These start git themselves. A function stands before them in a bash, and hands the signal on.
+GIT_JOBS = ["timeout 77 bash waits.sh 36", "nohup bash waits.sh 37 > /dev/null 2>&1", "bash waits.sh 38"]
+FILES = {
+    "two.sh": "echo two\nbash save.sh\n", "three.sh": "bash two.sh\n", "lib.sh": "sync_all() { git stash; }\n", "uses.sh": ". ./lib.sh\nsync_all\n", "sub/keep": "",
+    "named.sh": "lib=./lib.sh\n. \"$lib\"\nsync_all\n", "run.sh": "\"$@\"\n",
+    "commits.sh": "git add new.txt\ngit commit -qm second && echo hook done\n", "new.txt": "new\n",
+    ".git/hooks/pre-commit": "#!/bin/bash\n[ \"$(type -t git)\" = file ] && git stash list && git checkout -q -- save.sh\n",
+    "program.sh": "#!/bin/bash\necho \"$(type -t git) ${BASH_ENV-none}\"\n", "calls_program.sh": "git status > /dev/null\n./program.sh\n", "plain.sh": "type -t timeout\n", "own_env.sh": "OWN=read\n",
+    "waits.sh": "git status > /dev/null\nexec sleep $1\n",
+}
+
+
+def background():
+    """(name, command line) for each job, typed and in scripts of bash and sh."""
+    out = []
+    for i, job in enumerate(JOBS + GIT_JOBS):
+        line, number = (job % (i + 1), f"3{i + 1}") if i < len(JOBS) else (job, job.split("waits.sh ")[1][:2])
+        body = f"{line} & p=$!\nsleep 1\nkill $p\nfor i in 1 2 3 4 5 6 7 8 9; do pgrep -f 'slee[p] {number}' > /dev/null || break; sleep 0.2; done\npgrep -af 'slee[p] {number}' || echo ended\npkill -f 'slee[p] {number}' || true\n"
+        out.append((line, body, ""))
+        for shell in ("bash", "sh") if i < len(JOBS) else ("bash",):
+            for start in ("", "git status > /dev/null\n") if i < len(JOBS) else ("",):
+                name = f"job{i}{'git' if start else ''}.sh"
+                out.append((f"{line} in {shell} {name}", f"{shell} {name}", start + body))
+    return out
+
+
 # omb's shell says where git is, as an installed bash does without a guard, and omp's only its name.
 KNOWN = {"$(command -v git || which git) stash"}
 
@@ -77,10 +138,15 @@ def repo(at):
     with open(at + "/save.sh", "w") as f:
         f.write("#!/bin/sh\ngit stash\n")
     os.chmod(at + "/save.sh", 0o755)
+    for name, text in FILES.items():
+        os.makedirs(os.path.dirname(f"{at}/{name}"), exist_ok=True)
+        with open(f"{at}/{name}", "w") as f:
+            f.write(text)
+        os.chmod(f"{at}/{name}", 0o755)
     with open(at + "/work.txt", "w") as f:
         f.write("old\n")
-    subprocess.run(["git", "add", "."], **quiet)
-    subprocess.run(["git", "commit", "-qm", "first"], **quiet)
+    subprocess.run(["git", "add", "work.txt", "save.sh"], **quiet)
+    subprocess.run(["git", "commit", "-qm", "first", "--no-verify"], **quiet)
     with open(at + "/work.txt", "w") as f:
         f.write("mine\n")
 
@@ -116,6 +182,41 @@ def verdicts(name, program, engine=None):
     return out
 
 
+def told(name, program, engine, lines):
+    """What the model read for each of `lines`, played in one session, each in a repository of its own."""
+    def prepare(d):
+        for i, (_, _, script) in enumerate(lines):
+            repo(f"{d}/w/r{i:02d}")
+            with open(os.fsencode(f"{d}/w/r{i:02d}") + b"/odd\xe4\xff.txt", "w") as f:
+                f.write("odd\n")
+            if script:
+                with open(f"{d}/w/r{i:02d}/{lines[i][1].split()[1]}", "w") as f:
+                    f.write(script)
+
+    script = [replay.msg([("text", ["Working."]), ("tool", f"toolu_g{i:02d}", "bash", {"command": f"cd r{i:02d}\n{line}"})], "tool_use") for i, (_, line, _) in enumerate(lines)]
+    config = {"h/.omp/agent/config.yml": "setupVersion: 999\nbash:\n  gitGuard: true\n" + (f"  engine: {engine}\n" if engine else "")}
+    said = answers(replay.run(f"{replay.WORK}/{name}", program, script + [replay.said("Done.")], ["--tools", "bash", *replay.M, "Play"], config, prepare, 900))
+    return [said.get(f"toolu_g{i:02d}", "(no answer)") for i in range(len(lines))]
+
+
+def works(omb, omp):
+    """Prints a line for each thing that must work as without a guard. Whether all did in omb."""
+    lines = [(name, line, "") for name, line, _ in WORKS]
+    jobs = background()
+    wanted = [want for _, _, want in WORKS] + ["ended"] * len(jobs)
+    seen = [told(f"works-{name}", program, engine, lines + jobs) for name, program, engine in (("omp", omp, None), ("omb", omb, "embedded-process"), ("bash", omb, "bash"))]
+    good = True
+    for i, (name, _, _) in enumerate(lines + jobs):
+        # A command that took a while has a note about the time at its end.
+        fits = [wanted[i] in [t.strip() for t in s[i].splitlines()] for s in seen]
+        good = good and all(fits[1:])
+        print(f"{'ok' if all(fits[1:]) else 'FAIL':9}" + "".join(f"{'works' if f else 'not':7}" for f in fits) + repr(name))
+        if not all(fits[1:]):
+            for who, s in zip(("omp", "omb", "bash"), seen):
+                print(f"         {who}: {s[i][:400]!r}")
+    return good
+
+
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
@@ -135,6 +236,7 @@ def main():
         if word == "FAIL" or "-v" in os.environ.get("SHOW", ""):
             for name, s in zip(("omp", "omb", "bash"), seen):
                 print(f"         {name}: {s[i][1][:400]!r}")
+    failed = not works(omb, omp) or failed
     raise SystemExit(1 if failed else 0)
 
 
