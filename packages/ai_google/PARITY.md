@@ -4,6 +4,8 @@ Ports the Google family of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11
 
 A request has the same address, headers and JSON text as upstream's for the same call. Events, messages, retries and error texts are the same too.
 
+Newer than 19.8.11 on purpose: a call of Ollama gets an id of its own, as in omp 19.9.x (`fc0296d02`, #23520). 19.8.11 named it after its place in the reply, so replies shared ids. Ollama is never sent the id, so requests stay the same.
+
 ## Another shape
 
 | pi-ai | omb_ai_google |
@@ -42,10 +44,12 @@ For agy:
 |---|---|---|
 | `calls.txt` | the calls of upstream's tests | `record-preload.ts`, `calls.ts` |
 | `generated.txt` | 260 random calls to the Gemini API and Vertex AI: replies in segments, streamed arguments, damaged chunks, refusals | `generate.ts`, `calls.ts` |
-| `generated_ollama.txt` | 300 random calls to Ollama, with calls and reasoning written into the text | `generate.ts`, `calls.ts` |
+| `generated_ollama.txt` | 300 random calls to Ollama, with calls and reasoning written into the text | `generate.ts`, `calls.ts`; see below |
 | `agy_pure.txt` | functions of the agy provider | `agy_pure.ts` |
 | `functions.txt` | the calls of single functions in upstream's tests | `record-preload.ts`, `functions.ts` |
 | `simple.txt` | 3927 sets of general options | `simple.ts` |
+
+In `calls.txt` and `generated_ollama.txt` the ids that 19.8.11 gave to Ollama's calls were replaced by `call_R`, which `calls.ts` writes for the ids of 19.9.x.
 
 `oracle/upstream.ts` prepares a copy of upstream that runs without its native addon; the head of each script has its command. To replay a longer recording, put it in the place of a fixture; 1200 random calls to Gemini and Vertex AI and 1200 to Ollama came out equal that way.
 

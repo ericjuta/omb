@@ -20,6 +20,7 @@ All of its functions are here.
 
 ## Differences
 
+- Results find their calls in the order of the conversation, not by the id alone. This is a deliberate pick from omp 19.9.x (`fc0296d02`, #23520), because saved Ollama sessions repeat their ids. A result that comes after a later reply still goes under its call when no later reply has an open call of that id; omp prints it alone.
 - Half a character: where omp cuts between the two units of one character, it keeps the half. Text in Blood has none, so the character goes. The number in the note is the same.
 - Frames are drawn one after another. omp draws them side by side, but takes three times as long for each.
 - `Shape.read` takes whole numbers up to 65536 only. omp takes any number above 0.
@@ -37,7 +38,7 @@ All 82 tests of `test/snapcompact.test.ts` are ported, none is dropped. Several 
 - "draws Gemini 4 …" also asks for `~google/gemini-hydrogen-latest`, which upstream's catalogue does not have. Its test passes there because a missing model gets the same shape. That row is left out.
 - "packs antialiased black ink at two bits" is about the renderer, and `omb_natives_media` compares the depth of each of its 440 frames.
 
-`oracle/record.ts` records upstream's answers, with a renderer that hashes what it is asked to draw. `fixtures/recorded.jsonl.gz` has 488 lines, among them shapes, prices and budgets of every bundled model, and chains of three compactions with every view of the result. `oracle_tests.blood` compares each byte. Of the models it takes every 16th, because all of them take more than a minute; one run with all of them had no difference.
+`oracle/record.ts` records upstream's answers, with a renderer that hashes what it is asked to draw. `fixtures/recorded.jsonl.gz` (seed 7, 8 rounds, with the change of `fc0296d02` in upstream's `snapcompact.ts`) has 488 lines, among them shapes, prices and budgets of every bundled model, and chains of three compactions with every view of the result. `oracle_tests.blood` compares each byte. Of the models it takes every 16th, because all of them take more than a minute; one run with all of them had no difference.
 
 A larger recording of 1580 lines (seed 1, 60 rounds) is not kept. Two of its lines differed, both by the empty texts described above.
 
