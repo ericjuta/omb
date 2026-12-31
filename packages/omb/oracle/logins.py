@@ -319,9 +319,14 @@ def claude():
           and "x-api-key" not in sent[0]["headers"] and "oauth-2025-04-20" in sent[0]["headers"].get("anthropic-beta", ""), sent)
     check("with the billing header and the identity text", len(sent) == 1 and "x-anthropic-billing-header:" in sent[0]["body"]
           and "You are Claude Code, Anthropic's official CLI for Claude." in sent[0]["body"], sent[0]["body"][:300] if sent else "")
-    got = h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="sk-ant-oat01-from-a-variable")
+    # As in omp, a stored login of a subscription goes before the variable, which counts in a home without one.
+    bare = Home("claude-variable")
+    got = bare.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="sk-ant-oat01-from-a-variable")
+    asked = [r for r in bare.world.log if r["host"] == "api.anthropic.com"]
+    check("and from a variable", len(asked) == 1 and asked[0]["headers"].get("authorization") == "Bearer " + "sk-ant-oat01-from-a-variable", (got, len(asked)))
+    h.run(*SAY, "--model", "anthropic/claude-sonnet-4-5", "hi", ANTHROPIC_OAUTH_TOKEN="sk-ant-oat01-from-a-variable")
     sent = [r for r in h.world.log if r["host"] == "api.anthropic.com"]
-    check("and from a variable", len(sent) == 2 and sent[1]["headers"].get("authorization") == "Bearer " + "sk-ant-oat01-from-a-variable", (got, len(sent), sent[-1:]))
+    check("which a stored login goes before", len(sent) == 2 and sent[1]["headers"].get("authorization") == f"Bearer {CLAUDE['access']}", len(sent))
     h.add_codex(int(time.time() * 1000) + 3600_000)
     h.run(*SAY, "--model", CODEX, "hi")
     other = [r for r in h.world.log if r["host"] != "api.anthropic.com"]
@@ -344,6 +349,8 @@ def lists():
     check("the provider is asked for its models beside the session", asked >= 1, [(r["host"], r["path"]) for r in h.world.log])
     got = h.run(*SAY, "--model", "openai-codex/gpt-made-up-9", "hi")
     check("a model that only the provider's list has can be used", got[0] == 0 and got[1].endswith("hello from codex"), got)
+    # The first run may have ended before its list came. Now there is one, or the model would not be known.
+    asked = h.world.count("chatgpt.com", "/backend-api/codex/models")
     h.run(*SAY, "--model", CODEX, "hi")
     check("a list of today is not asked for again", h.world.count("chatgpt.com", "/backend-api/codex/models") <= asked, h.world.count("chatgpt.com", "/backend-api/codex/models"))
 
