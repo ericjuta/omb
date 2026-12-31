@@ -9,7 +9,7 @@ let _ = d.take(ChoiceTarget { path: .Some("CHANGELOG.md"), units: ["2a"] })?
 let outcome = commit_draft(d, CommitWish { subject: "fix: a" }, .None, signal)?
 ```
 
-A session provides `CommitDrafts.Of`, which keeps its drafts and takes the calls of the helper. `CommitDrafts.question` says what the user has to allow before a commit; whoever calls `act` has to ask.
+A session provides `CommitDrafts.Of`, which keeps its drafts and takes the calls of the helper. `CommitDrafts.question` says what the user has to allow before a commit; whoever calls `act` has to ask. `look_at_changes` is what `/commit` gives the agent to begin with; it keeps no draft.
 
 | File | Holds |
 |---|---|

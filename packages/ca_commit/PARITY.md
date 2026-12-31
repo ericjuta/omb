@@ -21,10 +21,11 @@ A file that somebody has staged differently keeps its entry in the shared index.
 
 The journal has a hash of the content after each write, not of the change itself. When a line of the journal is lost and the next write replaced just the lines of the lost one, the replay goes on without a sign, and those lines count as the work of the next agent.
 
+`/commit` (`slash-commands/builtin-commit.ts`) is in `omb_ca_cli`, with `look_at_changes` from here. Without any change it says so, where omp pays for a turn that finds that out.
+
 ## Missing
 
 - `preview.ts`: `diff()` prints a long line that was edited in place as two lines, not as one with marks.
-- The command `/commit`.
 - What `bash` and programs started by a cell write is unrecorded: `omb_ca_journal` says why.
 
 ## Tests
