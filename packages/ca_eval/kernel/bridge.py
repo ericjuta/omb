@@ -141,7 +141,7 @@ def __omb_setup():
     space["_BRIDGE_OPENER"] = Opener()
     space["_write_in_place"] = refuse_write
     for name in (
-        "archive", "browser", "budget", "computer", "dsm", "ratchet", "torbox",
+        "archive", "budget", "computer", "dsm", "ratchet", "torbox",
     ):
         space[name] = Missing(name)
     threading.Thread(target=listen, args=(runner["OMB_ANSWERS"],), name="omb-answers", daemon=True).start()

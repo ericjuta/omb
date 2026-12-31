@@ -21,11 +21,13 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `form_tern.blood`, `deck_tern.blood` | the same forms and cards in Tern, and what a click in them does |
 | `dialog_time.blood` | the time after which a question of an extension closes by itself |
 | `widgets.blood` | the lines of extensions above and below the message box |
+| `aside.blood`, `aside_tern.blood` | the cards of side questions (`/btw`), and what the user does with them |
 | `todo.blood` | the list of the tool `todo` above the prompt, and `/todo` |
 | `settings.blood` | the frame of `/settings`, whose screen is `omb_ca_settings_view` |
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
 | `console_dock.blood` | consoles that are put away, and going from one to the next |
 | `host.blood` | `HostAsk`: what the screen asks of the program, and the `Desk` methods that answer |
+| `git_screen.blood` | `/git`: the frame of `omb_ca_git_view`, and what goes between it and the program |
 | `view.blood` | the screen as nodes, and the look of each role |
 | `composer.blood` | for Tern: the working line, the messages that wait, the message box with its bar, and what comes back from them |
 | `question_tern.blood` | the question about a call for Tern, and what a click on it does |

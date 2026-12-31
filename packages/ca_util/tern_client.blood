@@ -1,0 +1,367 @@
+/// Requests to the session daemon of the terminal Tern, many at a time over one connection. Port of `TernSocketClient` in
+/// `tools/browser/tern/wire.ts` and of `resolveTernPane` in `kind.ts`.
+///
+/// No task reads by itself: whoever waits for an answer reads what has come, and puts the answers of others where they look.
+namespace omb_ca_util
+
+/// The pane of Tern that omb runs in, and the socket of its daemon. Tern tells every program both.
+@derive(std.Eq)
+pub struct TernPane { pub path: str, pub pane: u64 }
+
+/// The largest whole number that JavaScript has.
+priv const MOST_PANE: u64 = 9007199254740991
+pub fn tern_pane() -> Option<TernPane> needs { omb_utils.Env } {
+    let path = omb_utils.js.trim(omb_utils.Env.get("TERN_PANE_SOCKET") ?? "").to_owned()
+    let pane = omb_utils.js.trim(omb_utils.Env.get("TERN_PANE") ?? "").to_owned()
+    if path == "" || pane == "" || !std.bytes.of_str(pane).all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    let id = std.num.parse_u64(pane) ?? MOST_PANE + 1
+    if id > MOST_PANE { .None } else { .Some(TernPane { path, pane: id }) }
+}
+
+/// Why a request got nothing. `kind` is the daemon's word (`not_found`, `js`, `no_window`, `unsupported`, `signed_out`, ..), or one of
+/// `connect`, `closed`, `timeout`, `protocol`, `invalid` and `aborted`.
+@derive(std.Eq, std.Show)
+pub struct TernFailure { pub kind: str, pub message: str }
+fn tern_failure(kind: str, message: str) -> TernFailure { TernFailure { kind: kind.clone(), message: message.clone() } }
+
+/// The largest answer, which is a picture of a long page. A page decides how large it gets.
+priv const MOST_IN: u64 = 64 * 1024 * 1024
+/// No message of the daemon is larger. One between the two is read past, and only the request that it answers fails.
+priv const MOST_FRAME: u64 = 256 * 1024 * 1024
+/// So much of such a message is looked at for the number of the request.
+priv const HEAD: u64 = 64
+/// The largest request: files that are dropped on a page, in base64.
+priv const MOST_OUT: u64 = 32 * 1024 * 1024
+priv const PIECE: u64 = 64 * 1024
+priv const PIECES_AT_ONCE: u64 = 64
+/// How long somebody waits before he looks whether another one has read his answer, or he was stopped.
+priv const LOOK_MS: u64 = 50
+priv const GREETING_NS: u64 = 10_000_000_000
+
+/// One connection, in a cell of who uses it: `std.sync.Mutex.new<TernWire>(TernWire.idle())`. Its functions below take that cell.
+pub struct TernWire {
+    priv fd: i32,
+    priv incoming: Vec<u8> = [],
+    priv outgoing: Vec<u8> = [],
+    priv sent: u64 = 0,
+    priv next: u64 = 1,
+    priv is_welcome: bool = false,
+    /// The kinds of requests and the features that this Tern has.
+    priv ops: Vec<str> = [],
+    /// Requests that somebody waits for, and the answers that he has not taken yet.
+    priv awaited: Vec<u64> = [],
+    priv answers: Vec<(u64, std.json.Value)> = [],
+    /// Requests to open a page that nobody waits for any more: what they still open is closed again.
+    priv unwanted: Vec<u64> = [],
+    priv lost: Option<TernFailure> = .None,
+    /// How much of a message that is too large still has to be read past.
+    priv skip: u64 = 0,
+    /// Which connection of the cell this is, from 1 on. Numbers of requests go on from one to the next.
+    priv line: u64 = 0,
+    /// Somebody connects now.
+    priv is_dialing: bool = false,
+}
+pub fn TernWire.idle() -> TernWire { TernWire { fd: -1, lost: .Some(tern_failure("closed", "There is no connection to Tern")) } }
+pub bundle TernCalls = { omb_natives_sys.NativeSys, omb_shell_sys.Sys, std.sys.Clock, std.sys.Poll, std.tasks.Tasks }
+
+priv fn TernWire.lose(mut w: TernWire, kind: str, message: str) { if w.lost is .None { w.lost = .Some(tern_failure(kind, message)) } }
+
+priv fn TernWire.put(mut w: TernWire, text: str) {
+    let at = w.outgoing.len()
+    for _ in 0..4 { w.outgoing.push(0) }
+    w.outgoing.put_u32_le(at, text.len().to_u32())
+    w.outgoing.push_bytes(std.bytes.of_str(text))
+}
+
+/// Sends and reads as far as that goes without waiting.
+priv fn TernWire.pump(mut w: TernWire) needs { omb_natives_sys.NativeSys } {
+    if w.lost is .Some(_) { return }
+    while w.sent < w.outgoing.len() {
+        match (try omb_natives_sys.tern_push(w.fd, w.outgoing[w.sent..])) {
+            .Ok(n) => { if n == 0 { break }; w.sent += n },
+            .Err(e) => { w.lose("closed", "The connection to Tern failed: ${e.message}"); return },
+        }
+    }
+    if w.sent > 0 && w.sent == w.outgoing.len() { w.outgoing = []; w.sent = 0 }
+    let piece: Vec<u8> = Vec.zeroed_u8(PIECE)
+    let ended: Option<str> = .None
+    for _ in 0..PIECES_AT_ONCE {
+        match (try omb_natives_sys.tern_pull(w.fd, mut piece[0..])) {
+            .Ok(.Some(n)) => { w.incoming.push_bytes(piece[0..n]); if n < PIECE { break } },
+            .Ok(.None) => break,
+            // What came before still counts.
+            .Err(e) => { ended = .Some(e.message.clone()); break },
+        }
+    }
+    w.split()
+    if ended is .Some(why) { w.lose("closed", if w.is_welcome { why } else { "$why before it greeted: a Tern without omp's JSON protocol cannot read the greeting (update Tern)" }) }
+}
+
+/// Takes the whole messages out of what was read.
+priv fn TernWire.split(mut w: TernWire) {
+    let at: u64 = 0
+    loop {
+        if w.skip > 0 {
+            let gone = std.num.min(w.skip, w.incoming.len() - at)
+            at += gone
+            w.skip -= gone
+            if w.skip > 0 { break }
+        }
+        if w.incoming.len() - at < 4 { break }
+        let size = w.incoming[at].to_u64() | w.incoming[at + 1].to_u64() << 8 | w.incoming[at + 2].to_u64() << 16 | w.incoming[at + 3].to_u64() << 24
+        if size == 0 || size > MOST_FRAME { w.lose("protocol", "Tern sent a message of $size bytes (at most $MOST_FRAME)"); return }
+        let there = w.incoming.len() - at - 4
+        if size > MOST_IN {
+            if there < HEAD { break }
+            let start = std.text.from_utf8_lossy(w.incoming[at + 4..at + 4 + HEAD])
+            w.fail_answer(start, "too_large", "the answer has $size bytes, which is too much (at most $MOST_IN)")
+            at += 4
+            w.skip = size
+            continue
+        }
+        if there < size { break }
+        let text = std.text.from_utf8_lossy(w.incoming[at + 4..at + 4 + size])
+        at += 4 + size
+        let reply = omb_utils.try_parse_json(text) ?? .Null
+        if reply.is_object() { w.hear(reply) } else { w.fail_answer(text, "protocol", "the answer cannot be read: it is nested too deeply, or not JSON") }
+    }
+    if at > 0 { w.incoming = w.incoming[at..].to_vec() }
+}
+
+/// The number at the start of a message: `{"id":12,`.
+priv fn number_at_start(text: str) -> Option<u64> {
+    let rest = omb_utils.js.trim_start(text).to_owned()
+    for part in ["{", "\"id\"", ":"] {
+        if !rest.starts_with(part) { return .None }
+        rest = omb_utils.js.trim_start(rest[part.len()..].clone()).to_owned()
+    }
+    let end: u64 = 0
+    while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+    if end == 0 { .None } else { (try std.num.parse_u64(rest[0..end].clone())).ok() }
+}
+/// A page can make an answer that omb does not take. The request that it belongs to fails, and the others go on.
+priv fn TernWire.fail_answer(mut w: TernWire, text: str, kind: str, message: str) {
+    if !w.is_welcome { w.lose("protocol", "Tern sent something else than its greeting: $message"); return }
+    let number = number_at_start(omb_utils.js.slice_units(text, 0, HEAD).to_owned())
+    // Only one can be meant.
+    if number is .None && w.awaited.len() == 1 { number = .Some(w.awaited[0]) }
+    let .Some(id) = number else { return }
+    w.unwanted = [ n for n in w.unwanted if n != id ]
+    if !w.awaited.contains(id) { return }
+    w.awaited = [ n for n in w.awaited if n != id ]
+    w.answers.push((id, omb_utils.try_parse_json("{\"error\":{\"kind\":${omb_utils.js.json_str(kind)},\"message\":${omb_utils.js.json_str(message)}}}") ?? .Null))
+}
+/// Closes the page that this answer tells of. Nobody wants it any more.
+priv fn TernWire.close_opened(mut w: TernWire, answer: std.json.Value) {
+    if answer.get_view("ok") is .Some(opened) && opened.get_view("block") is .Some(block) && (block.as_f64() ?? -1.0) >= 0.0 {
+        let number = (block.as_f64() ?? 0.0).to_u64()
+        w.put("{\"id\":${w.next},\"browser\":{\"op\":\"close\",\"block\":$number}}")
+        w.next += 1
+    }
+}
+
+/// Messages of a kind that omb does not know are passed over.
+priv fn TernWire.hear(mut w: TernWire, reply: std.json.Value) {
+    if reply.get_view("welcome") is .Some(welcome) {
+        w.is_welcome = true
+        w.ops = []
+        if welcome.get_view("ops") is .Some(.List { items }) { for i in 0..items.len() { if items[i] is .Str { value } { w.ops.push(value.clone()) } } }
+        return
+    }
+    for channel in ["browser", "stencil"] {
+        let .Some(answer) = reply.get_view(channel) else { continue }
+        let .Some(number) = reply.get_view("id") else { w.lose("protocol", "Tern sent an answer without a number"); return }
+        let id: u64 = if (number.as_f64() ?? -1.0) >= 0.0 { (number.as_f64() ?? 0.0).to_u64() } else { return }
+        if w.awaited.contains(id) {
+            w.awaited = [ n for n in w.awaited if n != id ]
+            w.answers.push((id, answer.to_owned()))
+        } else if w.unwanted.contains(id) {
+            w.unwanted = [ n for n in w.unwanted if n != id ]
+            w.close_opened(answer.to_owned())
+        }
+        return
+    }
+}
+
+priv enum TernLook { Here(std.json.Value), Lost(TernFailure), NotYet { fd: i32, writes: bool } }
+priv fn TernWire.look_for(mut w: TernWire, id: u64) -> TernLook needs { omb_natives_sys.NativeSys } {
+    w.pump()
+    for i in 0..w.answers.len() {
+        if w.answers[i].0 != id { continue }
+        let answer = w.answers[i].1.clone()
+        let _ = try w.answers.remove(i)
+        return .Here(answer)
+    }
+    if w.lost is .Some(why) { return .Lost(why.clone()) }
+    // It was asked over a connection that is gone.
+    if id > 0 && !w.awaited.contains(id) { return .Lost(tern_failure("closed", "The connection to Tern was lost before the answer came")) }
+    .NotYet { fd: w.fd, writes: w.sent < w.outgoing.len() }
+}
+
+/// Connects to the daemon and waits for its greeting, unless a connection stands. Of several who want one, one connects and the others wait.
+/// Answers which connection of the cell it is. The daemon must run as this user.
+pub fn tern_connect(cell: std.sync.Mutex<TernWire>, path: str, signal: omb_utils.Signal) -> u64 needs { TernCalls } fails { TernFailure } {
+    loop {
+        let (line, is_mine): (u64, bool) = cell.with { mut w => {
+            if w.lost is .None && w.is_welcome { (w.line, false) }
+            else if w.is_dialing { (0, false) }
+            else {
+                w.is_dialing = true
+                (0, true)
+            }
+        } }
+        if line > 0 { return line }
+        if is_mine { break }
+        if signal.is_aborted() { fail tern_failure("aborted", signal.why()) }
+        let _ = signal.wait(LOOK_MS * 1_000_000 / 2)
+    }
+    let done = try dial_anew(cell, path, signal)
+    cell.with { mut w => { w.is_dialing = false } }
+    match done { .Ok(line) => line, .Err(e) => fail e.clone() }
+}
+priv fn dial_anew(cell: std.sync.Mutex<TernWire>, path: str, signal: omb_utils.Signal) -> u64 needs { TernCalls } fails { TernFailure } {
+    let fd = omb_natives_sys.tern_dial(path) catch { e => fail tern_failure("connect", "Cannot reach the daemon of Tern at $path: ${e.message}") }
+    let (old, line) = cell.with { mut w => {
+        let (next, line) = (w.next, w.line + 1)
+        let before = std.mem.replace(mut w, TernWire { fd, next, line, is_dialing: true }).fd
+        w.put("{\"hello\":{}}")
+        (before, line)
+    } }
+    if old >= 0 { omb_natives_sys.tern_hang_up(old) }
+    if await_greeting(cell, signal) is .Some(why) {
+        tern_disconnect(cell)
+        fail tern_failure(if why.kind == "aborted" { "aborted" } else { "connect" }, why.message)
+    }
+    line
+}
+priv fn await_greeting(cell: std.sync.Mutex<TernWire>, signal: omb_utils.Signal) -> Option<TernFailure> needs { TernCalls } {
+    let until = std.sys.Clock.now() + GREETING_NS
+    loop {
+        let (is_welcome, seen) = cell.with { mut w => { let seen = w.look_for(0); (w.is_welcome, seen) } }
+        if is_welcome { return .None }
+        if signal.is_aborted() { return .Some(tern_failure("aborted", signal.why())) }
+        if std.sys.Clock.now() >= until { return .Some(tern_failure("connect", "The daemon of Tern did not answer the greeting in time")) }
+        match seen {
+            .Lost(why) => return .Some(why.clone()),
+            .NotYet { fd, writes } => omb_vfs.wait_fds([omb_vfs.FdWait { fd, either: writes }], LOOK_MS.to_i64()),
+            .Here(_) => {},
+        }
+    }
+}
+
+/// Ends the connection. Everybody who waits hears so.
+pub fn tern_disconnect(cell: std.sync.Mutex<TernWire>) needs { omb_shell_sys.Sys } {
+    let fd = cell.with { mut w => {
+        let before = w.fd
+        w.fd = -1
+        w.lose("closed", "The connection to Tern is closed")
+        before
+    } }
+    if fd >= 0 { omb_natives_sys.tern_hang_up(fd) }
+}
+/// Whether requests can be sent.
+pub fn tern_stands(cell: std.sync.Mutex<TernWire>) -> bool { cell.with { mut w => w.lost is .None } }
+/// Whether this Tern has said that it knows `op`. An old one says nothing, and answers `browser` all the same.
+pub fn tern_supports(cell: std.sync.Mutex<TernWire>, op: str) -> bool { cell.with { mut w => w.ops.contains(op) } }
+
+/// Sends `body`, a JSON object, to the part `channel` of the daemon (`browser` or `stencil`). Answers the number of the request, for [[tern_look]].
+/// `line`: only over that connection, since what the request is about went with it.
+pub fn tern_begin(cell: std.sync.Mutex<TernWire>, channel: str, body: str, line: u64 = 0) -> u64 needs { TernCalls } fails { TernFailure } {
+    if body.len() > MOST_OUT { fail tern_failure("invalid", "The request to Tern is too large: ${body.len()} bytes (at most $MOST_OUT)") }
+    let (id, lost) = cell.with { mut w => {
+        let id = w.next
+        let is_other = line > 0 && line != w.line
+        if w.lost is .None && !is_other {
+            w.next += 1
+            w.awaited.push(id)
+            w.put("{\"id\":$id,\"$channel\":$body}")
+            w.pump()
+        }
+        let lost: Option<TernFailure> = if is_other { .Some(tern_failure("closed", "The connection to Tern was lost, and the page with it")) } else { w.lost.clone() }
+        (id, lost)
+    } }
+    if lost is .Some(why) { fail why.clone() }
+    id
+}
+/// Looks for the answer, for at most `ns` and never much longer than it takes to come. `None`: not yet. Fails with the daemon's error too.
+pub fn tern_look(cell: std.sync.Mutex<TernWire>, id: u64, ns: u64) -> Option<std.json.Value> needs { TernCalls } fails { TernFailure } {
+    let until = std.sys.Clock.now() + ns
+    loop {
+        match cell.with({ mut w => w.look_for(id) }) {
+            .Here(answer) => return .Some(tern_answer(answer)?),
+            .Lost(why) => fail why.clone(),
+            .NotYet { fd, writes } => {
+                let now = std.sys.Clock.now()
+                if now >= until { return .None }
+                omb_vfs.wait_fds([omb_vfs.FdWait { fd, either: writes }], std.num.min((until - now + 999_999) / 1_000_000, LOOK_MS).to_i64())
+            },
+        }
+    }
+}
+/// Nobody waits for the answer any more. `opens`: what the request may still open is closed when the answer comes, or now when it came just before.
+pub fn tern_forget(cell: std.sync.Mutex<TernWire>, id: u64, opens: bool = false) needs { TernCalls } {
+    cell.with { mut w => {
+        if w.awaited.contains(id) {
+            w.awaited = [ n for n in w.awaited if n != id ]
+            if opens { w.unwanted.push(id) }
+        }
+        for i in 0..w.answers.len() {
+            if w.answers[i].0 != id { continue }
+            let answer = w.answers[i].1.clone()
+            let _ = try w.answers.remove(i)
+            if opens { w.close_opened(answer) }
+            break
+        }
+        w.pump()
+    } }
+}
+/// Reads for up to `ns` more while something may still be opened that has to be closed.
+pub fn tern_settle(cell: std.sync.Mutex<TernWire>, ns: u64) needs { TernCalls } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until {
+        let (open, seen) = cell.with { mut w => { let seen = w.look_for(0); (!w.unwanted.is_empty() || w.sent < w.outgoing.len(), seen) } }
+        if !open { return }
+        let .NotYet { fd, writes } = seen else { return }
+        omb_vfs.wait_fds([omb_vfs.FdWait { fd, either: writes }], LOOK_MS.to_i64())
+    }
+}
+
+/// Sends a request and waits for its answer until `until`, a time of `Clock.now`. `label` names it in errors.
+pub fn tern_request(cell: std.sync.Mutex<TernWire>, channel: str, label: str, body: str, until: u64, signal: omb_utils.Signal, opens: bool = false) -> std.json.Value needs { TernCalls } fails { TernFailure } {
+    let id = tern_begin(cell, channel, body)?
+    loop {
+        let answer = tern_look(cell, id, LOOK_MS * 1_000_000)?
+        if answer is .Some(value) { return value.clone() }
+        if signal.is_aborted() { tern_forget(cell, id, opens); fail tern_failure("aborted", signal.why()) }
+        if std.sys.Clock.now() >= until { tern_forget(cell, id, opens); fail tern_failure("timeout", "Tern did not answer $label in time") }
+    }
+}
+
+priv fn tern_answer(answer: std.json.Value) -> std.json.Value fails { TernFailure } {
+    if answer.get_view("ok") is .Some(value) { return value.to_owned() }
+    let .Some(error) = answer.get_view("error") else { fail tern_failure("protocol", "Tern answered without \"ok\" or \"error\"") }
+    let kind: str = if error.get_view("kind") is .Some(.Str { value }) { value.clone() } else { "failed" }
+    fail tern_failure(kind, if error.get_view("message") is .Some(.Str { value }) { value.clone() } else { "failed" })
+}
+
+/// An access token of the Stencil account that Tern is signed in to, and when it ends, in seconds since 1970. It is a secret: it may go to
+/// Stencil alone, and into no file and no log.
+pub struct TernStencilToken { pub token: str, pub expires: f64 }
+priv const STENCIL_NS: u64 = 5_000_000_000
+priv fn stencil_answer(cell: std.sync.Mutex<TernWire>, path: str, signal: omb_utils.Signal) -> std.json.Value needs { TernCalls } fails { TernFailure } {
+    let _ = tern_connect(cell, path, signal)?
+    if !tern_supports(cell, "stencil") { return .Null }
+    tern_request(cell, "stencil", "stencil token", "{}", std.sys.Clock.now() + STENCIL_NS, signal)?
+}
+/// Asks for it. `None`: this Tern cannot say. Signed out is an error of the kind `signed_out`.
+pub fn tern_stencil_token(at: TernPane, signal: omb_utils.Signal) -> Option<TernStencilToken> needs { TernCalls } fails { TernFailure } {
+    let cell = std.sync.Mutex.new<TernWire>(TernWire.idle())
+    let said = try stencil_answer(cell, at.path, signal)
+    tern_disconnect(cell)
+    let _ = std.sync.Mutex.into_inner(move cell)
+    let answer = match said { .Ok(v) => v.clone(), .Err(e) => fail e.clone() }
+    if answer is .Null { return .None }
+    let (token, expires) = (answer.get_view("token"), answer.get_view("expires"))
+    if token is .Some(.Str { value }) && value != "" && expires is .Some(at_) && at_.as_f64() is .Some(seconds) { return .Some(TernStencilToken { token: value.clone(), expires: seconds }) }
+    fail tern_failure("protocol", "Tern answered stencil without a \"token\" and \"expires\"")
+}

@@ -298,6 +298,12 @@ int64_t omb_vcs_signal(int64_t handle, int32_t sig) {
     return !r->reaped && kill(r->pid, sig) < 0 ? -errno : 0;
 }
 
+// Signals all that is left of the child's process group, also when the child itself has exited; `sig` 0 only asks whether something is left.
+// The group has the number of the child, which no new process gets while the group has a member. So ask at short intervals, and stop at the first error.
+int64_t omb_vcs_signal_group(int64_t handle, int32_t sig) {
+    return kill(-((struct run *)(intptr_t)handle)->pid, sig) < 0 ? -errno : 0;
+}
+
 int64_t omb_vcs_reaped(int64_t handle) { return ((struct run *)(intptr_t)handle)->reaped; }
 
 int64_t omb_vcs_pid(int64_t handle) { return ((struct run *)(intptr_t)handle)->pid; }

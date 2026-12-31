@@ -15,6 +15,7 @@ The tool `eval`: cells of Python or JavaScript in a process that keeps its state
 | `completion.blood` | `completion()`: which models, in which order, and the request |
 | `changes.blood` | what cells wrote into files: leaves out what is private or ignored, and tells the session |
 | `commit_prompts.blood` | what the model reads about `commit`; the drafts are in `omb_ca_commit` |
+| (in `omb_ca_browser`) | `browser`: `bridge_calls` hands its calls over, `cell` takes the pictures |
 | `judging.blood` | `judge()` and `judge_batch()`: questions and answers in the words of a cell, pictures |
 | `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernels of a session, one of each language |
 | `js_kernel.blood` | the kernel of JavaScript: `host.js eval` of `omb_ca_exthost`, as its `PROTOCOL.md` says; the text of its errors |

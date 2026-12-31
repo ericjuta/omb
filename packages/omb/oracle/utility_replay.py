@@ -118,6 +118,8 @@ def main():
                 kind = (case / 'kind').read_text().strip()
                 if engine == 'embedded':
                     outcome, keys = ('on-path', []) if kind == 'file' and name in fallbacks else ('dispatched-in-process', [])
+                elif name in shared.AFTER_PATH:
+                    outcome, keys = ('on-path', []) if name in fallbacks else ('not-on-path', [])
                 else:
                     outcome, keys = compare(name, base, actual, kind, name in fallbacks)
                 report[engine + '/' + name] = dict(outcome=outcome, kind=kind, differs=keys, bash=base, omb=actual)

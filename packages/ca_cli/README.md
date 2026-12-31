@@ -11,6 +11,7 @@ The command line of omb, and the one place where all services of the program mee
 | `model.blood` | which model answers and how hard it thinks |
 | `program.blood` | the layers, stage by stage |
 | `subagents.blood` | what stands above all sessions: jobs, agents, and the only way into the stages of a session |
+| `side_questions.blood`, `side_history.blood`, `side_tern.blood` | the task that answers `/btw`, its files, and the few commands of Tern that an answer may use |
 | `agents.blood` | the sessions of agents: choosing what they need, starting them, and answering what others ask of them |
 | `logins.blood` | the stages for the accounts in `agent.db`, and the settings about them |
 | `login_command.blood` | `omb login` and its screen, and the same login inside the interactive mode |
@@ -34,6 +35,8 @@ The command line of omb, and the one place where all services of the program mee
 | `subcommands.blood` | the commands of omp, and where omb stops because it does not have one |
 | `worktree_command.blood` | `omb worktree`, which shows the copies of agents, removes those left by an omb that has ended, and adds a worktree |
 | `session_worktree.blood` | `/wt`, and the settings `worktree.{clone,cleanSource,onStart,onExit}`: the worktrees that sessions go to |
+| `git_host.blood` | the task that works on the repository for `/git`, and looks every two seconds whether it has changed |
+| `review_host.blood`, `review_prompt.blood` | `/review`: what is to be read, the question with the number of reviewers, and the request for the agent |
 | `commit_command.blood` | `/commit`, which asks the agent to commit its own changes |
 | `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |

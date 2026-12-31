@@ -42,9 +42,10 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - Packages for JavaScript: `%bun add`, `%environment`, and the parameter `packages`. A cell imports what the project has.
 - The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
 - The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
-- The helpers `archive`, `browser`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. Their documents `help://eval/..` come with them.
+- The helpers `archive`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. Their documents `help://eval/..` come with them.
 - What programs that a cell starts write, and what `bash` writes, is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
-- The calls of `commit` in the record of a cell: omp shows a line for each.
+- The calls of `commit` and `browser` in the record of a cell: omp shows a line for each.
+- `browser` has the pages of the terminal Tern only; `omb_ca_browser` lists what is missing. The prompt names it only inside Tern.
 - `agent(tools=)` and `workpool(tools=)`, the tools of a cell, and `agent(merge=True)`. They are refused by name. For `isolated` see `omb_ca_task`.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
@@ -89,6 +90,7 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - For a cell that is only `%load`, the question shows the text of the file, and that text runs. omp shows the command and reads the file after the answer. A `%load` further down, or in a loaded file, is read by the runner while the cell runs, as in omp.
 - `%load` takes a regular file of at most 4 MB, because it is read before the question. omp reads anything.
 - `commit()` asks as `bash` would for the same `git commit`, with the message and the paths, and by the same rules; without the tool `bash` it is refused. omp commits with the approval of the cell. The question names the files of which only some lines are committed. For an amend it names the commit that goes away, with id and subject, and a remote-tracking branch that contains it. When something else is chosen while the question is open, or an extension changes the command, the commit is refused.
+- `browser` opens public pages with the approval of the cell. For an address inside this machine or its network, and for a file, it asks as `read` would, also when a redirect leads there; for what the cell lets it save, as `write` would. omp asks nothing. The output of a cell that got words of a page begins with a head (`Notes:`, `Method: browser`, `URL:`) that calls them untrusted data and names at most 8 pages, and that of later cells with its first line, since a kernel keeps what it read. See `omb_ca_browser`.
 - A command that bash's rules turn into another tool raises `RuntimeError`, in omp `ShellError`.
 - A stopped cell's open calls fail 0.3 s after the interrupt. In omp they fail at once, and an interrupt that comes a moment later can end the kernel.
 

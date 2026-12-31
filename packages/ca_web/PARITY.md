@@ -40,7 +40,6 @@ Searches:
 | pages that need a browser: the note says that omb has none yet | a browser package (`web/browse.ts`) |
 | GitLab's token from `glab`; tokens from variables work | the package for `utils/gitlab.ts` |
 | Google, Ecosia and Mojeek when they answer with a check for robots: the search goes on with the next engine | a browser package |
-| the Stencil account of a Tern pane for Parallel; `STENCIL_API_KEY` and a stored login work | the client of Tern |
 | search engines of extensions (`getProviderWebSearch`) | `ca_exthost` |
 | the passages of long excerpts that omp shows in sessions of its Spotlight experiment (19.9.1) | that experiment, which omb does not have |
 | audio and video of a page for models that hear and see them (19.9.1) | `ca_media` |

@@ -22,6 +22,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 | `startup-splash.ts`, `cli/worker-selectors.ts`, `telemetry-export.ts` | `startup` |
 | `atoms/`, `extensibility/skill-tokens.ts` | `atom_*`, `wire_reference` |
 | `session/model-mention-syntax.ts`, `session/model-usage-journal.ts` | `model_mention_syntax`, `model_usage_journal` |
+| `tools/browser/tern/wire.ts`, `resolveTernPane` in `tern/kind.ts`, and the request of `stencil/tern.ts` (19.9.1) | `tern_client`; in messages of JSON only, and nobody reads but who waits |
 | `utils/enhanced-paste.ts`, `html-paste.ts`, `clipboard.ts`, `file-dialog.ts`, `file-links.ts`, `external-editor.ts` | modules of the same names |
 | `utils/terminal-graphics.ts`, `changelog.ts`, `usage-counter.ts`, `owner-private-dir.ts`, `nerd-font-glyphs.ts` | modules of the same names; `nerd_font_data` is generated |
 | `utils/profile-tree.ts`, `cpuprofile.ts`, `sample-profile.ts` | modules of the same names |

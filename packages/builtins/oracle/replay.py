@@ -46,6 +46,7 @@ CASES = {
     'fd': ('fd --color never -t f alpha tree', b''),
     'find': ("find tree -type f -name 'alpha*'", b''),
     'flock': ('flock -n lock /usr/bin/printf locked', b''),
+    'file': ('file a tree; file -bi a', b''),
     'fold': ('fold -w 4', b'abcdef\n'),
     'free': ('free -k | head -n 1', b''),
     'grep': ('grep -nF beta a', b''),
@@ -126,6 +127,9 @@ OTHER_SYSTEM = {
     'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n")),
     'top': ("invalid option -- 'r'", dict(status=1, stdout='', stderr='top: row count must be greater than zero\n')),
 }
+
+# The program on `PATH` comes first for these.
+AFTER_PATH = {'file'}
 
 
 def prepare(cwd):
