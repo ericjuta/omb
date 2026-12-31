@@ -35,7 +35,7 @@ fn models_of(provider: str, key: str) -> Vec<omb_catalog.Model> needs {
 | Service | In omb | Without network or files |
 |---|---|---|
 | `Fetch` | `Fetch.Live`, over `omb_http.Http` and `omb_http.Http2` | `Fetch.Offline` |
-| `ModelsDev` | `ModelsDev.Live()` | `ModelsDev.None()`, `ModelsDev.Of(json)` |
+| `ModelsDev` | `ModelsDev.Live(asks)` | `ModelsDev.None()`, `ModelsDev.Of(json)` |
 | `ModelCache` | `ModelCache.Live(path)`, the same `models.db` as upstream's | `ModelCache.None()` |
 | `CopilotBilling` | `CopilotBilling.Live()` | `CopilotBilling.None()` |
 

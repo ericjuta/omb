@@ -29,6 +29,7 @@ Searches:
 - Text cut in the middle of an emoji loses the whole emoji; upstream keeps half of it.
 - Answers of MCP servers have a limit of 50 MB.
 - At the cost limit (`session.maxCost`, `--max-cost`) only engines to which no key goes are asked (a SearXNG or Firecrawl of your own too), and once omb ends none. Reading a page through Parallel, Firecrawl or Jina does not ask the limit, as in omp: omb does not know what a page costs. omp asks all of them at the limit too, and what a search costs counts there only once the session is opened again.
+- With `models.offline` no page is read through Parallel, Firecrawl or Jina: its address goes to nobody but its own server. omp still asks them.
 - A login of Perplexity that a key given for the run hides is not found, and a Stencil account that was refused lately still counts as available for Parallel until the search itself skips it. Both need `ModelAuth.peek` and `accounts`, which `ca_models` does not have yet.
 
 ## Missing

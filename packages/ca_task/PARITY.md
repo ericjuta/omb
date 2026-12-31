@@ -64,6 +64,8 @@ With `task.isolation.enabled` an agent can get a copy of the repository for itse
 | Requests | no limit | `task.softRequestBudget` (200): a notice there, a stop at one and a half times as many | the same |
 | Time | `--max-time` | `task.maxRuntimeMs` (none), and never longer than the session | the same |
 
+With `models.offline` an agent runs on a model of its parent's provider, whatever the user, the call or the agent names. omb tells nobody that it passes the others over; without one the agent is refused with omp's words.
+
 ## Missing, and refused by name
 
 | What | Answer |

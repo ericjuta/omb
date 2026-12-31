@@ -86,4 +86,5 @@ Ported like every other login. Anthropic's model listing carries Claude Code's b
 - Upstream memoizes accessors on model objects. Here a policy is worked out when asked for; keep it if it is needed twice.
 - `encodeModelCatalog` and the slices of `models.ts` serve upstream's generator and its identity checks. `bundled_provider_model_hash` replaces them.
 - Discovery: requests that upstream sends at the same time go one after another, and OpenRouter's side lists are not asked for once the first fails. A time limit covers one answer. What upstream logs as a warning is the reason in `DiscoveryError`. What Ollama says of a model is asked again each time. GitLab's agent models are listed once, not twice.
+- `ModelsDev.Live(false)`, for `models.offline`, reads only the copy of the last time. Upstream asks models.dev all the same.
 - Cache: every read opens the file, and every write is a transaction of its own. Upstream keeps a connection, remembers reads, writes in batches, and tells a refresh that a newer one replaced. The composed catalogue of the cache is text, not a tape. Either program reads what the other wrote.

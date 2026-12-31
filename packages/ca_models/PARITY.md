@@ -80,6 +80,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - The address of a LiteLLM provider, and of one with `injectV1: false`, is put in order as text. Upstream parses it, which also changes the case of the host.
 - `modelOverrides kind ignored` is logged each time the catalogue is made, not once.
 - A server of llama.cpp or LM Studio that gives no list is not asked for its other facts. Upstream asks for all at once.
+- With `models.offline` a list comes from a server only when its provider is named or the user asks for new lists (`omb models refresh`); all others are read from the disk, and no local server is looked for. omp asks for all.
 - Discovery: each provider's models are there as soon as it has answered. Upstream gathers answers for 100 ms, and two refreshes of the same provider at once share one request; here each asks. There is no limit of 15 s around a whole provider, only the limits of each request. Ollama is asked for the facts of one model after the other. A refused TLS certificate of a local server counts as "not reachable".
 - Scores and speeds that lists bring along (`int`, `tps`) are kept for the whole run. Upstream forgets the old ones at a full refresh.
 - `ModelRegistry.await_refresh` looks every few milliseconds whether the refreshes have ended.
