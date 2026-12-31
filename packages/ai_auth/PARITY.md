@@ -58,6 +58,13 @@ The store:
 - `delete_cache_prefix` counts the prefix in characters, so a prefix with an emoji works.
 - A master key of more than 4096 bytes in the keyring is an error.
 
+Moving logins (`transfer.blood`, from `commands/auth.ts`):
+
+- An export leaves out the logins of a Claude subscription, and keys that are such a token, and counts them. omp writes them out.
+- A document that gives such a token to another provider is refused.
+- `take_in` writes everything of a document or nothing, in one transaction, and only where an account or a key is replaced. omp reads the logins of a provider, merges them, and replaces them all, so a token that another process renews meanwhile is lost, and it stops in the middle of the document when a write fails.
+- Errors name the place in the document, and never a type of credential of 20 characters or more, which may be a key at the wrong place.
+
 Refreshing and accounts:
 
 - New tokens that the store does not take stay in the memory of this process, serve from there and are offered to the store again, at the latest when it closes. `AuthHost.on_unsaved` hears of it. Upstream gives them up after its last try. When the store refuses them although the row and the lease are unchanged, `refreshed` is true; upstream says false.
@@ -130,6 +137,8 @@ Of the usage tests: `claude-usage-retry` is dropped (a usage request is sent onc
 That logins are renewed side by side is shown by a token endpoint that answers nobody before three requests are there.
 
 `auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.
+
+`auth-transfer.test.ts` is ported by hand in `transfer_tests`, with the cases where omb is stricter. The runs of the command itself are in `ca_cli/auth_command_tests`.
 
 `moved_rows_tests.blood` stops a task at one step, removes a row there and lets the task go on. Upstream has no such tests; `oracle/moved_rows.ts` shows what it does in two of the cases.
 
