@@ -45,6 +45,7 @@ macOS has no `O_NOATIME`. Only APFS directory stamps are used for the cache ther
 - A mount point that is not UTF-8 keeps its exact bytes.
 - An inverted search of input in pieces with a limit and context after matches can panic upstream (3 of 18,926 random cases). Here it ends normally.
 - `grep_searcher` decodes UTF-8 and UTF-16. For another encoding, decode the input first and turn `bom_sniffing` off.
+- Polling with `follow_links` enters each directory once for a root, by the first name that leads there, as inotify does. Upstream's tells paths apart by their spelling only, so that two links to a directory above them give up to 2^40 paths. `Watcher.start_until` takes a cancel that also ends a walk through the directories.
 - A `Watcher` has no thread. Changes wait in the queue of the kernel while nobody calls `next`, and polling scans only during a call. Upstream always reads, so its batches may be split differently, and it reports an overflow less often when the program is slow.
 - `Config` has no `stat_ambiguous` and `file_ids`, which only macOS uses.
 - Like upstream, `ovnfs` asks a daemon only below an NFS or SMB mount of it. A `fuse.ovnfs` mount is walked.

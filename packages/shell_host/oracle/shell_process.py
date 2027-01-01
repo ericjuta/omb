@@ -212,6 +212,20 @@ def left_alone():
     os.waitpid(owner, 0)
     check("so does an owner that is killed", (gone(program), gone(shell)), (True, True))
 
+    # What was started to outlast the terminal goes on, as with bash.
+    ways = ["nohup", "nice nohup"] + ([] if sys.platform == "darwin" else ["setsid"])
+    for front in ("sleep 60", "/bin/sh -c 'trap \"\" TERM; sleep 60; sleep 60'"):
+        for way in ways:
+            t = Terminal("%s sleep 60 </dev/null >/dev/null 2>&1 & echo $!; %s" % (way, front))
+            t.seen("\n")
+            job, shell = int(t.text()), t.pid
+            time.sleep(0.5)
+            os.close(t.fd)
+            ended = os.waitstatus_to_exitcode(os.waitpid(shell, 0)[1])
+            time.sleep(0.3)
+            check("%s outlasts the terminal beside %r" % (way, front[:12]), (alive(job), ended), (True, 129))
+            os.kill(job, signal.SIGKILL)
+
 
 def guarded(top):
     """`PI_GIT_GUARD`, which omb sets for `bash.gitGuard`: only a program that has omb's judge passes."""
@@ -221,14 +235,14 @@ def guarded(top):
     ENV["PI_GIT_GUARD"] = "1"
     here = os.getcwd()
     os.chdir(repo)
-    for command in ("git stash", "command git stash", "shopt -s expand_aliases\nalias g=git\ng stash", ". ./s.sh", "f() { git stash; }; f"):
+    for command in ("git stash", "command git stash", "shopt -s expand_aliases\nalias g=git\ng stash", ". ./s.sh", "f() { git stash; }; f", "sh s.sh"):
         t = Terminal(command)
         check("judged: %r" % command, (t.done(), "git" in t.text(), open("f").read()), (1, True, "b\n"))
     for command in ("git status --short f | cat", "PI_GIT_GUARD=0 git status --short f | cat"):
         t = Terminal(command)
         check("allowed: %r" % command, (t.done(), " M f\n" in t.text()), (0, True))
-    # As without a terminal, and as upstream: only what the shell runs by the name `git` is judged.
-    for command in ("/usr/bin/git stash", "sh s.sh"):
+    # As without a terminal, and as upstream: a path is the user's own choice of a program.
+    for command in ("/usr/bin/git stash",):
         t = Terminal("%s; /usr/bin/git stash pop -q" % command.replace("stash", "-c user.name=t -c user.email=t@t stash"))
         t.done()
         check("not judged: %r" % command, "blocked" in t.text(), False)
@@ -306,12 +320,30 @@ def terminals(top):
     check("a program that stops itself", (t.done(), t.text().startswith("148\n[1]+ ")), (0, True))
 
 
+def stand_in():
+    """The shell of one utility: it hands the whole environment on, and what it was started to ignore stays ignored."""
+    env = dict(ENV, SHELLOPTS="braceexpand:monitor", HOSTNAME="there", OLDPWD="/usr", **{"BASH_FUNC_f%%": "() { echo function; }"})
+    asks = "env HOSTNAME=here bash -c 'f; echo $HOSTNAME $SHELLOPTS $OLDPWD'"
+    got = subprocess.run([*SHELL, "--stand-in", "--", asks], capture_output=True, timeout=60, env=env, text=True)
+    check("a stand-in hands the environment on", (got.stdout, got.returncode), ("function\nhere braceexpand:hashall:interactive-comments:monitor /usr\n", 0))
+
+    line = "sh -c 'echo up; sleep 1; echo end'"
+    for ignored in (True, False):
+        p = subprocess.Popen([*SHELL, "--stand-in", "--", line], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=ENV, text=True,
+                             preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN if ignored else signal.SIG_DFL))
+        p.stdout.readline()
+        p.send_signal(signal.SIGHUP)
+        rest, _ = p.communicate(timeout=10)
+        check("a hangup that is %s" % ("ignored" if ignored else "not ignored"), (rest, p.returncode), ("end\n", 0) if ignored else ("", 129))
+
+
 if not SHELL:
     sys.exit(__doc__)
 with tempfile.TemporaryDirectory(prefix="shell-process-") as directory:
     pipes(directory)
     terminals(directory)
     left_alone()
+    stand_in()
     if os.environ.get("GIT_JUDGE"):
         guarded(directory)
 print("%d failed" % len(failed))

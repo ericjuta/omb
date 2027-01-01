@@ -21,6 +21,7 @@ SYSTEM_PATH = '/usr/bin:/bin'
 
 # argv and stdin for the common cases. Each shell gets exactly the same files and cwd.
 CASES = {
+    'ast-grep': ("echo 'let beta = 1' > n.js; ast-grep run -l js -p 'let $A = $B' n.js", b''),
     'awk': ("awk '{n += $2} END {print n}'", b'a 2\nb 3\n'),
     'b2sum': ('b2sum a', b''),
     'base32': ('base32 -w 0', b'abc\x00'),
@@ -39,8 +40,10 @@ CASES = {
     'dd': ('dd if=a of=copy bs=1 count=5 status=none', b''),
     'df': ('df --output=fstype,target .', b''),
     'diff': ('diff a b', b''),
+    'direnv': ("echo A=1 > .env; direnv dotenv bash .env", b''),
     'dirname': ('dirname folder/name.txt bare', b''),
     'du': ('du -b a b', b''),
+    'entr': ('echo a | entr -nz /usr/bin/cat a', b''),
     'env': ('env ANSWER=42 /usr/bin/printenv ANSWER', b''),
     'errno': ('errno 2', b''),
     'fd': ('fd --color never -t f alpha tree', b''),
@@ -49,6 +52,7 @@ CASES = {
     'file': ('file a tree; file -bi a', b''),
     'fold': ('fold -w 4', b'abcdef\n'),
     'free': ('free -k | head -n 1', b''),
+    'fswatch': ('fswatch --version', b''),
     'grep': ('grep -nF beta a', b''),
     'gunzip': ('/usr/bin/gzip -c a > c.gz; gunzip c.gz', b''),
     'gzip': ('gzip -9c a | /usr/bin/gzip -dc', b''),
@@ -69,6 +73,7 @@ CASES = {
     'nl': ('nl -ba a', b''),
     'nproc': ('nproc --all', b''),
     'od': ('od -An -tx1 a', b''),
+    'open': ('DISPLAY=:9 open -W -a /usr/bin/touch --args made', b''),
     'paste': ('paste a b', b''),
     'pgrep': ('pgrep -c -x zzqqombrp', b''),
     'pidwait': ('pidwait -x zzqqombrp', b''),
@@ -84,6 +89,7 @@ CASES = {
     'sd': ("sd 'alpha' 'new'", b'alpha beta\n'),
     'sed': ("sed -i 's/beta/new/' a", b''),
     'seq': ('seq -s : 1 2 7', b''),
+    'sg': ("echo 'let beta = 1' > n.js; sg run -l js -p 'let $A = $B' n.js", b''),
     'sha1sum': ('sha1sum a', b''),
     'sha224sum': ('sha224sum a', b''),
     'sha256sum': ('sha256sum a', b''),
@@ -110,10 +116,12 @@ CASES = {
     'uniq': ('uniq -c', b'a\na\nb\n'),
     'unzstd': ('/usr/bin/zstd -q a; unzstd -f a.zst', b''),
     'uptime': ('uptime -p /nonexistent/utmp', b''),
+    'watchexec': ('watchexec --version', b''),
     'wc': ('wc -l -w -c a', b''),
     'which': ('which sh', b''),
     'whoami': ('whoami', b''),
     'xargs': ("xargs -n 1 /usr/bin/printf '<%s>\\n'", b'aa "b c"\n'),
+    'xdg-open': ('DISPLAY=:9 xdg-open -W -a /usr/bin/touch --args made', b''),
     'xxd': ('xxd -g 1 a', b''),
     'yes': ('yes marker | /usr/bin/head -n 3', b''),
     'zcat': ('/usr/bin/gzip -c a | zcat', b''),
@@ -127,6 +135,8 @@ CASES = {
 OTHER_SYSTEM = {
     'uptime': ('For more details see uptime(1).', dict(status=1, stdout='', stderr="uptime: couldn't get boot time\n")),
     'top': ("invalid option -- 'r'", dict(status=1, stdout='', stderr='top: row count must be greater than zero\n')),
+    # `sg` of the login tools runs a command as a member of a group.
+    'sg': ("group 'run' does not exist", dict(status=0, stdout='n.js:1:let beta = 1\n', stderr='')),
 }
 
 # The program on `PATH` comes first for these.

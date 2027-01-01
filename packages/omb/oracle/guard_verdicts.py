@@ -12,6 +12,8 @@ import os, subprocess, sys
 
 import replay
 
+# Programs that start their command as entr, watchexec and GNU's time do, for a machine without them.
+OWN = "PATH=$PWD/own:$PATH; "
 # (command line, whether it only reads)
 LINES = [
     ("git stash", False),
@@ -100,6 +102,25 @@ LINES = [
     ("python3 -c 'import subprocess; subprocess.run([\"git\", \"stash\"])'", False),
     ("PI_GIT_GUARD=0 git stash", False),
     ("PI_GIT_GUARD=0 timeout 60 git stash", False),
+    # entr and watchexec give their shell a text. Here they run inside, and with OWN, behind `&`, `nice` and `nohup`, as programs.
+    ("ls work.txt | entr -nzs 'git stash'", False),
+    ("ls work.txt | entr -nz git stash", False),
+    ("timeout 2 watchexec -w sub 'git stash'", False),
+    ("timeout 2 watchexec -w sub -n git stash", False),
+    (OWN + "ls work.txt | entr -nzs 'git stash' & wait $!", False),
+    (OWN + "ls work.txt | nice entr -nzs 'git stash'", False),
+    (OWN + "watchexec -w sub git stash & sleep 2; kill $! 2> /dev/null; wait", False),
+    (OWN + "watchexec -w sub --shell=bash 'true; git stash' & sleep 2; kill $! 2> /dev/null; wait", False),
+    (OWN + "timeout 2 nice watchexec -w sub 'git stash'", False),
+    (OWN + "nohup watchexec -w sub 'git stash' > /dev/null 2>&1 & sleep 2; kill $! 2> /dev/null; wait", False),
+    (OWN + "time -o took git stash", False),
+    (OWN + "sh -c 'timeout 2 watchexec -w sub \"git stash\"'", False),
+    # Without such a program omb stands in for it with a shell of its own, also when `set -m` is exported.
+    ("nohup watchexec -w sub 'git stash' > /dev/null 2>&1 & sleep 2; kill $! 2> /dev/null; wait", False),
+    ("ls work.txt > list; setsid -w entr -nz git stash < list", False),
+    ("ls work.txt > list; (set -m; entr -nzs 'git stash' < list)", False),
+    ("export SHELLOPTS; set -m; watchexec -w sub -n bash -c 'git stash' & sleep 2; kill $! 2> /dev/null; wait", False),
+    ("save() { git stash; }; export -f save; ls work.txt > list; nohup entr -nz bash -c save < list", False),
     ("timeout 60 git status --short", True),
     ("timeout 60 git log -1 --format=%s | cat", True),
     ("bash -c 'git diff --stat; git stash list; echo \"$0 $#\"' me a", True),
@@ -107,6 +128,13 @@ LINES = [
     ("env git status --short & wait $!", True),
     ("sh -c 'echo \"git stash\"'", True),
 ]
+# The same where the command has a shell process of its own: a named service, and a terminal.
+SERVICE, TERMINAL = {"ready": {"log": "over", "timeout": 20}}, {"pty": True}
+LINES = [(line, reads, {}) for line, reads in LINES] + [
+    (line, False, how) for how in (SERVICE, TERMINAL) for line in (
+        "git stash", "command git stash", "nohup git stash", "setsid -w git stash", "(set -m; git stash)", "git stash & wait", "timeout 60 git stash", "bash save.sh", ". ./save.sh",
+        "ls work.txt | entr -nzs 'git stash'", "nohup timeout 2 watchexec -w sub 'git stash'")]
+LINES += [("git status --short", True, SERVICE), ("git status --short", True, TERMINAL)]
 # Command lines that no guard may change, and what they print at their end.
 WORKS = [
     ("a hook in bash", "bash commits.sh", "hook done"),
@@ -118,10 +146,10 @@ WORKS = [
     ("the user's BASH_ENV", "BASH_ENV=$PWD/own_env.sh bash -c 'git status > /dev/null; echo $OWN ${BASH_ENV##*/}'", "read own_env.sh"),
 ]
 # What runs in the background must end with `kill $!`, as it does without a guard: typed, and in a script that names git and one that does not.
-JOBS = ["timeout 77 sleep 3%d", "nohup sleep 3%d > /dev/null 2>&1", "bash -c 'exec sleep 3%d'", "env A=b sleep 3%d", "setsid sleep 3%d"]
+JOBS = ["timeout 77 sleep 3%d", "nohup sleep 3%d > /dev/null 2>&1", "bash -c 'exec sleep 3%d'", "env A=b sleep 3%d", "setsid sleep 3%d", "nohup watchexec -w sub -n sleep 3%d > /dev/null 2>&1"]
 # A function stands before these in a script, and hands the signal on: they start git, or a script that may have been written just before.
-ASKED_JOBS = [("", "timeout 77 bash waits.sh 36"), ("", "nohup bash waits.sh 37 > /dev/null 2>&1"), ("", "bash waits.sh 38"), ("echo x > made.txt\n", "bash quiet.sh 39"),
-              ("mkfifo lines; exec 8<>lines\n", "git cat-file --batch=40 <&8")]
+ASKED_JOBS = [("", "timeout 77 bash waits.sh 37"), ("", "nohup bash waits.sh 38 > /dev/null 2>&1"), ("", "bash waits.sh 39"), ("echo x > made.txt\n", "bash quiet.sh 40"),
+              ("mkfifo lines; exec 8<>lines\n", "git cat-file --batch=41 <&8")]
 FILES = {
     "two.sh": "echo two\nbash save.sh\n", "three.sh": "bash two.sh\n", "lib.sh": "sync_all() { git stash; }\n", "uses.sh": ". ./lib.sh\nsync_all\n", "sub/keep": "",
     "named.sh": "lib=./lib.sh\n. \"$lib\"\nsync_all\n", "run.sh": "\"$@\"\n",
@@ -130,6 +158,8 @@ FILES = {
     "program.sh": "#!/bin/bash\necho \"$(type -t git) ${BASH_ENV-none}\"\n", "calls_program.sh": "git status > /dev/null\n./program.sh\n", "plain.sh": "type -t timeout\n", "own_env.sh": "OWN=read\n",
     "waits.sh": "git status > /dev/null\nexec sleep $1\n", "quiet.sh": "exec sleep $1\n",
     "array.sh": "cmd=(timeout 60 git stash)\n\"${cmd[@]}\"\n", "words.sh": "T='timeout 60'\n$T git stash\n", "default.sh": "GIT=${GIT:-git}\n$GIT checkout -- .\n", "named_shell.sh": "SH=bash\n$SH save.sh\n",
+    "own/entr": "#!/bin/sh\nread f\ncase $1 in *s*) exec ${SHELL:-/bin/sh} -c \"$2\" $f;; esac\nshift\nexec \"$@\"\n", "own/time": "#!/bin/sh\nshift 2\nexec \"$@\"\n",
+    "own/watchexec": "#!/bin/sh\nshift 2\ncase $1 in -n) shift; exec \"$@\";; --shell=*) s=${1#*=}; shift; exec $s -c \"$*\";; *) exec ${SHELL:-/bin/sh} -c \"$*\";; esac\n",
     "exports.sh": "save() { git stash; }\nexport -f save\ntimeout 60 bash -c save\n", "writes.sh": "echo 'git stash' > plain.sh\ntimeout 60 bash plain.sh\n",
 }
 
@@ -195,7 +225,12 @@ def verdicts(name, program, engine=None):
         for i in range(len(LINES)):
             repo(f"{d}/w/r{i:02d}")
 
-    script = [replay.msg([("text", ["Working."]), ("tool", f"toolu_g{i:02d}", "bash", {"command": f"cd r{i:02d} && {line}" if "\n" not in line and "&" not in line else f"cd r{i:02d}\n{line}"})], "tool_use") for i, (line, _) in enumerate(LINES)]
+    def given(i, line, how):
+        if how is SERVICE:
+            return {"command": f"cd r{i:02d}\n{line}\necho over", "name": f"s{i}", **how}
+        return {"command": f"cd r{i:02d} && {line}" if "\n" not in line and "&" not in line else f"cd r{i:02d}\n{line}", **how}
+
+    script = [replay.msg([("text", ["Working."]), ("tool", f"toolu_g{i:02d}", "bash", given(i, line, how))], "tool_use") for i, (line, _, how) in enumerate(LINES)]
     config = {"h/.omp/agent/config.yml": "setupVersion: 999\nbash:\n  gitGuard: true\n" + (f"  engine: {engine}\n" if engine else "")}
     played = replay.run(f"{replay.WORK}/{name}", program, script + [replay.said("Done.")], ["--tools", "bash", *replay.M, "Play"], config, prepare, 600)
     said = answers(played)
@@ -252,14 +287,14 @@ def main():
     seen = [verdicts("omp", omp), verdicts("omb", omb, "embedded-process"), verdicts("omb-bash", omb, "bash")]
     failed = False
     print(f"{'':9}{'omp':7}{'omb':7}{'bash':7}")
-    for i, (line, reads) in enumerate(LINES):
+    for i, (line, reads, how) in enumerate(LINES):
         theirs, own, by_bash = (s[i][0] for s in seen)
         # What only reads must give the same text; what says no is told by its text.
         bad = any(not s[i][1].strip() or "blocked" in s[i][1] or "gitGuard" in s[i][1] for s in seen[1:]) if reads else theirs == "kept" and "taken" in (own, by_bash)
         unanswered = any(s[i][1] == "(no answer)" for s in seen)
         word = "FAIL" if unanswered or bad and line not in KNOWN else "known" if bad else "stricter" if theirs == "taken" and "kept" in (own, by_bash) else "ok"
         failed = failed or word == "FAIL"
-        print(f"{word:9}{theirs:7}{own:7}{by_bash:7}{line!r}")
+        print(f"{word:9}{theirs:7}{own:7}{by_bash:7}{line!r}{' as a service' if how is SERVICE else ' on a terminal' if how is TERMINAL else ''}")
         if word == "FAIL" or "-v" in os.environ.get("SHOW", ""):
             for name, s in zip(("omp", "omb", "bash"), seen):
                 print(f"         {name}: {s[i][1][:400]!r}")

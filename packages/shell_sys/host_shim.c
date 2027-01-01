@@ -4,6 +4,10 @@
 #if defined(__APPLE__)
 #include <sys/event.h>
 #include <sys/resource.h>
+#else
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #endif
 
 // One pending signal in shell numbering, or zero when the watcher is empty. Blood sets its watcher up
@@ -54,6 +58,29 @@ int64_t omb_shell_sys_default_interrupt(int32_t pid) {
 #else
     (void)pid;
     return -ENOTSUP;
+#endif
+}
+
+// Whether process `pid` ignores SIGHUP.
+int64_t omb_shell_sys_ignores_hangup(int32_t pid) {
+#if defined(__APPLE__)
+    struct kinfo_proc kp;
+    int error = darwin_kinfo(pid, &kp);
+    if (error) return -error;
+    sigset_t ignored = kp.kp_proc.p_sigignore;
+    return sigismember(&ignored, SIGHUP);
+#else
+    char text[4096];
+    snprintf(text, sizeof text, "/proc/%d/status", (int)pid);
+    int fd = open(text, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    int error = errno;
+    close(fd);
+    if (n < 0) return -error;
+    text[n] = 0;
+    const char *line = strstr(text, "\nSigIgn:");
+    return line ? (int64_t)(strtoull(line + 8, NULL, 16) & 1) : -ENODATA;
 #endif
 }
 

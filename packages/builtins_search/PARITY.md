@@ -7,6 +7,7 @@ Port of `grep.rs`, `rg.rs`, `fd.rs`, `fd/exec.rs`, `find.rs`, `xargs.rs` and `fl
 ## Behaviour
 
 - Commands (`fd -x`, `find -exec`, `xargs`, `flock`, the programs of `rg -z`) run through `CommandRunner`, which the shell provides.
+- `grep` and `rg` show what they find in a named file while they search it, and end at the size that the file had when they opened it. Lines that something appends meanwhile are not searched, also when it is the output itself (`rg x f | tee -a f`). Upstream reads to the end and prints after that.
 - `rg -z` searches compressed files one after the other. `--line-buffered` and `rg -z` use one worker.
 - `rg -E` with an encoding of more than one byte for a character decodes the input at once, up to 256 MiB. Upstream does it in pieces.
 - `find -printf` with a width above 65,535 refuses the format. Upstream panics and reports an internal error.

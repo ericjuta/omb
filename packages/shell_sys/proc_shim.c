@@ -365,6 +365,17 @@ int64_t omb_shell_sys_kill(int32_t pid, int32_t sig) {
 }
 
 int64_t omb_shell_sys_getpid(void) { return getpid(); }
+
+// Which of the signals 1 to 31 this process ignores: bit `n - 1` for Linux's number `n`.
+int64_t omb_shell_sys_ignored_signals(void) {
+    int64_t out = 0;
+    for (int n = 1; n < 32; n++) {
+        int host = shim_signal_to_host(n);
+        struct sigaction act;
+        if (host > 0 && sigaction(host, NULL, &act) == 0 && act.sa_handler == SIG_IGN) out |= (int64_t)1 << (n - 1);
+    }
+    return out;
+}
 int64_t omb_shell_sys_gettid(void) {
 #if defined(__APPLE__)
     // SYS_gettid is another call on macOS.

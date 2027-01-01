@@ -27,7 +27,7 @@ The tree, features, JSON and approval analysis are ports of upstream's own MIT c
 
 ## Differences from bash
 
-- `time` before an option is the keyword, as in bash; upstream takes it for a command unless the option is `-p` or `--`. In posix mode it is a command.
+- `time` before an option with a letter other than `-p` is a command, as with upstream (`time -v make`). bash takes the keyword and looks for a command `-v`. In posix mode it is a command before every option.
 - `${ x=(a \) y=$(b);}` is refused. bash 5.3 loses its own error there.
 - A joined line in single quotes inside `"${x:-'..'}"` is dropped when printed, as it is when it runs; bash prints it.
 - Groups in patterns nested more than 200 deep match nothing.

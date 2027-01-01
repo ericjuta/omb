@@ -1,0 +1,379 @@
+/// `watchexec`: runs a command when files change, with the options, messages and event formats of `watchexec` 2.3.2.
+///
+/// Changes come from the watcher of `omb_xfs`: inotify on Linux, or scans with `--poll`. Each is filtered, and what passes is gathered
+/// for the debounce time, counted from the first event, before anything is done about it. Directories that the ignores cover entirely
+/// get no watch.
+///
+/// The command runs through the host, in the invoking shell: as a line of that shell, with `--shell=PROGRAM` as `PROGRAM -c LINE`, with
+/// `--shell=none` as a program and its arguments. Signals go to the command and everything it started.
+namespace omb_builtins_watchexec
+
+priv const UNITLESS_WARNING: str = "Warning: unitless non-zero time span values are deprecated and will be removed in an upcoming version\n"
+
+/// A failure that ends `watchexec` before it watches.
+struct Fatal { message: str }
+
+priv fn sure<T: ?Discard>(move r: Result<T, omb_vfs.VfsError>) -> T fails { Fatal } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail Fatal { message: e.message() },
+    }
+}
+
+fn path_in(dir: [u8], name: [u8]) -> Vec<u8> {
+    let full = omb_vfs.join_path(dir, name)
+    full.view_of().to_vec()
+}
+
+pub fn run_watchexec(move m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 needs { Watching } {
+    let given = move m
+    if argfile_of(given) is .Some(file) {
+        given = match reparsed(given, file, mut host) {
+            .Ok(again) => again,
+            .Err(status) => return status,
+        }
+    }
+    if given.text("completions") is .Some(shell) {
+        print_out(host, completions_text(shell.to_owned()))
+        return 0
+    }
+    if given.flag("manual") {
+        print_out(host, manual_text())
+        return 0
+    }
+    match (try watch_all(given, mut host)) {
+        .Ok(status) => status,
+        .Err(e) => {
+            say_error(host, e.message)
+            1
+        },
+    }
+}
+
+/// The name behind a leading `@`.
+priv fn argfile_of(m: omb_clap.Matches) -> Option<str> {
+    let command = m.values("command")
+    if command.len == 0 { return .None }
+    let .Ok(first) = try std.text.from_utf8(command[0].raw().to_vec()) else { return .None }
+    if first.starts_with("@") { .Some(first[1..first.len()].clone()) } else { .None }
+}
+
+/// The command line with the lines of `file` in the place of its name. The status to end with when that is no command line.
+priv fn reparsed(m: omb_clap.Matches, file: str, mut host: omb_builtins_host.Host) -> Result<omb_clap.Matches, i32> needs { Watching } {
+    let path = host.resolve(std.bytes.of_str(file))
+    let text = match (try host.fs().read_to_string(path.view_of())) {
+        .Ok(text) => text,
+        .Err(e) => {
+            host.stderr.print("watchexec: $file: ${omb_builtins_host.strip_errno(e)}\n")
+            return .Err(2)
+        },
+    }
+    let argv: Vec<Vec<u8>> = [std.bytes.of_str("watchexec")]
+    for line in text.rows() { argv.push(std.bytes.of_str(line.to_owned())) }
+    let command = m.values("command")
+    for i in 1..command.len { argv.push(command[i].raw().to_vec()) }
+    match parsed_again(argv) {
+        .Ok(again) => .Ok(again),
+        .Err(e) => {
+            if e.use_stderr() {
+                host.stderr.print(e.text)
+                return .Err(2)
+            }
+            print_out(host, e.text)
+            .Err(0)
+        },
+    }
+}
+
+priv fn parsed_again(argv: Vec<Vec<u8>>) -> Result<omb_clap.Matches, omb_clap.Error> {
+    provide { WatchexecChecks } { try watchexec_command().parse_with(rewrite_watchexec(argv), 0) }
+}
+
+/// A time span that was given, or has a default. The parser has looked at it.
+priv fn span_in(m: omb_clap.Matches, id: str, unit: f64) -> Option<TimeSpan> {
+    let .Some(text) = m.text(id) else { return .None }
+    parse_span(text.to_owned(), unit).ok()
+}
+
+priv fn signal_in(m: omb_clap.Matches, id: str) -> Option<i32> {
+    let .Some(text) = m.text(id) else { return .None }
+    parse_signal(text.to_owned()).ok()
+}
+
+priv fn texts_in(m: omb_clap.Matches, id: str) -> Vec<str> { [v.text().to_owned() for v in m.values(id)] }
+
+/// The command as the host runs it, and as the messages show it.
+fn program_of(m: omb_clap.Matches) -> (Option<Program>, str) {
+    if m.flag("only_emit_events") { return (.None, "") }
+    let words: Vec<Vec<u8>> = [v.raw().to_vec() for v in m.values("command")]
+    let line = std.text.join([lossy(w) for w in words], " ")
+    let shell = std.text.trim_ws(m.text("shell") ?? "").to_owned()
+    if m.flag("no_shell") || m.flag("no_shell_long") || shell == "none" { return (.Some(.Argv { words: if words.len() == 1 { split_words(lossy(words[0])) } else { words } }), line) }
+    if shell.is_empty() { return (.Some(.Line { source: line.clone() }), line) }
+    let argv = split_words(shell)
+    argv.push(std.bytes.of_str("-c"))
+    argv.push(std.bytes.of_str(line))
+    (.Some(.Argv { words: argv }), line)
+}
+
+/// The watched paths, all links in them resolved. None when the only one is `/dev/null`.
+priv fn roots_of(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> Vec<omb_xfs.watch.Root> needs { Watching } fails { Fatal } {
+    let named: Vec<(Vec<u8>, bool)> = [(v.raw().to_vec(), true) for v in m.values("watch")]
+    for v in m.values("watch_non_recursive") { named.push((v.raw().to_vec(), false)) }
+    if m.value("watch_file") is .Some(list) {
+        let text = if std.bytes.eq(list.raw(), "-") { lossy(whole_stdin(host)?) } else { read_text(host, list.raw())? }
+        for line in text.rows() { if !line.is_empty() { named.push((std.bytes.of_str(line.to_owned()), true)) } }
+    }
+    if named.len() == 1 && std.bytes.eq(named[0].0, "/dev/null") { return [] }
+    if named.is_empty() { named.push((std.bytes.of_str("."), true)) }
+    let roots: Vec<omb_xfs.watch.Root> = []
+    for (given, recursive) in named {
+        let resolved = host.resolve(given)
+        if !host.fs().is_native_local(resolved.view_of()) { fail Fatal { message: "${lossy(given)}: not a path of the local file system" } }
+        let path = sure(try host.fs().canonicalize(resolved.view_of()))?
+        if !roots.any({ r => std.bytes.eq(r.path.view_of(), path.view_of()) }) { roots.push(omb_xfs.watch.Root { path, recursive }) }
+    }
+    roots
+}
+
+/// The most that is read of a list of paths.
+priv const MOST_STDIN: u64 = 16_777_216
+
+priv fn whole_stdin(host: omb_builtins_host.Host) -> Vec<u8> needs { Watching } fails { Fatal } {
+    let input = omb_builtins_host.Input.from_stdin(host.stdin)
+    let bytes = std.bytes.Bytes.new()
+    let got = try input.read_to_end(mut bytes, MOST_STDIN)
+    input.release()
+    let _ = sure(got)?
+    bytes.view_of().to_vec()
+}
+
+priv fn read_text(host: omb_builtins_host.Host, name: [u8]) -> str needs { Watching } fails { Fatal } {
+    let path = host.resolve(name)
+    sure(try host.fs().read_to_string(path.view_of()))?
+}
+
+/// The files that a variable lists as `PATH` does.
+priv fn listed_files(host: omb_builtins_host.Host, name: str) -> Vec<Vec<u8>> {
+    let .Some(list) = host.get_var(name) else { return [] }
+    [std.bytes.of_str(one.to_owned()) for one in list.pieces(":")]
+}
+
+/// The `--filter` patterns, and the lines of the filter files.
+priv fn filters_of(m: omb_clap.Matches, host: omb_builtins_host.Host) -> Vec<str> needs { Watching } fails { Fatal } {
+    let filters = texts_in(m, "filter")
+    let files: Vec<Vec<u8>> = [v.raw().to_vec() for v in m.values("filter_file")]
+    for file in listed_files(host, "WATCHEXEC_FILTER_FILES") { files.push(file.clone()) }
+    for file in files { for line in read_text(host, file)?.rows() { if !line.is_empty() && !line.starts_with("#") { filters.push(line.to_owned()) } } }
+    filters
+}
+
+/// The `--filter-prog` programs; `@file` stands for what is in the file.
+priv fn programs_of(m: omb_clap.Matches, host: omb_builtins_host.Host) -> Vec<str> needs { Watching } fails { Fatal } {
+    let out: Vec<str> = []
+    for program in texts_in(m, "filter_prog") { out.push(if program.starts_with("@") { read_text(host, std.bytes.of_str(program[1..program.len()]))? } else { program.clone() }) }
+    out
+}
+
+priv fn emit_of(m: omb_clap.Matches) -> Emit {
+    match m.text("emit_events_to") {
+        .None => if m.flag("only_emit_events") { .JsonStdio } else { .None },
+        .Some(mode) => match mode {
+            "environment" => if m.flag("no_environment") { .None } else { .Environment },
+            "stdio" => .Stdio,
+            "file" => .File,
+            "json-stdio" => .JsonStdio,
+            "json-file" => .JsonFile,
+            _ => .None,
+        },
+    }
+}
+
+priv fn on_busy_of(m: omb_clap.Matches) -> OnBusy {
+    if m.flag("restart") { return .Restart }
+    match m.text("on_busy_update") {
+        .None => if m.contains("signal") { .Signal } else { .DoNothing },
+        .Some(mode) => match mode { "queue" => .Queue, "restart" => .Restart, "signal" => .Signal, _ => .DoNothing },
+    }
+}
+
+priv fn plan_of(m: omb_clap.Matches, host: omb_builtins_host.Host, move workdir: Option<Vec<u8>>, move filter_progs: Vec<str>) -> Plan needs { Watching } {
+    let (program, display) = program_of(m)
+    let stop_signal = signal_in(m, "stop_signal") ?? SIGNAL_TERM
+    let color = match m.text("color") ?? "auto" { "always" => true, "never" => false, _ => host.get_var("NO_COLOR").is_none() && host.stderr.is_terminal() }
+    let env: Vec<(str, str)> = []
+    for pair in texts_in(m, "env") { if pair.cut("=") is .Some((name, value)) { env.push((name.to_owned(), value.to_owned())) } }
+    let none = TimeSpan { span: Span {}, unitless: false }
+    Plan {
+        program, display, workdir, env, emit: emit_of(m), on_busy: on_busy_of(m), signal: signal_in(m, "signal") ?? stop_signal, stop_signal,
+        stop_timeout: (span_in(m, "stop_timeout", 1.0) ?? none).span, debounce: (span_in(m, "debounce", 0.001) ?? none).span, delay_run: (span_in(m, "delay_run", 1.0) ?? none).span, filter_progs,
+        postpone: m.flag("postpone"), once: m.flag("once"), quiet: m.flag("quiet"), timings: m.flag("timings"), bell: m.flag("bell"), notify: m.flag("notify"),
+        clear: match m.text("clear") { .None => .None, .Some(mode) => .Some(if mode == "reset" { .Reset } else { .Clear }) },
+        color, print_events: m.flag("print_events"), stdin_quit: m.flag("stdin_quit"), verbose: m.count("verbose") > 0,
+    }
+}
+
+priv fn log_of(m: omb_clap.Matches, host: omb_builtins_host.Host) -> Log needs { Watching } {
+    let level = m.count("verbose").to_u8()
+    let .Some(name) = m.value("log_file") else { return Log.new(level) }
+    let path = host.resolve(name.raw())
+    Log.into_file(level, host.fs(), path.view_of())
+}
+
+/// Everything until the watch is over.
+priv fn watch_all(m: omb_clap.Matches, mut host: omb_builtins_host.Host) -> i32 needs { Watching } fails { Fatal } {
+    for (id, unit) in [("stop_timeout", 1.0f64), ("debounce", 0.001f64), ("delay_run", 1.0f64), ("poll", 0.001f64)] {
+        if span_in(m, id, unit) is .Some(given) && given.unitless {
+            host.stderr.print(UNITLESS_WARNING)
+            break
+        }
+    }
+    let log = log_of(m, host)
+    let session = Session { log: move log }
+    let done = try prepare_and_watch(m, mut host, mut session)
+    session.end_notices(mut host)
+    session.release()
+    done?
+}
+
+priv fn homes_of(host: omb_builtins_host.Host) -> Homes {
+    Homes { home: var_of(host, "HOME"), xdg_config: var_of(host, "XDG_CONFIG_HOME"), appdata: var_of(host, "APPDATA") }
+}
+
+priv fn var_of(host: omb_builtins_host.Host, name: str) -> Option<str> { if host.get_var(name) is .Some(v) { .Some(v.to_owned()) } else { .None } }
+
+/// What the filter is built from.
+priv fn settings_of(m: omb_clap.Matches, host: omb_builtins_host.Host, roots: Vec<omb_xfs.watch.Root>, move filters: Vec<str>, project: Option<Vec<u8>>, cwd: Vec<u8>) -> Settings needs { Watching } {
+    let homes = homes_of(host)
+    let watched: Vec<Vec<u8>> = [r.path.view_of().to_vec() for r in roots]
+    let origin = if project is .Some(dir) { dir.clone() } else {
+        let home: Option<Vec<u8>> = .None
+        if homes.home is .Some(h) && (try host.fs().canonicalize(std.bytes.of_str(h))) is .Ok(path) { home = .Some(path.view_of().to_vec()) }
+        let paths = watched.clone()
+        if paths.is_empty() { paths.push(cwd.clone()) }
+        project_origin(host.fs(), paths, home, cwd)
+    }
+    let events: Vec<FsEvent> = [.Create, .Remove, .Rename, .Modify]
+    let named = texts_in(m, "fs_events")
+    if !m.flag("no_meta") { if named.is_empty() { events.push(.Metadata) } else { events = [FsEvent.named(name) for name in named] } }
+    let ignore_files: Vec<Vec<u8>> = []
+    let given: Vec<Vec<u8>> = [v.raw().to_vec() for v in m.values("ignore_file")]
+    for file in listed_files(host, "WATCHEXEC_IGNORE_FILES") { given.push(file.clone()) }
+    for file in given {
+        let path = host.resolve(file)
+        ignore_files.push(path.view_of().to_vec())
+    }
+    let extensions: Vec<Vec<u8>> = []
+    for one in texts_in(m, "exts") { if !one.is_empty() { extensions.push(std.bytes.of_str((one.without_prefix(".") ?? one).to_owned())) } }
+    let all = m.flag("ignore_nothing")
+    Settings {
+        origin, fs_events: events, filters, ignores: texts_in(m, "ignore"), extensions, default_ignore: !m.flag("no_default_ignore") && !all,
+        discovery: if m.flag("no_discover_ignore") || all { .None } else { .Some(Discovery { vcs: !m.flag("no_vcs_ignore"), project: !m.flag("no_project_ignore"), global: !m.flag("no_global_ignore") }) },
+        ignore_files, watched_files: watched.filter({ path => host.fs().is_file(path) }), homes,
+    }
+}
+
+priv fn prepare_and_watch(m: omb_clap.Matches, mut host: omb_builtins_host.Host, mut session: Session) -> i32 needs { Watching } fails { Fatal } {
+    let workdir: Option<Vec<u8>> = .None
+    if m.value("workdir") is .Some(dir) {
+        let path = host.resolve(dir.raw())
+        workdir = .Some(path.view_of().to_vec())
+    }
+    let cwd = host.cwd().to_vec()
+    if (try host.fs().canonicalize(cwd)) is .Ok(path) { cwd = path.view_of().to_vec() }
+    session.log.write(LOG_INFO, "effective working directory path=${debug_text(lossy(workdir ?? cwd))}")
+    let roots = roots_of(m, mut host)?
+    let filters = filters_of(m, host)?
+    let programs = programs_of(m, host)?
+    let project: Option<Vec<u8>> = .None
+    if m.value("project_origin") is .Some(dir) {
+        let path = host.resolve(dir.raw())
+        let real = sure(try host.fs().canonicalize(path.view_of()))?
+        project = .Some(real.view_of().to_vec())
+    }
+    let plan = plan_of(m, host, move workdir, move programs)
+    let filter = match (try Filterer.new(host.fs(), settings_of(m, host, roots, move filters, project, cwd))) {
+        .Ok(f) => f,
+        .Err(e) => { fail Fatal { message: "$e" } }
+    }
+    let done = try watch_with(m, plan, mut host, mut session, mut filter, roots)
+    filter.release()
+    done?
+}
+
+priv fn watch_with(m: omb_clap.Matches, plan: Plan, mut host: omb_builtins_host.Host, mut session: Session, mut filter: Filterer, roots: Vec<omb_xfs.watch.Root>) -> i32 needs { Watching } fails { Fatal } {
+    session.log.write(LOG_INFO, "effective project origin path=${debug_text(filter.origin_text())}")
+    if session.log.enabled(LOG_INFO) {
+        let shown: Vec<str> = ["Root { path: ${debug_text(r.path.to_str_lossy())}, recursive: ${r.recursive} }" for r in roots]
+        session.log.write(LOG_INFO, "effective watched paths paths=[${std.text.join(shown, ", ")}]")
+    }
+    for program in plan.filter_progs {
+        let line = "jq -n ${quoted("($program) as $$pass | empty")} >/dev/null 2>&1"
+        let status = sure(try run_to_end(mut host, omb_builtins_host.ShellCommand.line(line)))?
+        if status == (.Exited { code: 3 }) { fail Fatal { message: "invalid filter program: $program" } }
+    }
+    // The debounce itself is the main loop's: a large burst comes in pieces however long the watcher gathers.
+    let latency = std.num.min<u64>(plan.debounce.ns(), 20_000_000)
+    let how = omb_xfs.watch.Config { roots: roots.clone(), latency: std.time.Duration { ns: latency.to_i64() } }
+    let is_watching = !roots.is_empty()
+    if !is_watching {
+        // Without a path nothing is watched, and the watcher only sleeps.
+        how.backend = .Poll
+        how.poll_interval = std.time.seconds(3600)
+    } else if span_in(m, "poll", 0.001) is .Some(interval) {
+        how.backend = .Poll
+        how.poll_interval = std.time.Duration { ns: std.num.clamp<u64>(interval.span.ns(), 1_000_000, std.i64.MAX.to_u64() / 4).to_i64() }
+    }
+    let cancel = host.cancel_source()
+    let started = try omb_xfs.watch.Watcher.start_until(how, cancel, { dir => filter.watches(dir) })
+    cancel.close()
+    let w = sure(move started)?
+    if is_watching { session.log.write(LOG_INFO, "watching with ${w.backend().monitor_name()}") }
+    let status = if plan.stdin_quit { watch_beside_stdin(plan, mut host, mut session, mut filter, mut w) } else { session.run(plan, mut host, mut w, mut filter, stdin_open()) }
+    omb_xfs.watch.Watcher.release(move w)
+    status
+}
+
+priv fn stdin_open() -> StdinEnd { StdinEnd { answered: std.sync.Atomic.new(false), closed: std.sync.Atomic.new(false) } }
+
+/// Runs the session while another task waits for the end of standard input.
+priv fn watch_beside_stdin(plan: Plan, mut host: omb_builtins_host.Host, mut session: Session, mut filter: Filterer, mut w: omb_xfs.watch.Watcher) -> i32 needs { Watching } {
+    let end = stdin_open()
+    let .Ok(fd) = try host.stdin.file().to_fd() else {
+        end.closed.store(true, .Release)
+        return session.run(plan, mut host, mut w, mut filter, end)
+    }
+    let stop = std.tasks.CancelSource.new()
+    let status = scope {
+        let reading = fork { read_stdin_away(fd, stop, end) }
+        // A single task may sleep in the pool until there is another.
+        let other = fork { () }
+        // An input that is at its end already comes before the first run.
+        let limit = std.sys.Clock.now() + 50_000_000
+        while !end.answered.load(.Acquire) && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(1)) }
+        let got = session.run(plan, mut host, mut w, mut filter, end)
+        stop.cancel()
+        other.join_ok()
+        reading.join_ok()
+        got
+    }
+    stop.close()
+    fd.release()
+    status
+}
+
+/// Reads until the end, or until `stop`.
+priv fn read_stdin_away(fd: omb_builtins_host.Fd, stop: std.tasks.CancelSource, end: StdinEnd) needs { omb_vfs.Vfs } {
+    if fd is .Open(file) {
+        let buffer = std.bytes.Bytes.new()
+        loop {
+            buffer.clear()
+            if file.native() is .Some(n) && omb_vfs.fd_reads_can_block(n) && (try omb_vfs.wait_readable(n, stop)) is .Err(_) { break }
+            if !((try file.read_until_cancelled(mut buffer, 4096, stop)) is .Ok(got) && got > 0) { break }
+            end.answered.store(true, .Release)
+        }
+        if stop.is_cancelled() { return }
+    }
+    end.closed.store(true, .Release)
+    end.answered.store(true, .Release)
+}

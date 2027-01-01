@@ -1,0 +1,491 @@
+/// The main loop: waits for changes and for the command, and starts, stops and signals it.
+namespace omb_builtins_watchexec
+
+/// What `run_watchexec` needs.
+pub bundle Watching = { omb_vfs.Vfs, omb_shell_sys.Sys, omb_builtins_host.CommandRunner, omb_xfs.watch.Watching }
+
+/// What the command is, as the host runs it.
+enum Program {
+    /// A command line of the invoking shell.
+    Line { source: str },
+    /// A program and its arguments.
+    Argv { words: Vec<Vec<u8>> },
+}
+
+@derive(Copy, Eq)
+enum OnBusy { Queue, DoNothing, Restart, Signal }
+
+@derive(Copy, Eq)
+enum Emit { Environment, Stdio, File, JsonStdio, JsonFile, None }
+
+@derive(Copy, Eq)
+enum Clear { Clear, Reset }
+
+/// Everything that is decided before the first run.
+struct Plan {
+    /// `None` with `--only-emit-events`.
+    program: Option<Program>,
+    /// The command as `[Running: …]` shows it.
+    display: str,
+    workdir: Option<Vec<u8>>,
+    env: Vec<(str, str)>,
+    emit: Emit,
+    on_busy: OnBusy,
+    /// What `--on-busy-update=signal` sends.
+    signal: i32,
+    stop_signal: i32,
+    stop_timeout: Span,
+    /// How long events are gathered, from the first on, before anything is done about them.
+    debounce: Span,
+    delay_run: Span,
+    filter_progs: Vec<str>,
+    postpone: bool,
+    once: bool,
+    quiet: bool,
+    timings: bool,
+    bell: bool,
+    notify: bool,
+    clear: Option<Clear>,
+    color: bool,
+    print_events: bool,
+    stdin_quit: bool,
+    verbose: bool,
+}
+
+/// The command, while it runs.
+priv struct Job {
+    /// `None` when it could not be started.
+    id: Option<omb_builtins_host.CommandId>,
+    failure: Option<omb_vfs.VfsError> = .None,
+    started: u64,
+    /// The events file of `--emit-events-to=file`, which goes away with the job.
+    events: Option<Vec<u8>> = .None,
+}
+
+/// How the end of standard input is told to the main loop.
+struct StdinEnd { answered: std.sync.Atomic<bool>, closed: std.sync.Atomic<bool> }
+
+struct Session {
+    log: Log,
+    /// The events of the debounce time under way, and when that is over.
+    gathered: Vec<Change> = [],
+    act_at: Option<u64> = .None,
+    /// The events that the next run answers, and when it starts.
+    pending: Vec<Change> = [],
+    start_at: Option<u64> = .None,
+    job: Option<Job> = .None,
+    /// The command was told to stop so that it starts again.
+    restarting: bool = false,
+    /// The command runs again once it ends (`--on-busy-update=queue`).
+    queued: bool = false,
+    /// When a command that was told to stop is stopped by force.
+    kill_at: Option<u64> = .None,
+    /// Desktop notifications that are being shown.
+    notices: Vec<omb_builtins_host.CommandId> = [],
+}
+
+fn Session.release(move s: Session) needs { omb_vfs.Vfs } {
+    let Session { log, .. } = move s
+    log.release()
+}
+
+/// How long the loop sleeps at most, so that it hears of its own end in time.
+priv const IDLE_NS: u64 = 100_000_000
+/// The same while a command runs. The first looks for its end come sooner.
+priv const BUSY_NS: u64 = 20_000_000
+priv const FIRST_LOOK_NS: u64 = 1_000_000
+/// A shell that cancels `watchexec` ends its command too. What still runs after this time gets the stop signal: sent at once, it
+/// would be the second for a program that is cleaning up.
+priv const HANDOVER_NS: u64 = 1_000_000_000
+/// And how long it gets then.
+priv const GRACE_NS: u64 = 1_000_000_000
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { at is .Some(t) && t <= now }
+
+/// Says what ended the watch.
+fn say_error(host: omb_builtins_host.Host, message: str) needs { omb_vfs.Vfs } { host.stderr.print("Error:   \u{d7} $message\n\n") }
+
+/// Whether the shell ended `watchexec`, or nobody reads what it writes any more.
+priv fn is_over(host: omb_builtins_host.Host) -> bool { host.is_cancelled() || host.sigpipe_hit() }
+
+/// Runs until something ends it, and answers the exit status.
+fn Session.run(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host, mut w: omb_xfs.watch.Watcher, mut filter: Filterer, stdin: StdinEnd) -> i32 needs { Watching } {
+    if !plan.postpone && plan.program.is_some() { s.start_at = .Some(std.sys.Clock.now().saturating_add(plan.delay_run.ns())) }
+    loop {
+        s.log.show(host)
+        let _ = try host.sync_output()
+        if is_over(host) {
+            s.end_command(plan, mut host)
+            return omb_builtins_host.INTERRUPTED_STATUS
+        }
+        if s.has_ended() {
+            if s.settle(plan, mut host) is .Some(code) { return code }
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if is_due(s.kill_at, now) {
+            s.kill_at = .None
+            s.send(host, SIGNAL_KILL)
+            continue
+        }
+        if is_due(s.act_at, now) {
+            s.act(plan, mut host)
+            continue
+        }
+        if stdin.closed.load(.Acquire) {
+            s.stop_for_exit(plan, mut host)
+            return 0
+        }
+        if s.job.is_none() && is_due(s.start_at, now) {
+            s.start_at = .None
+            if s.start(plan, mut host) is .Some(code) { return code }
+            continue
+        }
+        match (try s.listen(plan, mut w, mut filter, now)) {
+            .Ok(true) => {},
+            .Ok(false) => {
+                s.end_command(plan, mut host)
+                return omb_builtins_host.INTERRUPTED_STATUS
+            },
+            .Err(e) => {
+                say_error(host, e.message())
+                s.stop_for_exit(plan, mut host)
+                return 1
+            },
+        }
+    }
+}
+
+/// Waits for changes until the next thing is due, and gathers those that pass. False when the task itself is to end.
+priv fn Session.listen(mut s: Session, plan: Plan, mut w: omb_xfs.watch.Watcher, mut filter: Filterer, now: u64) -> bool needs { Watching } fails { omb_vfs.VfsError } {
+    let most = IDLE_NS
+    if s.job is .Some(job) { most = std.num.clamp<u64>(now.saturating_sub(job.started) / 8, FIRST_LOOK_NS, BUSY_NS) }
+    for due in [s.kill_at, s.act_at, if s.job.is_none() { s.start_at } else { .None }] { if due is .Some(at) { most = std.num.min<u64>(most, at.saturating_sub(now)) } }
+    let found = w.wait(.Some(std.time.Duration { ns: most.to_i64() }), { _path, _flags => true }, { dir => filter.watches(dir) })?
+    if found == .Stopped { return false }
+    if found == .Timeout { return true }
+    let traces = s.log.enabled(LOG_TRACE)
+    let had = s.gathered.len()
+    let batch = w.batch()
+    let changes: Vec<Change> = []
+    for i in 0..batch.len() {
+        let event = batch.get(i)
+        expand_change(event.path, event.flags, mut changes)
+        let expanded = std.mem.take(mut changes)
+        for change in move expanded {
+            let passes = filter.passes(change)
+            if traces { s.log.write(LOG_TRACE, "${if passes { "pass" } else { "filtered out" }}: ${change.debug()}") }
+            if passes { s.gathered.push(change) }
+        }
+    }
+    if s.gathered.len() > had && s.act_at.is_none() { s.act_at = .Some(std.sys.Clock.now().saturating_add(plan.debounce.ns())) }
+    true
+}
+
+/// Does what the gathered events ask for.
+priv fn Session.act(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host) needs { Watching } {
+    s.act_at = .None
+    let changes = programs_pass(plan, mut host, std.mem.take(mut s.gathered))
+    if changes.is_empty() { return }
+    if plan.print_events { for i in 0..changes.len() { host.stderr.print("${changes[i].describe(i)}\n") } }
+    if plan.program.is_none() {
+        print_out(host, events_text(plan.emit, changes))
+        return
+    }
+    if s.job.is_none() {
+        for change in changes { s.pending.push(change.clone()) }
+        if s.start_at.is_none() { s.start_at = .Some(std.sys.Clock.now().saturating_add(plan.delay_run.ns())) }
+        return
+    }
+    match plan.on_busy {
+        .DoNothing => if s.log.enabled(LOG_DEBUG) { s.log.write(LOG_DEBUG, "command is running, ignoring events") },
+        .Queue => {
+            for change in changes { s.pending.push(change.clone()) }
+            s.queued = true
+        },
+        .Signal => s.send(host, plan.signal),
+        .Restart => {
+            for change in changes { s.pending.push(change.clone()) }
+            if !s.restarting {
+                s.restarting = true
+                s.stop(plan, host)
+            }
+        },
+    }
+}
+
+/// Sends the running command and everything it started a signal.
+priv fn Session.send(mut s: Session, host: omb_builtins_host.Host, signal: i32) needs { Watching } {
+    let .Some(job) = s.job else { return }
+    if s.log.enabled(LOG_INFO) { s.log.write(LOG_INFO, "sending signal $signal to the command") }
+    if job.id is .Some(id) { host.signal_command(id, signal) }
+}
+
+/// Asks the running command to stop, and has it stopped by force once the stop timeout is over; at once when that is zero.
+priv fn Session.stop(mut s: Session, plan: Plan, host: omb_builtins_host.Host) needs { Watching } {
+    if plan.stop_timeout.is_zero() {
+        s.send(host, SIGNAL_KILL)
+        return
+    }
+    s.send(host, plan.stop_signal)
+    s.kill_at = .Some(std.sys.Clock.now().saturating_add(plan.stop_timeout.ns()))
+}
+
+/// Stops the running command before `watchexec` exits, and waits for it.
+priv fn Session.stop_for_exit(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host) needs { Watching } {
+    host.stderr.print("[Waiting ${plan.stop_timeout.spelled()} for processes to exit before stopping...]\n")
+    let _ = try host.sync_output()
+    if s.job is .Some(job) && job.id is .Some(id) {
+        host.signal_command(id, if plan.stop_timeout.is_zero() { SIGNAL_KILL } else { plan.stop_signal })
+        let end = std.sys.Clock.now().saturating_add(plan.stop_timeout.ns())
+        let nap = FIRST_LOOK_NS
+        while !s.has_ended() && !host.is_cancelled() && std.sys.Clock.now() < end { nap = doze(nap) }
+    }
+    s.end_command(plan, mut host)
+}
+
+/// Sleeps for `ns`, and answers how long to sleep the next time.
+priv fn doze(ns: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+    std.num.min<u64>(ns * 2, BUSY_NS)
+}
+
+/// Ends the command and waits for it. When the shell has cancelled `watchexec` the command may clean up first.
+priv fn Session.end_command(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host) needs { Watching } {
+    if host.is_cancelled() && !plan.stop_timeout.is_zero() && !s.ends_within(HANDOVER_NS) {
+        s.send(host, plan.stop_signal)
+        let _ = s.ends_within(std.num.min<u64>(GRACE_NS, plan.stop_timeout.ns()))
+    }
+    s.kill_command(mut host)
+}
+
+priv fn Session.ends_within(s: Session, ns: u64) -> bool needs { Watching } {
+    let end = std.sys.Clock.now().saturating_add(ns)
+    let nap = FIRST_LOOK_NS
+    while s.job.is_some() && !s.has_ended() {
+        if std.sys.Clock.now() >= end { return false }
+        nap = doze(nap)
+    }
+    true
+}
+
+/// Ends the command by force, with everything it started, and waits for it.
+priv fn Session.kill_command(mut s: Session, mut host: omb_builtins_host.Host) needs { Watching } {
+    let .Some(job) = std.mem.replace(mut s.job, .None) else { return }
+    if job.id is .Some(id) {
+        host.signal_command(id, SIGNAL_KILL)
+        let _ = try host.wait_command(id)
+    }
+    job.forget_events()
+}
+
+priv fn Job.forget_events(job: Job) needs { omb_vfs.Vfs } { if job.events is .Some(path) { let _ = try omb_vfs.Host.remove_file(path) } }
+
+priv fn Session.has_ended(s: Session) -> bool needs { omb_builtins_host.CommandRunner } {
+    let .Some(job) = s.job else { return false }
+    if job.id is .Some(id) { omb_builtins_host.CommandRunner.is_done(id) } else { true }
+}
+
+/// Deals with the end of the command. Answers the exit status when `watchexec` ends with it.
+priv fn Session.settle(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host) -> Option<i32> needs { Watching } {
+    let .Some(job) = std.mem.replace(mut s.job, .None) else { return .None }
+    let ended: Result<omb_builtins_host.CommandStatus, omb_vfs.VfsError> = if job.id is .Some(id) { try host.wait_command(id) } else { .Err((job.failure ?? omb_vfs.cancelled()).clone()) }
+    let took = std.sys.Clock.now().saturating_sub(job.started)
+    job.forget_events()
+    s.kill_at = .None
+    let again = std.sys.Clock.now().saturating_add(plan.delay_run.ns())
+    if s.restarting {
+        s.restarting = false
+        s.start_at = .Some(again)
+        return .None
+    }
+    let code = s.report(plan, mut host, took, ended)
+    if plan.once { return .Some(code) }
+    if s.queued {
+        s.queued = false
+        s.start_at = .Some(again)
+    }
+    .None
+}
+
+/// Runs the `--filter-prog` programs over the events. Each is `jq` on the JSON of an event, which passes when the first output of every
+/// program is true.
+priv fn programs_pass(plan: Plan, mut host: omb_builtins_host.Host, move changes: Vec<Change>) -> Vec<Change> needs { Watching } {
+    let left = move changes
+    for program in plan.filter_progs {
+        let line = "jq -e ${quoted("first($program)")} >/dev/null${if plan.verbose { "" } else { " 2>&1" }}"
+        let kept: Vec<Change> = []
+        let before = std.mem.take(mut left)
+        for change in move before {
+            if is_over(host) { return [] }
+            let json = ""
+            change.write_json(mut json)
+            let .Ok(input) = try stdin_file(host, json) else { continue }
+            let command = omb_builtins_host.ShellCommand.line(line)
+            set_fd(mut command.stdin, move input)
+            if (try run_to_end(mut host, move command)) is .Ok(status) && status.success() { kept.push(change) }
+        }
+        left = kept
+    }
+    left
+}
+
+priv fn set_fd(mut slot: Option<omb_builtins_host.Fd>, move fd: omb_builtins_host.Fd) needs { omb_vfs.Vfs } {
+    if std.mem.replace(mut slot, .Some(move fd)) is .Some(old) { old.release() }
+}
+
+/// Runs a short command, which ends with `watchexec`.
+fn run_to_end(mut host: omb_builtins_host.Host, move command: omb_builtins_host.ShellCommand) -> omb_builtins_host.CommandStatus needs { Watching } fails { omb_vfs.VfsError } {
+    command.takes_signals = true
+    let id = host.spawn_command(move command)?
+    let nap = FIRST_LOOK_NS
+    while !omb_builtins_host.CommandRunner.is_done(id) && !host.is_cancelled() { nap = doze(nap) }
+    if host.is_cancelled() { host.signal_command(id, SIGNAL_KILL) }
+    host.wait_command(id)?
+}
+
+/// Starts the command for the pending events. Answers the exit status of `watchexec` when it cannot go on.
+priv fn Session.start(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host) -> Option<i32> needs { Watching } {
+    let changes = std.mem.take(mut s.pending)
+    let .Some(program) = plan.program else { return .None }
+    if plan.clear is .Some(mode) && host.stdout.is_terminal() { print_out(host, if mode == .Clear { "\u{1b}[2J\u{1b}[3J\u{1b}[H" } else { "\u{1b}c" }) }
+    if !plan.quiet { announce(host, plan.color, GREEN, "Running: ${plan.display}") }
+    if plan.notify { s.notify(mut host, "Watchexec: change detected", "Running ${plan.display}") }
+    let command = match program {
+        .Line { source } => omb_builtins_host.ShellCommand.line(source),
+        .Argv { words } => omb_builtins_host.ShellCommand.args(words.clone()),
+    }
+    command.takes_signals = true
+    command.dir = plan.workdir.clone()
+    for (name, value) in plan.env { command.env.push(env_change(name, value)) }
+    let job = Job { id: .None, started: 0 }
+    match plan.emit {
+        .None => {},
+        .Environment => for (name, value) in change_environment(changes) { command.env.push(env_change(name, value)) },
+        .Stdio | .JsonStdio => if (try stdin_file(host, events_text(plan.emit, changes))) is .Ok(file) { set_fd(mut command.stdin, move file) },
+        .File | .JsonFile => if (try events_file(host, events_text(plan.emit, changes))) is .Ok(path) {
+            command.env.push(env_change("WATCHEXEC_EVENTS_FILE", lossy(path)))
+            job.events = .Some(path)
+        },
+    }
+    // The command reads what `watchexec` could read itself, unless it does that.
+    if !plan.stdin_quit && plan.emit != .Stdio && plan.emit != .JsonStdio && (try host.stdin.file().to_fd()) is .Ok(fd) { set_fd(mut command.stdin, move fd) }
+    job.started = std.sys.Clock.now()
+    let has_words = !(program is .Argv { words } && words.is_empty())
+    let begun: Result<omb_builtins_host.CommandId, omb_vfs.VfsError> = if has_words { try host.spawn_command(move command) } else {
+        command.release()
+        .Err(omb_vfs.VfsError.of(.NotFound))
+    }
+    match begun {
+        .Ok(id) => job.id = .Some(id),
+        .Err(e) => {
+            if e.kind is .Interrupted || host.is_cancelled() || e.kind is .Unsupported {
+                job.forget_events()
+                if e.kind is .Unsupported { host.stderr.print("watchexec: ${omb_builtins_host.strip_errno(e)}\n") }
+                return .Some(if e.kind is .Unsupported { 1 } else { omb_builtins_host.INTERRUPTED_STATUS })
+            }
+            job.failure = .Some(e)
+        },
+    }
+    s.job = .Some(job)
+    .None
+}
+
+priv fn env_change(name: str, value: str) -> omb_builtins_host.EnvChange { .Set { name: std.bytes.of_str(name), value: std.bytes.of_str(value) } }
+
+/// Tells how the command ended, and answers the status that a shell would report.
+priv fn Session.report(mut s: Session, plan: Plan, mut host: omb_builtins_host.Host, took: u64, ended: Result<omb_builtins_host.CommandStatus, omb_vfs.VfsError>) -> i32 needs { Watching } {
+    let (message, color, code) = match ended {
+        .Ok(.Exited { code: 0 }) => ("Command was successful", GREEN, 0i32),
+        .Ok(.Exited { code }) => ("Command exited with $code", RED, code.to_i32()),
+        .Ok(.Signaled { signal }) => ("Command killed by ${killed_by(signal)}", MAGENTA, 128 + signal),
+        .Err(e) => {
+            let (code, reason) = if e.kind is .NotFound { (127i32, "command not found") } else if e.kind is .PermissionDenied { (126i32, "permission denied") } else { (1i32, omb_builtins_host.strip_errno(e)) }
+            host.stderr.print("watchexec: ${std.text.until(plan.display, " ")}: $reason\n")
+            ("Command exited with $code", RED, code)
+        },
+    }
+    if !plan.quiet { announce(host, plan.color, color, if plan.timings { "$message, lasted ${debug_duration(took)}" } else { message.clone() }) }
+    if plan.bell { print_out(host, "\u{7}") }
+    if plan.notify { s.notify(mut host, "Watchexec: command ended", message) }
+    code
+}
+
+priv const RED: u8 = 31
+priv const GREEN: u8 = 32
+priv const MAGENTA: u8 = 35
+
+/// Prints one of the bracketed messages.
+priv fn announce(host: omb_builtins_host.Host, colored: bool, color: u8, message: str) needs { omb_vfs.Vfs } {
+    host.stderr.print(if colored { "\u{1b}[0m\u{1b}[0m\u{1b}[${color}m[$message]\n\u{1b}[0m" } else { "[$message]\n" })
+}
+
+fn print_out(host: omb_builtins_host.Host, text: str) needs { omb_vfs.Vfs } {
+    let out = host.stdout_writer()
+    out.print(text)
+    out.release()
+}
+
+/// The events in the form that `emit` hands them to a command.
+priv fn events_text(emit: Emit, changes: Vec<Change>) -> str {
+    let out = ""
+    for change in changes { if emit == .Stdio || emit == .File { change.write_text(mut out) } else { change.write_json(mut out) } }
+    out
+}
+
+/// A new file with `text`, of which only the user may read, and the place it was written to.
+priv fn temporary(host: omb_builtins_host.Host, text: str) -> (Vec<u8>, omb_vfs.File) needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    let dir: Vec<u8> = if host.get_var("TMPDIR") is .Some(d) && !d.is_empty() { path_in(host.cwd(), std.bytes.of_str(d.to_owned())) } else { std.bytes.of_str("/tmp") }
+    let fs = omb_vfs.Fs.native()
+    defer fs.release()
+    let (path, file) = fs.create_temp(dir, omb_vfs.TempOptions {})?
+    let place = path.view_of().to_vec()
+    if (try file.write_all(text)) is .Err(e) {
+        file.release()
+        let _ = try omb_vfs.Host.remove_file(place)
+        fail e.clone()
+    }
+    (place, file)
+}
+
+priv fn events_file(host: omb_builtins_host.Host, text: str) -> Vec<u8> needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    let (path, file) = temporary(host, text)?
+    file.release()
+    path
+}
+
+/// A file without a name that holds `text`, at its start, for the standard input of a command.
+priv fn stdin_file(host: omb_builtins_host.Host, text: str) -> omb_builtins_host.Fd needs { omb_vfs.Vfs } fails { omb_vfs.VfsError } {
+    let (path, file) = temporary(host, text)?
+    let _ = try omb_vfs.Host.remove_file(path)
+    if (try file.seek(.Start { at: 0 })) is .Err(e) {
+        file.release()
+        fail e.clone()
+    }
+    .Open { file: move file }
+}
+
+/// Shows a desktop notification where the system has a program for it. That there is none is no error.
+priv fn Session.notify(mut s: Session, mut host: omb_builtins_host.Host, title: str, body: str) needs { Watching } {
+    while host.poll_any_command(mut s.notices).is_some() {}
+    let words: Vec<str> = if std.os.macos() { ["/usr/bin/osascript", "-e", "display notification ${json_text(body)} with title ${json_text(title)}"] } else { ["notify-send", title.clone(), body.clone()] }
+    let command = omb_builtins_host.ShellCommand.args([std.bytes.of_str(word) for word in words])
+    command.program_only = true
+    command.takes_signals = true
+    if (try omb_builtins_host.null_file()) is .Ok(file) { set_fd(mut command.stdout, .Open { file: move file }) }
+    if (try omb_builtins_host.null_file()) is .Ok(file) { set_fd(mut command.stderr, .Open { file: move file }) }
+    if (try host.spawn_command(move command)) is .Ok(id) { s.notices.push(id) }
+}
+
+/// Gives the last notifications a moment. One that hangs must not hold up the shell.
+fn Session.end_notices(mut s: Session, mut host: omb_builtins_host.Host) needs { Watching } {
+    let end = std.sys.Clock.now().saturating_add(1_000_000_000)
+    let nap = FIRST_LOOK_NS
+    loop {
+        while host.poll_any_command(mut s.notices).is_some() {}
+        if s.notices.is_empty() { return }
+        if host.is_cancelled() || std.sys.Clock.now() >= end { break }
+        nap = doze(nap)
+    }
+    for id in s.notices { host.signal_command(id, SIGNAL_KILL) }
+}

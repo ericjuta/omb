@@ -1,0 +1,452 @@
+/// The watch loop of `entr`.
+///
+/// Changes, keys, the utility and the status script are waited for at once upstream. Here the watcher is what `entr` sleeps
+/// on, in slices, and it looks at the others in between.
+namespace omb_builtins_entr
+
+const MS: i64 = 1_000_000
+/// How long the watcher gathers changes into one batch.
+const LATENCY: i64 = 10 * MS
+/// How long the files must stay quiet before a burst of changes runs the utility.
+priv const QUIET: i64 = 50 * MS
+/// How long the files must stay quiet after the utility ran, or with `-r` started, before changes count again: what it wrote
+/// itself must not run it in a loop.
+priv const SETTLE: i64 = 100 * MS
+/// The longest a burst holds a run back, or keeps changes from counting.
+priv const BURST_LIMIT: i64 = 1_000 * MS
+/// The pause between two looks for a file that went away, or at a directory whose entries are changing.
+priv const RETRY: i64 = 100 * MS
+/// How often a file that went away is looked for before `entr` gives up.
+priv const REAPPEAR_TRIES: u64 = 10
+/// How often a directory is counted before its entries are taken as changed.
+priv const DIRECTORY_TRIES: u64 = 5
+/// The longest sleep, and the longest beside a utility whose end counts.
+priv const SLICE: i64 = 100 * MS
+priv const CHILD_SLICE: i64 = 20 * MS
+/// A shell that cancels `entr` ends its commands too. One that still runs after this time gets a signal from `entr`: sent at once,
+/// it would be the second for a program that is cleaning up.
+priv const HANDOVER: i64 = 1_000 * MS
+/// And how long it gets then.
+priv const GRACE: i64 = 1_000 * MS
+/// More changes than these are not kept apart while the utility runs.
+priv const MOST_HELD: u64 = 65_536
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.now().to_i64() }
+
+fn sleep(ns: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns }) }
+
+/// A command that was started.
+struct Child {
+    id: Option<omb_builtins_host.CommandId> = .None,
+    /// Why it was not; then it counts as one that has ended.
+    refusal: Option<omb_vfs.VfsError> = .None,
+}
+
+/// Starts `command`. It fails when `entr` cannot run any; that this one cannot is how it ended.
+fn Child.start(mut host: omb_builtins_host.Host, move command: omb_builtins_host.ShellCommand) -> Child needs { EntrNeeds } fails { omb_vfs.VfsError } {
+    match (try host.spawn_command(move command)) {
+        .Ok(id) => Child { id: .Some(id) },
+        .Err(e) => if host.is_cancelled() || e.kind is .Unsupported { fail e } else { Child { refusal: .Some(e) } },
+    }
+}
+
+priv fn Child.has_ended(c: Child) -> bool needs { omb_builtins_host.CommandRunner } { if c.id is .Some(id) { omb_builtins_host.CommandRunner.is_done(id) } else { true } }
+
+/// Waits for the end, with `rest` for the time between two looks. Once `entr` is cancelled the command has to end soon: if need
+/// be `signal` asks for it, and then a `SIGKILL`.
+fn Child.outcome(c: Child, mut host: omb_builtins_host.Host, signal: i32, rest: |i64| -> ()) -> Result<omb_builtins_host.CommandStatus, omb_vfs.VfsError> needs { EntrNeeds } {
+    let .Some(id) = c.id else { return .Err((c.refusal ?? omb_vfs.cancelled()).clone()) }
+    let nap = MS
+    let next: Option<(i64, i32)> = .None
+    while !omb_builtins_host.CommandRunner.is_done(id) {
+        if next is .Some((at, sig)) {
+            if now() >= at {
+                host.signal_command(id, sig)
+                next = .Some((now() + GRACE, SIGKILL))
+            }
+        } else if host.is_cancelled() { next = .Some((now() + HANDOVER, signal)) }
+        rest(nap)
+        nap = std.num.min(nap * 2, CHILD_SLICE)
+    }
+    try host.wait_command(id)
+}
+
+/// Ends the command and waits until it is gone, so that what it held (a socket, a lock) is free again.
+priv fn Child.end(c: Child, mut host: omb_builtins_host.Host, signal: i32, rest: |i64| -> ()) needs { EntrNeeds } {
+    if c.id is .Some(id) && !host.is_cancelled() { host.signal_command(id, signal) }
+    let _ = c.outcome(mut host, signal, rest)
+}
+
+/// Where the loop stands between runs.
+@derive(Copy)
+priv enum Stage {
+    /// Nothing is pending.
+    Idle,
+    /// A change waits for the end of the burst it belongs to.
+    Gathering { since: i64 },
+    /// The utility just ran or started: changes do not count until the files have been quiet.
+    Settling { since: i64 },
+}
+
+/// What ended a wait.
+priv enum Wake {
+    /// Changes, or none within the time.
+    Changes,
+    Failed { e: omb_vfs.VfsError },
+    Key { key: u8 },
+    ChildEnded,
+    FilterEnded,
+    Cancelled,
+}
+
+/// One run of `entr`, from the first run of the utility to the end.
+struct Session {
+    options: EntrOptions,
+    /// The utility and its arguments.
+    utility: Vec<Vec<u8>>,
+    /// `-s`: the shell that evaluates the utility.
+    shell: Vec<u8>,
+    /// The utility gets `PAGER=/bin/cat`, so that nothing waits for a key to page its output.
+    default_pager: bool,
+    /// What ends the utility under `-r`.
+    signal: i32,
+    /// `ENTR_FOLLOW_SYMLINK`: listed links are looked through.
+    follows: bool,
+    /// `EV_TRACE`: every change is printed.
+    traces: bool,
+    entries: Vec<Entry>,
+    /// The entry `/_` stands for: the first file to change before a run; the first listed until then.
+    leading: u64 = 0,
+    /// A change since the last run chose it.
+    leading_is_set: bool = false,
+    /// A change waits to run the utility.
+    is_pending: bool = false,
+    /// A tracked directory gained or lost an entry.
+    is_altered: bool = false,
+    /// A utility that was started and is not waited for (`-r`, `-z`).
+    child: Option<Child> = .None,
+    /// How long to sleep beside it: it may end at once, or run for days.
+    nap: i64 = MS,
+    /// `-z` without `-r`: earlier runs, beside which a change started another one.
+    superseded: Vec<Child> = [],
+    filter: Option<StatusFilter>,
+    terminal: Terminal,
+    /// The directories counted since the last wait.
+    counted: Vec<u64> = [],
+    /// Changes that came while the utility ran.
+    held: Vec<Hit> = [],
+    /// What ended the watch in that time.
+    failure: Option<omb_vfs.VfsError> = .None,
+}
+
+/// Runs the utility, then again on every change, until a key, the utility's end (`-z`) or an altered directory ends it.
+/// Answers the status. `finish` has to follow.
+fn Session.watch(mut s: Session, mut w: omb_xfs.watch.Watcher, index: Index, mut host: omb_builtins_host.Host) -> i32 needs { EntrNeeds } fails { EntrStop } {
+    let stage: Stage = .Idle
+    if !s.options.postpone {
+        s.run_utility(mut w, index, mut host)?
+        if !s.options.all_events { stage = .Settling { since: now() } }
+    }
+    let hits: Vec<Hit> = []
+    loop {
+        let limit: Option<i64> = match stage { .Idle => .None, .Gathering { .. } => .Some(QUIET), .Settling { .. } => .Some(SETTLE) }
+        let _ = try host.sync_output()
+        if host.sigpipe_hit() { return omb_builtins_host.SIGPIPE_STATUS }
+        hits.clear()
+        s.terminal.listen(true)
+        let wake = s.wait_for_news(limit, mut w, index, mut hits, host)
+        s.terminal.listen(false)
+        let run_now = false
+        match wake {
+            .Changes => {},
+            .Cancelled => return omb_builtins_host.INTERRUPTED_STATUS,
+            .Failed { e } => return failed(host, omb_builtins_host.strip_errno(e)),
+            .Key { key } => {
+                if key == 'q' { return 0 }
+                if key != ' ' { continue }
+                run_now = true
+            },
+            .ChildEnded => {
+                let .Some(child) = std.mem.replace(mut s.child, .None) else { continue }
+                let status = s.ended(host, child.outcome(mut host, s.signal, { ns => sleep(ns) }))
+                if !s.options.oneshot { continue }
+                if !s.options.restart { s.report(status, host) }
+                return status.code()
+            },
+            .FilterEnded => {
+                warn(host, "status process terminated")
+                return 0
+            },
+        }
+        match stage {
+            .Settling { since } => {
+                s.recover(host, hits)?
+                if !run_now && !hits.is_empty() && now() - since < BURST_LIMIT { continue }
+                stage = .Idle
+                if !run_now { continue }
+            },
+            other => {
+                if s.absorb(host, hits)? && !run_now {
+                    let since = if other is .Gathering { since: at } { at } else { now() }
+                    if now() - since < BURST_LIMIT {
+                        stage = .Gathering { since }
+                        continue
+                    }
+                }
+                stage = .Idle
+            },
+        }
+        if run_now || s.is_pending {
+            s.is_pending = false
+            s.run_utility(mut w, index, mut host)?
+            s.leading_is_set = false
+            if !s.options.all_events { stage = .Settling { since: now() } }
+        }
+        if s.is_altered {
+            warn(host, "directory altered")
+            return 2
+        }
+    }
+}
+
+/// Sleeps until there are changes, for `limit` at most if there is one, or until something else calls.
+priv fn Session.wait_for_news(mut s: Session, limit: Option<i64>, mut w: omb_xfs.watch.Watcher, index: Index, mut hits: Vec<Hit>, host: omb_builtins_host.Host) -> Wake needs { EntrNeeds } {
+    let end: Option<i64> = if limit is .Some(ns) { .Some(now() + ns) } else { .None }
+    loop {
+        if host.is_cancelled() { return .Cancelled }
+        if s.child is .Some(child) && child.has_ended() { return .ChildEnded }
+        if s.filter is .Some(filter) && filter.awk.has_ended() { return .FilterEnded }
+        if s.terminal.key() is .Some(key) { return .Key { key } }
+        if !s.held.is_empty() {
+            std.mem.swap(mut hits, mut s.held)
+            return .Changes
+        }
+        if s.failure is .Some(e) { return .Failed { e: e.clone() } }
+        let slice = SLICE
+        if s.child.is_some() {
+            slice = s.nap
+            s.nap = std.num.min(s.nap * 2, CHILD_SLICE)
+        }
+        if end is .Some(at) { slice = std.num.min(slice, at - now()) }
+        if slice <= 0 { return .Changes }
+        match (try next_changes(mut w, index, slice, mut hits)) {
+            .Ok(true) => {
+                if hits.is_empty() { continue }
+                // Changes come at once, and an end is only seen between two sleeps. The end was first.
+                if s.child is .Some(child) && child.has_ended() {
+                    std.mem.swap(mut hits, mut s.held)
+                    return .ChildEnded
+                }
+                return .Changes
+            },
+            .Ok(false) => return .Cancelled,
+            .Err(e) => return .Failed { e: e.clone() },
+        }
+    }
+}
+
+/// Appends the changes of the next `ns` to `hits`, until there are some. False when the watch was stopped.
+priv fn next_changes(mut w: omb_xfs.watch.Watcher, index: Index, ns: i64, mut hits: Vec<Hit>) -> bool needs { EntrNeeds } fails { omb_vfs.VfsError } {
+    match w.wait(.Some(std.time.Duration { ns }), { path, flags => index.wants(path, notes_of(flags)) }, { _dir => true })? {
+        .Batch => {
+            let batch = w.batch()
+            for i in 0..batch.len() {
+                let e = batch.get(i)
+                index.hits(e.path, notes_of(e.flags), mut hits)
+            }
+            true
+        },
+        .Timeout => true,
+        .Stopped => false,
+    }
+}
+
+/// Sleeps for `ns` at most beside a utility that is waited for, and keeps the changes of that time. Left where they are, more of
+/// them than the kernel keeps would count as lost.
+priv fn Session.rest(mut s: Session, mut w: omb_xfs.watch.Watcher, index: Index, ns: i64) needs { EntrNeeds } {
+    if s.failure.is_some() { return sleep(ns) }
+    match (try next_changes(mut w, index, ns, mut s.held)) {
+        .Ok(true) => if s.held.len() > MOST_HELD { s.held = [Hit { entry: 0, notes: LOST }] },
+        .Ok(false) => sleep(ns),
+        .Err(e) => s.failure = .Some(e.clone()),
+    }
+}
+
+/// Takes in the changes `hits`: whether any of them calls for a run, now or once the burst ends.
+fn Session.absorb(mut s: Session, host: omb_builtins_host.Host, hits: Vec<Hit>) -> bool needs { EntrNeeds } fails { EntrStop } {
+    let changed = false
+    s.counted.clear()
+    for at in 0..hits.len() {
+        let hit = hits[at]
+        if hit.notes & LOST != 0 {
+            // Anything may have changed: run, and count every directory.
+            s.is_pending = true
+            changed = true
+            for entry in 0..s.entries.len() { let _ = s.count(host, entry)? }
+            continue
+        }
+        if s.entries[hit.entry].kind is .Directory { .. } {
+            if s.count(host, hit.entry)? { changed = true }
+            continue
+        }
+        let is_replaced = hit.notes & (GONE | CAME) != 0
+        let triggers = is_replaced || hit.notes & WRITTEN != 0
+        // A change of attributes alone counts when it shows: other permissions, another file, a new time.
+        if is_replaced { s.reappear(host, hit.entry)? } else if s.look(host, hit.entry) { triggers = true }
+        if s.traces {
+            let mode: u32 = if s.entries[hit.entry].kind is .File { seen } { seen.mode } else { 0 }
+            host.stderr.print("$at/${hits.len()}: fflags: 0x${std.text.fmt_hex_u64(hit.notes.to_u64(), 1)} r ${octal(mode)} ${shown(s.entries[hit.entry].path)}\n")
+        }
+        if !triggers { continue }
+        changed = true
+        s.is_pending = true
+        if !s.leading_is_set {
+            s.leading = hit.entry
+            s.leading_is_set = true
+        }
+    }
+    changed
+}
+
+priv fn octal(n: u32) -> str {
+    let digits: Vec<u8> = []
+    let left = n
+    loop {
+        digits.push('0' + (left & 7).to_u8())
+        left = left >> 3
+        if left == 0 { break }
+    }
+    digits.reverse()
+    shown(digits)
+}
+
+/// Takes in changes made while the utility ran: they call for no run, but a file that went away is still waited for.
+priv fn Session.recover(mut s: Session, host: omb_builtins_host.Host, hits: Vec<Hit>) needs { EntrNeeds } fails { EntrStop } {
+    for hit in hits {
+        if hit.notes & LOST != 0 || s.entries[hit.entry].kind is .Directory { .. } { continue }
+        if hit.notes & (GONE | CAME) != 0 { s.reappear(host, hit.entry)? } else { let _ = s.look(host, hit.entry) }
+    }
+}
+
+/// Looks at a file again: whether its permissions, identity or time of change differ from what was last seen.
+priv fn Session.look(mut s: Session, host: omb_builtins_host.Host, entry: u64) -> bool needs { EntrNeeds } {
+    let .Ok(meta) = try look_at(host, s.entries[entry].path, s.follows) else { return false }
+    let seen = Seen.of(meta)
+    let .File { seen: before } = s.entries[entry].kind else { return false }
+    if before == seen { return false }
+    s.entries[entry].kind = .File { seen }
+    true
+}
+
+/// Waits for a file that was removed, renamed or replaced to be there again: an editor that saves it puts it back within
+/// moments. Ends `entr` when it stays away.
+priv fn Session.reappear(mut s: Session, host: omb_builtins_host.Host, entry: u64) needs { EntrNeeds } fails { EntrStop } {
+    let tries: u64 = 0
+    loop {
+        match (try look_at(host, s.entries[entry].path, s.follows)) {
+            .Ok(meta) => {
+                s.entries[entry].kind = .File { seen: Seen.of(meta) }
+                return
+            },
+            .Err(e) => if tries == REAPPEAR_TRIES { fail EntrStop { status: failed(host, "cannot open '${shown(s.entries[entry].name)}': ${omb_builtins_host.strip_errno(e)}") } },
+        }
+        tries += 1
+        pause(host)?
+    }
+}
+
+priv fn pause(host: omb_builtins_host.Host) needs { std.sys.Clock } fails { EntrStop } {
+    sleep(RETRY)
+    if host.is_cancelled() { fail EntrStop { status: omb_builtins_host.INTERRUPTED_STATUS } }
+}
+
+/// Counts the entries of a directory, once after each wait: whether their number is still another after a save had time to
+/// end. An altered directory calls for a run, except with `-r`.
+priv fn Session.count(mut s: Session, host: omb_builtins_host.Host, entry: u64) -> bool needs { EntrNeeds } fails { EntrStop } {
+    let .Directory { entries } = s.entries[entry].kind else { return false }
+    if s.is_altered || s.counted.contains(entry) { return false }
+    s.counted.push(entry)
+    for tries in 0..DIRECTORY_TRIES {
+        if tries > 0 { pause(host)? }
+        match (try count_entries(host, s.entries[entry].path, s.options.directories == 2)) {
+            .Ok(n) => if n == entries { return false },
+            .Err(_) => fail EntrStop { status: failed(host, "unable to open directory: '${shown(s.entries[entry].name)}'") },
+        }
+    }
+    s.is_altered = true
+    if !s.options.restart { s.is_pending = true }
+    true
+}
+
+/// The command line of this run: the first `/_` is the file that changed first; with `-s` that file is the shell's `$$0`.
+priv fn Session.command(s: Session) -> omb_builtins_host.ShellCommand {
+    let leading: Vec<u8> = s.entries[s.leading].path.clone()
+    let argv: Vec<Vec<u8>> = []
+    if s.options.shell { argv = [s.shell.clone(), std.bytes.of_str("-c"), s.utility[0].clone(), leading] } else {
+        let is_replaced = false
+        for word in s.utility {
+            if !is_replaced && std.bytes.eq(word, "/_") {
+                is_replaced = true
+                argv.push(leading.clone())
+            } else { argv.push(word.clone()) }
+        }
+    }
+    let command = omb_builtins_host.ShellCommand.args(move argv)
+    // By its name, as on a command line: whoever judges commands looks into a shell, but not behind a path that the user wrote.
+    if s.options.shell && base_name(s.shell) is "bash" | "sh" | "zsh" { command.argv0 = .Some(std.bytes.of_str(base_name(s.shell))) }
+    command.takes_signals = true
+    if s.default_pager { command.env.push(.Set { name: std.bytes.of_str("PAGER"), value: std.bytes.of_str("/bin/cat") }) }
+    command
+}
+
+/// Runs the utility: to its end, or with `-r` and `-z` only starts it, after one that `-r` kept running has ended.
+priv fn Session.run_utility(mut s: Session, mut w: omb_xfs.watch.Watcher, index: Index, mut host: omb_builtins_host.Host) needs { EntrNeeds } fails { EntrStop } {
+    if std.mem.replace(mut s.child, .None) is .Some(child) {
+        if s.options.restart { child.end(mut host, s.signal, { ns => s.rest(mut w, index, ns) }) } else { s.superseded.push(child) }
+    }
+    if s.options.restart { sleep(MS) }
+    if s.options.clear > 0 { say(host, if s.options.clear == 1 { "\x1b[2J\x1b[H" } else { "\x1b[2J\x1b[3J\x1b[H" }) }
+    let command = s.command()
+    // One that goes on running reads nothing; any other may ask its questions on the terminal.
+    if !s.options.restart && s.terminal.stdin() is .Some(fd) {
+        if std.mem.replace(mut command.stdin, .Some(move fd)) is .Some(old) { old.release() }
+    }
+    let child = match (try Child.start(mut host, move command)) {
+        .Ok(c) => c,
+        .Err(e) => fail EntrStop { status: if host.is_cancelled() { omb_builtins_host.INTERRUPTED_STATUS } else { failed(host, omb_builtins_host.strip_errno(e)) } },
+    }
+    if s.options.restart || s.options.oneshot {
+        s.child = .Some(child)
+        s.nap = MS
+    } else {
+        let status = s.ended(host, child.outcome(mut host, SIGTERM, { ns => s.rest(mut w, index, ns) }))
+        s.report(status, host)
+    }
+}
+
+/// How a run ended. One that could not start says so, and counts as a failed run.
+priv fn Session.ended(s: Session, host: omb_builtins_host.Host, how: Result<omb_builtins_host.CommandStatus, omb_vfs.VfsError>) -> omb_builtins_host.CommandStatus needs { EntrNeeds } {
+    match how {
+        .Ok(status) => status,
+        .Err(e) => {
+            let reason: str = match e.kind {
+                .NotFound => "No such file or directory",
+                .PermissionDenied => "Permission denied",
+                _ => omb_builtins_host.strip_errno(e),
+            }
+            warn(host, "exec ${shown(if s.options.shell { s.shell } else { s.utility[0] })}: $reason")
+            .Exited { code: 1 }
+        },
+    }
+}
+
+priv fn Session.report(s: Session, status: omb_builtins_host.CommandStatus, host: omb_builtins_host.Host) needs { EntrNeeds } { if s.filter is .Some(f) { f.report(status, host) } }
+
+/// Ends what still runs, and gives the terminal back.
+fn Session.finish(move s: Session, mut host: omb_builtins_host.Host) needs { EntrNeeds } {
+    let Session { child, superseded, filter, terminal, signal, .. } = move s
+    if child is .Some(c) { c.end(mut host, signal, { ns => sleep(ns) }) }
+    for c in superseded { c.end(mut host, signal, { ns => sleep(ns) }) }
+    if move filter is .Some(f) { f.close(mut host) }
+    terminal.release()
+}

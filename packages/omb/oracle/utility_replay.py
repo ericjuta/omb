@@ -29,7 +29,8 @@ NO_SYSTEM_STDOUT = {
     'combine': 'beta\n', 'errno': 'ENOENT 2 No such file or directory\n', 'isutf8': '',
     'md5': 'MD5 (a) = 852e77b490fb4e8653fbc11f4c6f89c2\n', 'sd': 'new beta\n',
     'sponge': '', 'ts': '00:00 alpha\n00:00 beta\n', 'fd': 'tree/alpha.txt\n', 'ifne': 'content\n',
-    'rg': '2:beta\n',
+    'rg': '2:beta\n', 'ast-grep': 'n.js:1:let beta = 1\n', 'direnv': 'export A=1;\n', 'entr': 'alpha\nbeta\n', 'fswatch': 'fswatch 1.22.0\n',
+    'open': '', 'watchexec': 'watchexec 2.3.2\n', 'xdg-open': '',
 }
 
 
@@ -47,6 +48,8 @@ def compare(name, base, actual, kind, fell_back=False):
         expected.update(status=0, stdout=NO_SYSTEM_STDOUT[name], stderr='')
         if name == 'sponge':
             expected['files']['a']['text'] += 'new\n'
+        if name.endswith('open'):
+            expected['files']['made'] = dict(mode=0o100644, text='')
     keys = [key for key in expected if actual[key] != expected[key]]
     if kind != 'builtin' or fell_back:
         return 'not-dispatched', keys

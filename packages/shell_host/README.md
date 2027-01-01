@@ -30,9 +30,10 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 
 ## The shell of a whole process
 
-`run_shell_process(args, env, judged, judge)` runs one command on the process's own input, output and error and ends the process with its status. Its programs stay in the process's session and group, so on a pseudo-terminal that the process leads they own the terminal: `read -s`, editors, `^C` and `set -m` with `^Z` and `fg` work.
+`run_shell_process(args, env, judged, own_program, judge)` runs one command on the process's own input, output and error and ends the process with its status. Its programs stay in the process's session and group, so on a pseudo-terminal that the process leads they own the terminal: `read -s`, editors, `^C` and `set -m` with `^Z` and `fg` work.
 
-- `args` are the words after `omb_utils.SHELL_PROCESS_SELECTOR`, and `env` the variables of the process.
+- `args` are the words after `omb_utils.SHELL_PROCESS_SELECTOR`, and `env` the variables of the process. `--stand-in` in front of them is for a shell that needs a program of one utility (`HostFacts.stand_in`).
+- Signals that the process was started to ignore stay ignored, in its programs too.
 - `judge` decides about the commands that `judged` names, as with `ShellSetup.judged`. omb gives it those of `bash.gitGuard`: `omb_ca_exec.run_worker_shell`.
 - Call it from `main` before any task starts, and outside of `omb_utils.postmortem.run_process`, which takes the same signals.
 - `python3 oracle/shell_process.py PROGRAM SELECTOR` checks a built program. Run a built omb in `scripts/offline`.
@@ -50,7 +51,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 
 ## Files
 
-`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup`, `setsid` and `nice`, `reroute` what other programs and shells are started with so that they ask about judged commands, `reach` which scripts can start one, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
+`hall` is what programs call, `room` one shell between its task and the others, `host` the services of `omb_shell_base` that a shell gets, `process` the shell of a whole process, `tools` the command lines of `nohup`, `setsid` and `nice`, `timed` and `timed_plan` `timeout` and `time`, `reroute` what other programs and shells are started with so that they ask about judged commands, `reach` which scripts can start one, `frames` what a hall and a shell in a process of its own say to each other, `far` the hall's side of it and `worker` the process's.
 
 ## Tests
 
