@@ -14,6 +14,7 @@ Upstream is oh-my-pi 19.9.1. `config.jsonl` and `http_wire.jsonl` were recorded 
 | `mcp/config.ts`, `config-writer.ts`, `settings.ts` | `config`, `config_writer` | ported; `omb_ca_discovery` reads the files |
 | `mcp/oauth-*.ts` | the same names, `login_config` | ported |
 | `mcp/host/peers.ts`, `endpoint.ts`, `local.ts`, `stdio-upstream.ts`, `http-upstream.ts`, `sse-upstream.ts`, `header-policy.ts`, stores | `peer`, `probe`, `unit`, `host_core`, `hub`, `stdio_wire`, `http_wire`, `sse_wire`, `header_policy`, `store` | ported |
+| `mcp/eval-namespaces.ts`, `eval-namespace.py`, `eval-namespace.js`, `prompts/tools/mcp-namespace*.md` | `eval_namespaces`, `eval_values`; the preludes and the bridge are in `omb_ca_eval` | ported, see "Servers as globals in `eval`" |
 | `mcp/request-id.ts`, `types.ts` | `omb_ca_contract_api` | there |
 
 ## Settings that forbid something
@@ -33,17 +34,34 @@ With `OMP_UNTRUSTED_PROJECT=1` the project has no servers, and the user's own st
 
 All of this is outside this package, which has what the parts need.
 
-1. **Tools of servers as commands in `bash`**, and `mcp://` addresses as files there. omp's prompt names the tools only as such commands, so its requests are smaller, and the model can pipe results. Needs commands in omb's embedded shell. A new tool then no longer costs the provider's cache once.
+1. **Tools of servers as commands in `bash`**, and `mcp://` addresses as files there. omp's prompt names the tools only as such commands, so its requests are smaller, and the model can pipe results. Needs commands in omb's embedded shell. A new tool then no longer costs the provider's cache once. The text of the setting `mcp.namespaceThreshold` is omp's and speaks of a command `mcp-<server>`, which omb does not have either.
 2. **Prompts of servers as slash commands** (`/server:prompt`). omb only lists them with `/mcp prompts`.
 3. **`/mcp add` without arguments**: omp's wizard. omb says how to write the command. Also Escape during `/mcp test`, and colors in the lists.
 4. **`mcp.renderMarkdownResults`**: nothing reads this setting yet.
 5. **A server that goes away or comes back** while omb runs is not told on the screen.
 6. **`/mcp reauth <name>` in print mode**, the only `/mcp` that omp carries out there.
 7. **`o2ctl mcp`**, by which the agent mounts, removes and restarts servers during a session. The manager has `mount`, `unmount` and `restart`.
-8. **Servers as namespaces in `eval`** (`mcp/eval-namespaces.ts`, `mcp.evalNamespaces`, `mcp.namespaceThreshold`). Needs the tool `eval`. `namespaces.blood` has the grouping.
-9. **Shared servers in `omb ps`**, and sharing of servers with an address; see "Shared servers".
-10. **`mcp.acpServers`, `omp token` and the dashboard**: the modes and commands they belong to are not there.
-11. **Extensions** that hear every notification of a server.
+8. **Shared servers in `omb ps`**, and sharing of servers with an address; see "Shared servers".
+9. **`mcp.acpServers`, `omp token` and the dashboard**: the modes and commands they belong to are not there.
+10. **Extensions** that hear every notification of a server.
+
+## Servers as globals in `eval`
+
+With `mcp.evalNamespaces` (off by default) the tools of servers are not in the model's list. Cells of `eval` have a global for each server instead: `mcp__github_create_issue` is `github.create_issue(..)`, and its document is `help://eval/github`. Without `eval`, or with an extension's `eval` in its place, nothing leaves the list.
+
+A server with more tools than `mcp.namespaceThreshold` (12 by default, 0 for never) has such a global whatever that setting says, with its methods in groups by the start of their names.
+
+What differs from omp:
+
+- **The tools of a server above the threshold also stay in the model's list.** omp takes them out because the model still has them as the command `mcp-<server>` in `bash`, which omb does not have. So by default a large server costs a line more in the prompt and nothing goes away. Without the tool `read` the line is not there either: omp puts the whole documents into the description of `eval` then, and omb does so only when the tools are not in the list.
+- **A call is one of the tool itself.** The question, the rules, the hooks of extensions, and secrets are those of `tool.<name>()`. When an extension changes the result, the cell gets the changed text and not the data that the server sent.
+- **A tool that the session does not have any more cannot be called**, also when a kernel still has the global. That is how it ends when a server goes away or is turned off.
+- **The hints beside the names** ("when to use it") are in the same file as omp's and have the same keys, so a hint that omp has paid for is there. They are asked for after a prompt of a session with a screen, one after the other, and only from the model that the user's own settings name for `smol` or `tiny`: never because of a project's settings, for an agent or with `-p`, and no other model follows when that one fails. They count for the limit on cost and stand in the session's file (`mcp-namespace-hint`). omp also asks in the other modes, and shows a line `Optimizing MCP` meanwhile, which omb does not. An answer with a known secret in it is not stored.
+- **A line without a hint says what the global is**: ``- `ledger`: MCP server, 14 functions → help://eval/ledger``, also in the notice of a change. omp has the bare name there until the hint is written.
+- **`mcp://` and the error for an address that no server has** also name the connected servers whose tools this agent has, and how these are called: as functions of a global, or as tools. omp only lists resources there. Its model finds a server with `o2ctl mcp list`, which omb does not have, and a real model that read `mcp://` in omb took the server for missing. Without such a server, and for a user who runs `read` himself, the texts are omp's.
+- **A change during a session** is told in a notice, as in omp, while the provider has the conversation in its cache; the description of `eval` follows when that has gone cold.
+- The names `archive`, `browser`, `commit`, `computer`, `dsm`, `media` and `ratchet` are kept free for omp's own globals, also where omb lacks them. `torbox` is not, as in omp.
+- No global of omp 19.9.1 that comes from a server can be mentioned with `@` in a message, and none can here.
 
 ## What the tests compare
 
@@ -82,6 +100,8 @@ All of this is outside this package, which has what the parts need.
 | `mcp-loader-extension-roots` | 0 of 1 | `omb_ca_discovery` |
 | `mcp-command-connection-test`, `mcp-command-reauth-acp`, `mcp-command-reload-status`, `mcp-command-toggle`, `o2ctl-mcp`, `mcp-render-status`, `mcp/stuck-mcp-connecting-indicators` | 0 of 36 | commands and the screen |
 | `mcp-print-readiness`, `sdk-mcp-defer`, `sdk-mcp-deferred-first-turn`, `sdk-mcp-instructions`, `task-executor-mcp-timeout`, `auth-broker-serve-shutdown` | 0 of 34 | print mode, session, prompt, subagents and broker; they call `wait_for_startup`, `instructions` and `connection` |
+
+`mcp-eval-namespaces` (12): 11 here or in `omb_ca_eval`, with real kernels for the calls. Dropped: the line `Optimizing MCP: fetch`.
 
 Cases of files that are not in this slice's list are ported too: `mcp-tool-args`, `mcp/tool-progress`, `mcp-incremental-connect`, `mcp-exa-filter`, `mcp-json-rpc`, `mcp/elicitation`.
 

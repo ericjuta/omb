@@ -16,6 +16,8 @@ The tool `eval`: cells of Python or JavaScript in a process that keeps its state
 | `changes.blood` | what cells wrote into files: leaves out what is private or ignored, and tells the session |
 | `commit_prompts.blood` | what the model reads about `commit`; the drafts are in `omb_ca_commit` |
 | (in `omb_ca_browser`) | `browser`: `bridge_calls` hands its calls over, `cell` takes the pictures |
+| `server_globals.blood` | the globals for MCP servers, and the calls of their methods |
+| `hints.blood` | `HintDoor`: has a small model write when to use such a global |
 | `judging.blood` | `judge()` and `judge_batch()`: questions and answers in the words of a cell, pictures |
 | `kernel_hub.blood` | `KernelHub` and `PythonKernels`: the task that has the kernels of a session, one of each language |
 | `js_kernel.blood` | the kernel of JavaScript: `host.js eval` of `omb_ca_exthost`, as its `PROTOCOL.md` says; the text of its errors |
@@ -72,7 +74,7 @@ hub.release()
 - Nothing of a project runs before the first cell. `boot.py` starts with `-I`, in a directory of omb's own, and imports there what the runner would import later.
 - What is judged is what runs, also when a cell is only `%load`: the gate calls `judged_arguments` before it asks, and `run_eval_tool` reads no file. A `%load` further down in a cell or in a loaded file is read by the runner while the cell runs, as `%run` and `open` are.
 - A `judge_batch()` is a job of `omb_ca_exec.JobManager` under its own id, so its end arrives by itself and `proc://` and `wait` know it. The task that has settled an item tells the board, never under the lock of the book. With too many jobs a batch runs without one.
-- No request to a model goes past `CellRequests`. It asks the limit on cost before each, holds the process to 8 at once (4 for a session with a limit), counts them for the line at the end of the cell, and ends them with the session. A session may always have one on its way, so that none waits for another.
+- No request to a model goes past `CellRequests`. It asks the limit on cost before each, holds the process to 8 at once (4 for a session with a limit), counts them for the line at the end of the cell, and ends them with the session. A session may always have one on its way, so that none waits for another. The hints about MCP servers go through the same hub with the same limits, after the requests of cells.
 - A request outlives its cell. The user's stop ends what the cell has started; the end of the cell's time does not.
 - An answer has the number of its call, and a number is used once.
 - A call holds up the agent for at most a minute. Then its cell is a job like a command of `bash`: `proc://` shows it, and its result arrives by itself. When the process has no three tasks left for it, the call waits for its cell.

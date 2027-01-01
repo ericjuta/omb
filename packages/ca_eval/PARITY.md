@@ -12,6 +12,8 @@ Compared with omp 19.9.1. The fixtures were recorded from 19.8.11 with Bun 1.5.0
 | `eval/js/*`: worker, evaluator, prelude, rewriting of imports | upstream's own code, in the program `host.js` of `omb_ca_exthost` | `cells_tests`, `js_tests` |
 | `eval/js/executor.ts`, `context-manager.ts`, `error-text.ts` | `js_kernel`, `kernel_hub` | `cells_tests`, `js_tests` |
 | `tools/eval.ts`: managed jobs | `cell_jobs` | `cell_jobs_tests` |
+| `eval/prelude-sync.ts`, `mcp/eval-namespace.py`, `eval-namespace.js`, the call `__mcp__` | `server_globals`, `kernel_hub`, `js_kernel`; the preludes are the same text, in `sources.blood`. Which servers have a global is in `omb_ca_mcp` | `server_globals_tests` |
+| `createSkillDescriptionCompressor` of `extensibility/skill-descriptions.ts`, for servers | `hints`, `requests` | `hints_tests` |
 | `eval/completion-bridge.ts` | `completion`, `requests` | `completion_tests` |
 | `eval/agent-bridge.ts`, `handle-bridge.ts` | `handles` | `handles_tests`, `completion_tests` |
 | `eval/workpool-bridge.ts` | `pools`; the pools are in `omb_ca_task` | `pools_tests` |

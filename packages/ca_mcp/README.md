@@ -17,6 +17,7 @@ session's tasks ── McpManager ── McpConnection ── McpLink ══ Mcp
 - **Peer** (`peer.blood`, `probe.blood`): the two forms of the protocol, 2026-07-28 and the older one with a handshake.
 - **Store** (`store.blood`): remembers how a server speaks and what it listed, in the same file as omp.
 - **Calls** (`tool_bridge.blood`, `tool_names.blood`, `tool_views.blood`): a tool of a server as a tool of the agent.
+- **Globals of `eval`** (`eval_namespaces.blood`, `eval_values.blood`): a server as `github.create_issue(..)`, its document, and what a call gives a cell. `omb_ca_eval` has the code in the kernels.
 - **Configuration** (`config.blood`, `config_writer.blood`, `transforms.blood`), **logins** (`credentials.blood`, `oauth_*.blood`), **questions to the user** (`elicitation.blood`).
 
 ## Wiring

@@ -388,6 +388,7 @@ As in omp, and easy to miss:
 - `--tools` does not know the names of servers' tools, not even of those that are there.
 - An agent has the tools of all servers that the session has, also when its definition has a list of tools. `mcp:` in the definition chooses servers, and the setting `task.agentMcp` replaces that choice. In a list, `*` is a name like others. A chosen name that no server has is a warning in the log.
 - An agent reads the instructions of its own servers only.
+- A server with more than 12 tools is also a global in `eval`, and with `mcp.evalNamespaces` every server is that and nothing else: see "Servers as globals in `eval`" in the `PARITY.md` of `omb_ca_mcp`.
 
 `oracle/project_servers.py` of `packages/omb` compares all this with what omp did.
 

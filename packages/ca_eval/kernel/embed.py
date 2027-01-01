@@ -30,8 +30,8 @@ def arguments():
 
 out = [
     "/// The Python code of the kernel, written by `kernel/embed.py`. `RUNNER_PY` and `PRELUDE_PY` are upstream's `runner.py` and",
-    "/// `prelude.py`, `COMMIT_PY`, `COMMIT_JS`, `BROWSER_PY` and `BROWSER_JS` the preludes of the namespaces `commit` and `browser`, all of them",
-    "/// unchanged from omp 19.9.1.",
+    "/// `prelude.py`, `COMMIT_PY`, `COMMIT_JS`, `BROWSER_PY` and `BROWSER_JS` the preludes of the namespaces `commit` and `browser`, `SERVER_PY` and",
+    "/// `SERVER_JS` the function that makes one for an MCP server, all of them unchanged from omp 19.9.1.",
     "namespace omb_ca_eval",
 ]
 for name, file, about in [
@@ -44,6 +44,8 @@ for name, file, about in [
     ("COMMIT_JS", upstream / "../../commit/selective/prelude.js", "`src/commit/selective/prelude.js`"),
     ("BROWSER_PY", upstream / "../../tools/browser/prelude.py", "`src/tools/browser/prelude.py`"),
     ("BROWSER_JS", upstream / "../../tools/browser/prelude.js", "`src/tools/browser/prelude.js` with `src/tools/prelude-arguments.ts` in it"),
+    ("SERVER_PY", upstream / "../../mcp/eval-namespace.py", "`src/mcp/eval-namespace.py`"),
+    ("SERVER_JS", upstream / "../../mcp/eval-namespace.js", "`src/mcp/eval-namespace.js`"),
 ]:
     text = file.read_text(encoding="utf-8").replace("/* PRELUDE_ARGUMENTS */", arguments() if name == "BROWSER_JS" else "")
     about += f", SHA-256 {hashlib.sha256(text.encode()).hexdigest()}"

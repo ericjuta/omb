@@ -49,7 +49,7 @@ The oracle needs a copy of omp with its packages installed. Start it with `scrip
 ## Missing
 
 - The parts of `inventory` that belong to the screen or to a running session, and the guard that keeps extension modules from ending the program (`extensibility/utils.ts`), which the host needs in JavaScript.
-- The choice of the small model for routing hints (`createSkillDescriptionCompressor`): the session gives a `HintModel`.
+- The small model for routing hints (`createSkillDescriptionCompressor`) is chosen in `omb_ca_eval`, `hints`, and asked about the namespaces of MCP servers only, not about skills.
 - The bundled `/init` belongs to the package for agents; `load_file_commands` takes it as an argument.
 - `skill://` addresses belong to the package for internal addresses.
 - `cleanOrphanedCache`, which nothing in omp calls.

@@ -57,16 +57,18 @@ priv fn HeldRequest.close(move h: HeldRequest) {
     let HeldRequest { id: _, cell: _, work: _, state: _, tries: _, stop, settled_at: _ } = move h
     stop.close()
 }
-linear struct BookPages { held: Vec<HeldRequest>, batches: Vec<HeldBatch>, workers: u64 = 0, sent: u64 = 0, cost: f64 = 0.0, has_ended: bool = false }
+/// `hints`: what nobody waits for. It is asked when no cell has a request.
+linear struct BookPages { held: Vec<HeldRequest>, batches: Vec<HeldBatch>, hints: Vec<HintWork> = [], hint_stop: std.tasks.CancelSource, workers: u64 = 0, sent: u64 = 0, cost: f64 = 0.0, has_ended: bool = false }
 priv fn close_pages(move p: BookPages) {
-    let BookPages { held, batches, workers: _, sent: _, cost: _, has_ended: _ } = move p
+    let BookPages { held, batches, hints: _, hint_stop, workers: _, sent: _, cost: _, has_ended: _ } = move p
     held.drain_with { move h => HeldRequest.close(move h) }
     batches.drain_with { move b => HeldBatch.close(move b) }
+    hint_stop.close()
 }
 
 /// What the cells of a session have asked for.
 pub struct RequestBook { priv pages: std.sync.Shared<std.sync.Mutex<BookPages>> }
-fn RequestBook.new() -> RequestBook { RequestBook { pages: std.sync.Shared.new_mutex(BookPages { held: Vec.new_linear<HeldRequest>(), batches: Vec.new_linear<HeldBatch>() }) } }
+fn RequestBook.new() -> RequestBook { RequestBook { pages: std.sync.Shared.new_mutex(BookPages { held: Vec.new_linear<HeldRequest>(), batches: Vec.new_linear<HeldBatch>(), hint_stop: std.tasks.CancelSource.new() }) } }
 fn RequestBook.share(b: RequestBook) -> RequestBook { RequestBook { pages: b.pages.share() } }
 fn RequestBook.release(move b: RequestBook) {
     let RequestBook { pages } = move b
@@ -74,7 +76,7 @@ fn RequestBook.release(move b: RequestBook) {
 }
 
 /// What a request is about.
-enum RequestWork { Completion(CompletionPlan), Judgment(JudgePlan) }
+enum RequestWork { Completion(CompletionPlan), Judgment(JudgePlan), Hints(HintWork) }
 
 /// Many states with the same questions. Items are asked in their order and settle in any.
 linear struct HeldBatch {
@@ -190,6 +192,7 @@ priv fn HeldBatch.cancel(mut b: HeldBatch) -> bool {
 }
 
 /// A request for the task that sends it: one by itself, or an item of a batch.
+/// `id` is empty for hints.
 struct NextRequest { id: str, item: Option<NextItem>, work: RequestWork, stop: std.tasks.CancelSource }
 struct NextItem { key: std.json.Value, retries: u64, trouble: Option<str> }
 
@@ -230,6 +233,7 @@ priv fn BookPages.take_next(mut p: BookPages) -> Option<NextRequest> needs { Req
         return .Some(NextRequest { id: p.held[i].id.clone(), item: .None, work: p.held[i].work.clone(), stop: p.held[i].stop.share() })
     }
     for i in 0..p.batches.len() { if move p.batches[i].take_item() is .Some(n) { return .Some(move n) } }
+    if p.hints.try_pop() is .Some(w) { return .Some(NextRequest { id: "", item: .None, work: .Hints(w.clone()), stop: p.hint_stop.share() }) }
     p.workers -= 1
     RequestPlaces.give_back(p.workers == 0)
     .None
@@ -356,11 +360,11 @@ fn RequestBook.note_spent(b: RequestBook, requests: u64, cost: f64) { std.sync.S
 // ---- the hub --------------------------------------------------------------------------------------
 
 /// What a door wants of the hub: the models for a `completion()`, or a task more for the requests in the book.
-struct HubCall { ask: Option<PlanAsk> }
+struct HubCall { ask: Option<PlanAsk>, hints: Option<HintWork> = .None }
 struct PlanAsk { env: omb_ca_contract_api.ToolEnv, args: std.json.Value, reply: std.sync.Sink<Result<CompletionPlan, omb_agent.ToolError>> }
 /// Whoever asked learns that there is no answer.
 priv fn drop_call(move c: HubCall) {
-    let HubCall { ask } = move c
+    let HubCall { ask, hints: _ } = move c
     if move ask is .Some(a) {
         let PlanAsk { env: _, args: _, reply } = move a
         reply.release()
@@ -383,6 +387,8 @@ pub fn RequestHub.open() -> RequestHub {
     let open = starts.sink()
     RequestHub { book: RequestBook.new(), open, starts }
 }
+/// A way to have hints asked for, which needs nothing else.
+pub fn RequestHub.hint_door(h: RequestHub) -> HintDoor { HintDoor { starts: h.starts.sink() } }
 pub fn RequestHub.door(h: RequestHub) -> RequestDoor { RequestDoor { book: h.book.share(), starts: h.starts.sink() } }
 /// Stops every request. [[serve_cell_requests]] returns when all have let go.
 pub fn RequestHub.end(h: RequestHub) needs { std.sys.Clock } {
@@ -391,6 +397,8 @@ pub fn RequestHub.end(h: RequestHub) needs { std.sys.Clock } {
         p.has_ended = true
         let _ = p.stop(.All, "The session has ended", now)
         let _ = p.stop_batches(.All)
+        p.hints = []
+        p.hint_stop.cancel()
     }
     h.starts.close()
 }
@@ -407,15 +415,25 @@ fn release_request_door(move d: RequestDoor) {
 }
 
 /// Chooses models for whoever asks until a task more is wanted. `false`: the session has ended.
-priv fn RequestHub.wants_task(h: RequestHub) -> bool needs { ChoiceNeeds } {
+priv fn RequestHub.wants_task(h: RequestHub) -> bool needs { ChoiceNeeds, RequestPlaces, omb_ca_secrets.CostGate } {
     loop {
         let .Some(call) = omb_utils.wait_recv(h.starts) else { return false }
-        let HubCall { ask } = move call
-        if move ask is .Some(a) { answer_ask(move a) } else { return true }
+        let HubCall { ask, hints } = move call
+        if move ask is .Some(a) { answer_ask(move a); continue }
+        let .Some(work) = hints else { return true }
+        let most = most_requests()
+        let hires = std.sync.Shared.with_mutex(h.book.pages) { mut p => p.add_hints(work, most) }
+        if hires { return true }
     }
 }
+/// Whether a task more is to be started for it.
+priv fn BookPages.add_hints(mut p: BookPages, work: HintWork, most: u64) -> bool needs { RequestPlaces } {
+    if p.has_ended { return false }
+    p.hints.push(work.clone())
+    p.hire(most)
+}
 /// Sends what the cells ask for until [[RequestHub.end]].
-pub fn serve_cell_requests(hub: RequestHub) needs { ChoiceNeeds, CompletionParts, JudgingParts, RequestPlaces, omb_ca_exec.JobManager } {
+pub fn serve_cell_requests(hub: RequestHub) needs { HintParts, CompletionParts, JudgingParts, RequestPlaces, omb_ca_exec.JobManager } {
     scope {
         let tasks = Vec.new_linear<CallTask>()
         while hub.wants_task() {
@@ -431,7 +449,7 @@ pub fn serve_cell_requests(hub: RequestHub) needs { ChoiceNeeds, CompletionParts
     hub.book.tell_jobs()
 }
 priv fn join_tasks(mut tasks: Vec<CallTask>) needs { std.tasks.Tasks } { while move tasks.try_pop() is .Some(t) { CallTask.join(move t) } }
-priv fn send_requests(book: RequestBook) needs { CompletionParts, JudgingParts, RequestPlaces, omb_ca_exec.JobManager } {
+priv fn send_requests(book: RequestBook) needs { HintParts, CompletionParts, JudgingParts, RequestPlaces, omb_ca_exec.JobManager } {
     while move book.next() is .Some(n) {
         let NextRequest { id, item, work, stop } = move n
         let signal = omb_utils.Signal.of(stop.token())
@@ -444,6 +462,7 @@ priv fn send_requests(book: RequestBook) needs { CompletionParts, JudgingParts, 
             let said: Result<str, omb_agent.ToolError> = match work {
                 .Completion(plan) => try run_completion(plan, id, book, signal),
                 .Judgment(plan) => match (try run_judgment(plan, 1, book, mut cost, signal)) { .Ok(j) => .Ok(omb_utils.js.stringify(j.json())), .Err(e) => .Err(e) },
+                .Hints(plan) => { write_hints(plan, signal); .Ok("") },
             }
             let end: RequestState = match said { .Ok(text) => .Completed(text), .Err(e) => if signal.is_aborted() { .Cancelled(e.message.clone()) } else { .Failed(e.message.clone()) } }
             let now = now_ms()
