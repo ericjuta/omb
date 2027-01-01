@@ -93,6 +93,7 @@ const scenarios: Scenario[] = [
 	{ name: "bytes that are no text", files: [file("a.txt", "token\0\n"), file("b.txt", ["token line of text\n", 600], "\0\n"), file("blank.txt", " \n\t\n")], args: parsing, rules: [["*", "", 0.9]] },
 	{ name: "equal scores", files: [file("b.ts", "token\n"), file("a.ts", "token\n"), file("sub/a.ts", "token\n"), file("A.ts", "token\n")], args: parsing, rules: [["*", "", 0.5]] },
 	{ name: "more passages than are judged in full", files: [{ path: "f{n}.ts", count: 20, parts: [[`token {n} ${"pad ".repeat(1900)}\n`, 3]] }], args: parsing, rules: [["files", "f3.ts", 0.95], ["files", "f7.ts", "lost"], ["files", "", 0.6], ["file", "f3.ts", 0.8], ["file", "", 0.3], ["*", "", 0.5]] },
+	{ name: "a word many times in one line", files: [file("a.ts", `${"token ".repeat(50)}\n`), file("b.ts", ["token\n", 3])], args: parsing, rules: [["*", "", 0.9]], whole: true },
 	{ name: "links", files: [file("real/a.ts", "token\n"), { path: "link.ts", to: "real/a.ts" }, { path: "folder", to: "real" }, { path: "gone.ts", to: "nowhere" }, file("empty.ts", ""), { path: "blank.ts", to: "empty.ts" }, { path: ".hidden.ts", to: "real/a.ts" }, { path: "private.pem", to: "real/a.ts" }, { path: "image.png", to: "real/a.ts" }], args: parsing, rules: [["*", "", 0.9]] },
 	{ name: "a link as the path", files: [file("real/a.ts", "token\n"), { path: "folder", to: "real" }], args: { ...parsing, path: "folder" }, rules: [["*", "", 0.9]] },
 ];

@@ -1,6 +1,6 @@
 # Parity with upstream `crates/vcs`
 
-Upstream is `6259f67`. Every public operation is ported, for git and for Jujutsu.
+Compared with omp 19.9.1. Every public operation is ported, for git and for Jujutsu.
 
 On macOS, staging honours `core.precomposeUnicode` for aliases of indexed files and directories. APFS rejects non-UTF-8 paths and cannot store composition aliases as distinct files. Windows branches are left out.
 

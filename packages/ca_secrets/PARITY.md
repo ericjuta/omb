@@ -1,6 +1,6 @@
 # omb_ca_secrets parity
 
-Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/skillshare/` and `src/session/cost-gate.ts`.
+Slice B7 of upstream `packages/coding-agent` at 19.9.1: `src/secrets/`, `src/skillshare/` and `src/session/cost-gate.ts`. The recordings are of 19.8.11. Since 19.9.1 (`7cadcc89`) thinking with a signature keeps it, and its text as it came, when it only cites a short name such as `$$SEC1$$`; a secret in it still costs the signature.
 
 ## Stricter than upstream
 
@@ -22,7 +22,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/secrets/`, `src/sk
 - Offsets are bytes. Where upstream can cut between the two halves of a UTF-16 pair, omb takes the whole character.
 - JSON that is nested deeper than 256 levels becomes `null`. If an object has a key twice, both values are hidden.
 - The key for placeholders is resolved before a batch of matches and not in the middle of one.
-- There are no caches for each text.
+- There are no caches for each text, and so none of what 19.9.1 changed to make them faster.
 - The path of the key file is an argument, so there is no cache of keys for each profile.
 - `CostGate.record` returns the warning. There is no callback for a changed cap: `check` reads the setting every time.
 - Opening saved secrets never moves a damaged `agent.db` aside. omp does it here too, without saving the logins or the secrets in it. omb leaves that to the openers that copy both into the new file.

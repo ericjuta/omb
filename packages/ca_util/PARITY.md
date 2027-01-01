@@ -1,6 +1,6 @@
 # omb_ca_util parity
 
-Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of its parts use.
+Slice A3 of upstream `packages/coding-agent` at 19.9.1: helpers that many of its parts use.
 
 ## What is here
 
@@ -44,7 +44,9 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - An SVG is drawn by `omb_natives_media`, within its limits (`packages/natives_media/PARITY.md`). Upstream has no limit on the time.
 - Images saved to temporary files have other names: a hash of the base64 text.
 - `LoadedImageInput.is_unchanged_file` takes the place of `noteBlobSourceFile`. Callers pass absolute paths.
+- `utils/media-mime.ts` belongs to `media.*`, which omb does not have; the endings of media from the web are in `omb_ca_web`.
 - The thumbnails of a video are made one after another. The version of ffmpeg is asked each time.
+- ffmpeg and ffprobe read only files, and only the formats of the endings that omb takes. A playlist under the name of a recording is refused as an unsupported recording; upstream's ffmpeg opens the files and addresses that it names.
 - `media_file` gets a closure that finds a file for a URL, not the router of internal URLs.
 - `BoxEdges` is defined here; upstream has it in `ai/judgment`.
 - Shrinking a picture to fit its byte limit does not try the full size a second time.
@@ -52,7 +54,7 @@ Slice A3 of upstream `packages/coding-agent` at 19.8.11: helpers that many of it
 - `ProgramResume` and `terminal_copy_sequence` return what to write to the terminal; its owner writes it.
 - The command that brings a session back has `--resume` where omp has `--restore`: omb does not go on with a turn that a crash has cut off.
 - `open_path` returns when the desktop's program ends. Call it in a task of its own.
-- The desktop's clipboard is read and written with `wl-copy`, `wl-paste`, `xclip` and `xsel`, not inside the process.
+- The desktop's clipboard is read and written with `wl-copy`, `wl-paste`, `xclip` and `xsel`, not inside the process. omp 19.9.1 does it in the process first, also on macOS, and uses these only when that fails.
 - HTML and call trees deeper than 1000 levels are cut there.
 - A file in an editor beside omb is looked at every 50 ms.
 - `changelog` gets the text that the program was built with (`bundled_changelog`, packed by `changelog/embed.py`), and `hidden` instead of a mode.

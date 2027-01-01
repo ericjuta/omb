@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Port of | `src/web/{read,http-session,x,response-body}.ts`, `src/web/scrapers`, `src/tools/fetch.ts`, `src/utils/{markit,markit-cache}.ts`, `src/web/search` and `src/mcp/json-rpc.ts` of `packages/coding-agent`, omp 19.8.11; `src/web/search/excerpts.ts` of 19.9.1 |
+| Port of | `src/web/{read,http-session,x,response-body}.ts`, `src/web/scrapers`, `src/tools/fetch.ts`, `src/utils/{markit,markit-cache}.ts`, `src/web/search` and `src/mcp/json-rpc.ts` of `packages/coding-agent`, omp 19.9.1. The searches were recorded with 19.8.11, and `src/web/search` has changed since only by what stands below |
 | Same as upstream | heads, notes and errors of pages; the rules for redirects, cookies and retries; the order of readers; for searches the requests, results, texts and errors of the recorded cases |
 
 ## Same as upstream, though one might expect otherwise
@@ -42,7 +42,7 @@ Searches:
 | Google, Ecosia and Mojeek when they answer with a check for robots: the search goes on with the next engine | a browser package |
 | search engines of extensions (`getProviderWebSearch`) | `ca_exthost` |
 | the passages of long excerpts that omp shows in sessions of its Spotlight experiment (19.9.1) | that experiment, which omb does not have |
-| audio and video of a page for models that hear and see them (19.9.1) | `ca_media` |
+| a video behind an address for models that see videos; recordings are loaded for models that hear, and both for `:transcript` | models that get a video as one, see `ca_files` |
 | fees for each search, as in upstream, are not in the price | |
 
 ## Tests

@@ -1,6 +1,6 @@
 # Parity
 
-Upstream: `crates/builtins/src/<utility>.rs` of oh-my-pi at 6259f67 (19.8.11), which come from uutils coreutils 0.8.0 (MIT, `LICENSE-uutils-MIT`).
+Upstream: `crates/builtins/src/<utility>.rs` of oh-my-pi 19.9.1, which changed none of them since 19.8.11, which come from uutils coreutils 0.8.0 (MIT, `LICENSE-uutils-MIT`).
 
 `chmod`, `dd`, `df` and `rmdir` of upstream follow GNU's source. Those files were not read. The four are written from the manual, from upstream's tests and from what upstream's program answers, so a case that nobody asked may differ.
 

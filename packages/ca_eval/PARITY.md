@@ -1,6 +1,6 @@
 # Parity with upstream `packages/coding-agent`, `eval`
 
-Upstream is omp 19.8.11. The fixtures were recorded with Bun 1.5.0 and Python 3.12.3.
+Compared with omp 19.9.1. The fixtures were recorded from 19.8.11 with Bun 1.5.0 and Python 3.12.3.
 
 | Upstream | Here | Compared by |
 |---|---|---|

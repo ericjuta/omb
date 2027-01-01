@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { canonical, FIXED_NOW, withoutDerived } from "./common";
 import { withoutClaudeCode } from "./identity";
 
-const recordedAt = (await Bun.file(process.argv[2]!).stat()).mtimeMs;
+// The recorder runs the tests on that day.
+const recordedAt = FIXED_NOW;
 const lines = new Set<string>();
 const left: string[] = [];
 for (const line of (await Bun.file(process.argv[2]!).text()).split("\n")) {
@@ -23,6 +24,7 @@ for (const line of (await Bun.file(process.argv[2]!).text()).split("\n")) {
 	}
 	// The first list decides; upstream asks for all at the same time.
 	if (provider === "openrouter" && result === null) input.exchanges.length = Math.min(1, input.exchanges.length);
+	if (provider === "stencil" && !(result as unknown[] | null)?.length) input.exchanges.length = Math.min(1, input.exchanges.length);
 	const given = Array.isArray(input.config) ? input.config[0] : input.config;
 	if (given?.signal) for (const exchange of input.exchanges) if (exchange.error === "AbortError") exchange.error = "Cancelled";
 	// This resolver gives every model the same API, which here needs none; upstream still asks on for it.

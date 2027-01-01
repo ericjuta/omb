@@ -1,6 +1,6 @@
 # omb_ca_models parity
 
-Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
+Ports the models slice of upstream `packages/coding-agent` at 19.9.1.
 
 ## Modules
 
@@ -65,7 +65,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
   for instance because the screen was closed or a list of models did not come, is tried again at the next start. A run with `-p` says nothing and leaves it to the next screen.
 - When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
 
-- **An update keeps the frontmatter that a skill has.** `enabled`, `hide` and `disable-model-invocation` stay as in omp since `6ecd5bf21c` and `fca9eb8737` (19.9.1); 19.8.11 drops them, so a hidden or disabled skill comes back. All members that omb does not know stay too, with the same values; omp, also at 19.9.1, drops those. Comments of YAML and the way a value is spelled are not kept. When the frontmatter is no valid YAML, a member without a value, or with one that cannot be read for certain, is left out.
+- **An update keeps the frontmatter that a skill has.** `enabled`, `hide` and `disable-model-invocation` stay as in omp. All members that omb does not know stay too, with the same values; omp drops those. Comments of YAML and the way a value is spelled are not kept. When the frontmatter is no valid YAML, a member without a value, or with one that cannot be read for certain, is left out.
 - **A skill is never half written** (`managed_skills.blood`). omp empties `SKILL.md` and then writes it, so a full disk leaves nothing of the old one. omb writes a file beside it and puts that in its
   place. Changes of several omb processes wait for each other, and a new skill that cannot be written leaves no empty directory. It is the same for `learned.md`, except that a link of the user's there is followed, and refused when it leads nowhere.
 - On macOS managed skills and lessons require a filesystem that exposes held directories through `/.vol`.
@@ -74,6 +74,8 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 ## Left out on purpose
 
 - Mirrors of a registry on another thread. Tasks here share one registry.
+- What a registry does for child sessions that share extensions (`dispose`, providers that only have request handlers), and the lists of providers without a key that wait until somebody reads the whole catalogue: they save memory and work.
+- The trial in which the auth broker and the gateway load extension providers (`provider-trial.ts`), and what collab clients see of the presets (`modelPresetsState`).
 - `tryResolveStartupModelRole`, `withStartupModelRoleCatalog` and the path of `resolveCliModel` for a role's exact name: they save work at the start and give the same answer.
 - The provider `apple`, which is for macOS.
 - `utils/sliced-work.ts`: it cuts work into pieces for a single thread. Tasks do that here.
@@ -89,6 +91,7 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
 - Discovery: each provider's models are there as soon as it has answered. Upstream gathers answers for 100 ms, and two refreshes of the same provider at once share one request; here each asks. There is no limit of 15 s around a whole provider, only the limits of each request. Ollama is asked for the facts of one model after the other. A refused TLS certificate of a local server counts as "not reachable".
 - Scores and speeds that lists bring along (`int`, `tps`) are kept for the whole run. Upstream forgets the old ones at a full refresh.
 - `ModelRegistry.await_refresh` looks every few milliseconds whether the refreshes have ended.
+- A price that the user's plan covers is struck out with U+0336 behind each character. omp hands its screens a span with a style.
 - `switch_preset` changes the settings and returns the model and level for the session to take. The order of role changes, the session file and the report of a model that could not be taken are the session's.
 - `AuthSettingsSync.follow` looks at the settings when it is called, and tells the caller which providers to refresh. Upstream listens to changes and refreshes them itself.
 - `read_session_models` keeps nothing between calls. Upstream keeps the last answer until its inputs change.

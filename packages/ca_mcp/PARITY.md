@@ -1,6 +1,6 @@
 # Parity with upstream `packages/coding-agent/src/mcp`, slice T2
 
-Upstream is oh-my-pi 19.8.11 at 6259f67. Fixtures were recorded from it with Bun 1.5.0. A path of a test is below upstream's `packages/coding-agent/test/`; an `it.each` counts as one case.
+Upstream is oh-my-pi 19.9.1. `config.jsonl` and `http_wire.jsonl` were recorded from it with Bun 1.5.0, the other fixtures from 19.8.11. A path of a test is below upstream's `packages/coding-agent/test/`; an `it.each` counts as one case.
 
 ## Sources
 
@@ -102,7 +102,7 @@ Paths are below upstream's `packages/coding-agent/test/`. An `it.each` table cou
 | `mcp-env-policy` | 2 of 2 | |
 | `mcp-exa-filter` | 10 of 11 | Dropped: a project server's key is handed over when the project's configuration is turned on live (`reconcileProjectConfig`); belongs to the manager. |
 | `mcp-namespaces` | 9 of 9 | |
-| `mcp-prompt-args` | 3 of 3 | |
+| `mcp-prompt-args` | 7 of 7 | |
 | `mcp-tool-name-canonicalization` | 9 of 10 | Dropped: `resolveMountedToolCommandExecutable`; belongs to the tool commands. |
 | `mcp-tool-ordering` | 1 of 1 | |
 | `mcp-timeout` | 4 of 4 | |

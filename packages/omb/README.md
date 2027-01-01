@@ -14,11 +14,11 @@ Follow the [build instructions](../../README.md#build-and-test) for Linux x86_64
 export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0
 blood pkg fetch
 mkdir -p out
-blood build omb.main -o out/omb --dev --opt=1
+blood build omb.main -o out/omb
 ./out/omb --version
 ```
 
-This is how the program for users is built. It keeps every runtime check. Without `--opt=1` it is 1.6 times as large and a print run takes about 1.8 times the CPU time.
+This is how the program for users is built. It keeps every runtime check. The build needs 22 GiB of free memory and swap together. `--dev --opt=1` needs as much and as long, and its program is a fifth larger.
 
 ## Try it without touching your own data
 

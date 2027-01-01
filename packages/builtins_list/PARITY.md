@@ -1,6 +1,6 @@
 # Parity of omb_builtins_list
 
-Port of `date.rs`, `ls.rs` and `sort.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. MIT, as upstream and as the uutils coreutils 0.8.0 the files come from.
+Port of `date.rs`, `ls.rs` and `sort.rs` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64. MIT, as upstream and as the uutils coreutils 0.8.0 the files come from.
 
 Lines 955 to 1093 of `ls.rs` were not read, because they follow a function of GNU `ls`. `omb_builtins_clean.parse_ls_colors` reads `LS_COLORS` instead, written from the manuals and from what GNU `ls` prints.
 

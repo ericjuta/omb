@@ -1,6 +1,6 @@
 # Parity with upstream `packages/coding-agent`, slice C2
 
-The settings and their checks are those of omp 19.9.1. Its sources could not be run here, so the changed rows of `fixtures/settings.json`, `fixtures/checks.jsonl` and `fixtures/migrations.jsonl` were worked out from them and not recorded; every other fixture was recorded from 19.8.11.
+The settings, their checks and the fixtures are those of omp 19.9.1, recorded with Bun 1.5.0.
 
 ## What is here
 
@@ -30,6 +30,7 @@ The settings and their checks are those of omp 19.9.1. Its sources could not be 
 
 - **Settings of omb's own:** `lsp.projectServers` (`packages/ca_lsp/PARITY.md`), `tui.native` (`packages/ca_tui/PARITY.md`), `bash.engine` and `bash.trackChanges` (`packages/ca_exec/PARITY.md`). They count only when the user has set them, never from a project. omp ignores them. `irc.showMessages` (`packages/ca_tui/PARITY.md`) is also one of omb's own; a project may set it, since it only shows or hides lines.
 - **`features.yieldToAsk` is off by default**, where omp has `auto`: each look at how a turn ended is a request that nobody asked for.
+- **`read.transcripts`** is also a setting of omb's own, and off: without it `read` refuses `:transcript`, which sends a recording to a model in one more request. omp has no such switch. A project can turn it off, but not on.
 - **`btw.ternActions` is off by default**, where omp has it on, and a project cannot turn it on: other blocks of Tern can show anything, and what a side question reads of them goes to a provider.
 - **`composer.predictions` is off by default**, where omp has it on, and a project cannot turn it on: after each turn it sends one more request over the whole conversation. `/settings` shows it as off, also when only a project says `true`.
 - **omp asks once for each model whether calls written as text may run**, and remembers it in `tools.textToolCallModels`. omb does not ask, and says how to turn `tools.textToolCalls` on.

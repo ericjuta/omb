@@ -17,6 +17,8 @@ evil=PATH  its renames also change PATH
 refuse     fails to initialize
 later      needs codeAction/resolve
 changed    answers the first `definition` with ContentModified
+restless   answers the first four `definition` so
+crateless  says of every file that it is in no crate
 linter     formats only
 folders    can be told of other folders
 over=A:B   its renames also move A over B
@@ -146,10 +148,12 @@ def answer(method, params):
         return {"capabilities": capabilities()}
     if method == "textDocument/definition":
         counts["definition"] = counts.get("definition", 0) + 1
-        if "changed" in words and counts["definition"] == 1:
+        if counts["definition"] <= (1 if "changed" in words else 4 if "restless" in words else 0):
             raise KeyError("content modified")
         name = word_at(params)
         return [p for p in places(name) if text(p["uri"]).split("\n")[p["range"]["start"]["line"]].startswith("def " + name)] or None
+    if method == "rust-analyzer/analyzerStatus" and "crateless" in words:
+        return "Crates for file 0:\nDoes not belong to any crate\n"
     if method == "textDocument/references":
         return places(word_at(params))
     if method == "textDocument/hover":

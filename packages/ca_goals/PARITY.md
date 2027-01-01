@@ -1,5 +1,7 @@
 # Parity with upstream
 
+Compared with omp 19.9.1, which changed nothing in these files since 19.8.11.
+
 Sources: `goals/runtime.ts`, `goals/guided-interview.ts`, `goals/tools/goal-tool.ts` (its texts), `slash-commands/helpers/goal.ts`,
 `modes/loop-limit.ts`, the texts of `modes/loop-condition.ts`, `prompts/goals/*.md` and `prompts/tools/goal.md`.
 

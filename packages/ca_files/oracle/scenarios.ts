@@ -80,12 +80,13 @@ for (const mode of ["replace", "hashline"]) {
 		steps: [
 			"long.txt", "long.txt:4990-", "long.txt:-3", "long.txt:raw", "long.txt:raw:4999-", "long.txt:100-3500", "long.txt:1-10,4000-4010", "long.txt:2900+300", "heavy.txt", "heavy.txt:raw", "heavy.txt:50-", "heavy.txt:100-390",
 			"heavy.txt:1-100,200-300", "oneline.txt", "oneline.txt:raw", "mixed.txt", "mixed.txt:2", "mixed.txt:raw:2-2", "mixed.txt:2-3",
+			"long.txt:5,4000-", "long.txt:5,4800-", "long.txt:5,4701-", "long.txt:raw:5,4000-", "long.txt:5,1000-4500", "long.txt:5,1000-3999",
 		].map(p => read(p)),
 	});
 	SCENARIOS.push({
 		name: `larger than memory allows ${mode}`, settings: { "edit.mode": mode },
 		tree: { "huge.txt": { lines: 90000, pad: 60 }, "hugewide.txt": { lines: 9000, pad: 900 }, "hugeline.txt": { lines: 2, pad: 3000000 } },
-		steps: ["huge.txt", "huge.txt:50000-50010", "huge.txt:-5", "huge.txt:raw:89999-", "huge.txt:200000", "huge.txt:1-3,80000-80002", "hugewide.txt:10-20", "hugewide.txt:-2", "hugeline.txt", "hugeline.txt:2", "hugeline.txt:raw"].map(p => read(p)),
+		steps: ["huge.txt", "huge.txt:50000-50010", "huge.txt:-5", "huge.txt:raw:89999-", "huge.txt:200000", "huge.txt:1-3,80000-80002", "huge.txt:1-3,80000-", "huge.txt:1-3,89900-", "hugewide.txt:10-20", "hugewide.txt:-2", "hugeline.txt", "hugeline.txt:2", "hugeline.txt:raw"].map(p => read(p)),
 	});
 	SCENARIOS.push({
 		name: `outlines ${mode}`, settings: { "edit.mode": mode },
@@ -169,7 +170,7 @@ for (const [mode, settings] of [["hashline", { "edit.mode": "hashline" }], ["rep
 			grep("needle", "notes:1-2"), grep("needle", "!bang.txt"), grep("needle", "app/[id]/page.tsx"), grep("needle", "app/*/page.tsx"), grep("needle", "with space"), grep("needle", "with space/a b.txt"), grep("needle", "ünï.txt"), grep("needle", "link.txt"), grep("needle", "linked"), grep("needle", "node_modules"), grep("needle", "tab.txt"),
 			grep("fetch("), grep("a{x"), grep("(?<=nee)dle", "src"), grep("(needle)\\1", "src"), grep("[", "src"), grep("", "src"), grep("  ", "src"), grep("needle", ""), grep("needle", "src/code.ts:raw"), grep("needle", "src/*.ts:1-2"), grep("needle", "src:1-2"), grep("needle", "gone:1-2"), grep("needle", "/"),
 			grep("needle", "src", { skip: -1 }), grep("needle", "src", { skip: null }), grep("needle", "src", { skip: 0.5 }), grep("needle", "empty.txt"), grep("this|needle", "src/code.ts:14-18"), grep("x", "src/code.ts"), grep("needle", '["src","many/f02.txt"]'), grep("needle", "many/f01.txt many/f02.txt"), grep("needle", "many/f01.txt,many/f02.txt"),
-			grep("needle", "@WS@/src"), grep("needle", "./src/"), grep("needle", "src/code.test.ts;src"), grep("^$", "src"), grep("needle", "../ws/src"),
+			grep("nothing|++attempt", "src"), grep("needle|++x", "src;missing.txt"), grep("needle", "@WS@/src"), grep("needle", "./src/"), grep("needle", "src/code.test.ts;src"), grep("^$", "src"), grep("needle", "../ws/src"),
 		],
 	});
 }
@@ -357,7 +358,7 @@ SCENARIOS.push({
 // What needs no ffmpeg comes first, so that a machine without it can repeat that part.
 SCENARIOS.push({
 	name: "names of recordings", settings: {}, tree: { "a.mp4": "no video", "b:5.mp4": "x", "sound.wav": "", "dir.mp4": { dir: true } },
-	steps: ["a.mp4:50-200", "a.mp4:raw", "a.mp4:nope", "a.mp4:-5", "a.mp4:conflicts", "missing.mp4:01:23", "missing.mp4", "missing.mp4:5", "dir.mp4", "a.mp4?q=what", "sound.wav:x", "gone.wav", "gone.wav?q=what"].map(p => read(p)),
+	steps: ["a.mp4:200-50", "a.mp4:5-x:transcript", "sound.wav:5:transcript", "a.mp4:raw", "a.mp4:nope", "a.mp4:-5", "a.mp4:conflicts", "missing.mp4:01:23", "missing.mp4", "missing.mp4:5", "dir.mp4", "a.mp4?q=what", "sound.wav:x", "gone.wav", "gone.wav?q=what"].map(p => read(p)),
 });
 SCENARIOS.push({
 	name: "sound and moving pictures", settings: {}, tree: MEDIA,

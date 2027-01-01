@@ -1,6 +1,6 @@
 # omb_ca_registry parity
 
-Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/registry/`, `src/irc/`, `src/session/owner-wake.ts`, `src/advisor/transcript-names.ts`, and the client side of `src/daemon/client.ts`.
+Slice B7 of upstream `packages/coding-agent` at 19.9.1: `src/registry/`, `src/irc/`, `src/session/owner-wake.ts`, `src/advisor/transcript-names.ts`, and the client side of `src/daemon/client.ts`.
 
 ## Differences
 
@@ -22,6 +22,9 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/registry/`, `src/i
 - Events that nobody takes are kept up to 1000 or 8 MB. A listener then gets `Lost` with the number of those that were dropped. Upstream has no limit.
 
 ## Missing
+
+- The end of all agents of a helper session together (`releaseOwned`, `ownerKey`): omb has no helper sessions.
+- Which agents Vibe started is read from the whole transcript once for each look at the directory that finds a new agent. Since 19.9.1 upstream reads only what was added to the file.
 
 - omb never starts omp's daemon and never replaces an older one. Without a daemon every request fails with "No omp daemon is running", and an agent of another process cannot be reached. Upstream's `ensureDaemon`, its build, launch, upgrade, smoke test and start failures are therefore not here.
 - Agents of old transcripts are not recognised by their prompt, because the bundled agents are not ported. Their names and whether they only read are known when the transcript says so.

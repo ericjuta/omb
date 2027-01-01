@@ -55,6 +55,9 @@ function settings(): unknown {
 }
 
 const agentDir = path.join(scratch, "auth-agent");
+// omb has no broker, so only its address is compared: a token that is missing is no case of its own.
+fs.mkdirSync(path.join(os.homedir(), ".omp"), { recursive: true });
+fs.writeFileSync(path.join(os.homedir(), ".omp", "auth-broker.token"), "test-token");
 const fixed = ["", "# nothing configured yet\n", "auth: [", "[]\n", "text\n", "retry:\n  usageReservePct: .inf\n", "auth: {}\n"];
 const lines = new Set<string>();
 for (let round = 0; round < Number(rounds); round++) {

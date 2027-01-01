@@ -17,6 +17,19 @@ import { plugin } from "bun";
 
 if (!Bun.spawnSync({ cmd: [process.env.OMB_OFFLINE ?? "scripts/offline", "--check"], stdout: "inherit", stderr: "inherit" }).success) process.exit(2);
 
+/**
+ * Prices change on known dates, so the tests run on the day of `FIXED_NOW` in `common.ts`, whatever day it is.
+ * The clock goes on from there, as tests measure with it.
+ */
+const realNow = Date.now.bind(Date);
+const shift = 1_797_984_000_000 - realNow();
+const RealDate = Date;
+globalThis.Date = new Proxy(RealDate, {
+	construct: (target, args, as) => Reflect.construct(target, args.length ? args : [RealDate.now()], as),
+	apply: () => new RealDate(RealDate.now()).toString(),
+});
+RealDate.now = () => realNow() + shift;
+
 /** The functions that tests also call by themselves. */
 const CALLS = /export (async )?function (fetchCodexModels|fetchCursorUsableModels|fetchDevinModels|fetchGeminiModels|discoverGitLabDuoWorkflowNamespace|discoverGitLabDuoWorkflowRuntimeNamespace|fetchGitLabDuoWorkflowModels|listKiroProfiles|resolveKiroApiKeyRegion|fetchKiroModels|fetchOpenAICompatibleModels|fetchPiNativeModels|fetchSubqModels|fetchTypeSafeModels|fetchOpenRouterChatModels|fetchLmStudioNativeModelMetadata|fetchLiteLLMRichModels|discoverGitHubCopilotAccount)(<[^(]*>)?\(/g;
 
@@ -37,11 +50,11 @@ const PURE: Record<string, string[]> = {
 	"build.ts": ["buildModel", "buildDiscoveredModel"],
 	"compat/resolve.ts": ["resolveModelPolicy", "hasModelScopedEffortLadder"],
 	"compat/providers.ts": ["providerEntry", "seedModels"],
-	"model-thinking.ts": ["getSupportedEfforts", "getSupportedStandardEfforts", "clampThinkingLevelForModel", "defaultSupportedEffort", "minimumSupportedEffort", "requireSupportedEffort", "mapEffortToAnthropicAdaptiveEffort", "mapEffortToGoogleThinkingLevel", "withoutUnverifiedThinking", "resolveWireModelId"],
+	"model-thinking.ts": ["getSupportedEfforts", "getSupportedStandardEfforts", "clampThinkingLevelForModel", "defaultSupportedEffort", "minimumSupportedEffort", "requireSupportedEffort", "mapEffortToAnthropicAdaptiveEffort", "mapEffortToGoogleThinkingLevel", "withoutUnverifiedThinking", "resolveWireModelId", "resolveServedEffortForModel", "resolveEffortCeilingForModel"],
 	"models.ts": ["getBundledModel", "calculateCost", "calculateUncachedInputCost", "calculateUsageCost", "getEffectiveTokenCost", "getTimeBasedPricingPeriod", "getNextTimeBasedPricingTransition", "getModelPricingStatus"],
 	"pricing.ts": ["isTimeBasedCost", "materializeTimeBasedCost", "dueEffectiveRate"],
 	"compat/reasoning-carry.ts": ["carriesReasoning", "portableReasoningIdentity"],
-	"identity/reference.ts": ["resolveModelReference", "inheritReferenceThinking"],
+	"identity/reference.ts": ["resolveModelReference", "inheritReferenceThinking", "inheritReferenceInput"],
 	"identity/id.ts": ["getBracketStrippedModelIdCandidates", "getLongestModelLikeIdSegment", "getModelLikeIdSegments", "stripBracketedModelIdAffixes"],
 	"compat/collapse.ts": ["resolveVariantSelector", "resolveBareVariantSelector", "isCollapsedVariantSpec", "collapseVariants", "collapseBuiltVariants", "getVariantAliasSources"],
 	"compat/taxonomy.ts": ["billingVariantPlain", "classifyModel", "collapseVariantId", "frontierMarkerPlain", "routingVariantPlain", "stripThinkingVariantSuffix"],
@@ -49,8 +62,9 @@ const PURE: Record<string, string[]> = {
 	"compat/context-window.ts": ["resolveMaxContextWindow"],
 	"compat/anthropic.ts": ["isOfficialAnthropicApiUrl"],
 	"compat/prompt-cache-persistent.ts": ["isPromptCachePersistent"],
+	"compat/native-tool-calls.ts": ["hasKnownNativeToolCalls"],
 	"compat/prompt-cache-refresh.ts": ["promptCacheRefresh"],
-	"compat/request-size.ts": ["resolveImageCountBudget", "resolveInlineImageByteBudget", "resolveRequestBodyByteLimit", "resolveDecodedAudioBudget"],
+	"compat/request-size.ts": ["resolveImageCountBudget", "resolveInlineImageByteBudget", "resolveInlineMediaByteBudget", "resolveRequestBodyByteLimit", "resolveDecodedAudioBudget"],
 	"compat/image-tokenization.ts": ["deliveredImageSize", "imageTokens"],
 	"compat/delegation.ts": ["resolveDelegationBias"],
 	"compat/output-limits.ts": ["supportsOutputTokenLimit"],
@@ -68,7 +82,7 @@ const PURE: Record<string, string[]> = {
 	"model-tokenizer.ts": ["resolveModelTokenizer"],
 	"fireworks-model-id.ts": ["isFireworksFastModelId", "toFireworksBaseModelId"],
 	"cline-pass-model-id.ts": ["toClinePassPublicModelId", "toClinePassWireModelId"],
-	"provider-models/openai-compat.ts": ["resolveLiteLLMApi", "isStepfunChatModelId", "buildXaiOAuthStaticSeed", "buildFireworksFastSeed", "mapModelsDevToModels"],
+	"provider-models/openai-compat.ts": ["resolveLiteLLMApi", "buildXaiOAuthStaticSeed", "buildFireworksFastSeed", "mapModelsDevToModels"],
 	"provider-models/models-dev-policies.ts": ["filterModelsDevCatalogRows"],
 	"discovery/gitlab-duo-workflow.ts": ["buildGitLabDuoWorkflowFallbackModel", "buildGitLabDuoWorkflowModelSpec"],
 	"discovery/pi-native.ts": ["toPiNativeModelSpec"],
@@ -296,7 +310,9 @@ const wrapFetches = (options: any): any => {
 		return record(name, undefined, args, () => run(...given));
 	},
 	options: (args: any[], make: (...args: any[]) => any) => {
-		const [config, ...rest] = args;
+		// Some take the name of the provider first.
+		const at = typeof args[0] === "string" ? 1 : 0;
+		const config = args[at];
 		const given = config && typeof config === "object" ? wrapFetches(config) : config;
 		if (given?.resolveAccounts) {
 			given.resolveAccounts = async () => {
@@ -306,7 +322,7 @@ const wrapFetches = (options: any): any => {
 				return accounts;
 			};
 		}
-		const options = make(given, ...rest);
+		const options = make(...args.slice(0, at), given, ...args.slice(at + 1));
 		const { fetchDynamicModels: live, modelsDev } = options;
 		const env = environment();
 		return {

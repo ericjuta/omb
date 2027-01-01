@@ -23,6 +23,7 @@ import { isOpenWaitDetails, isWaitingPollDetails } from "@oh-my-pi/pi-coding-age
 import { parseMCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import * as render from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-coding-agent/utils/text-width";
+import { type InternalUrlSelectorSpec, splitInternalUrlSel, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { Calls, Dice } from "./calls";
 
 const calls = new Calls();
@@ -37,6 +38,7 @@ for (const n of [0, 1, 1.5, 999, 1000, 1005, 1234.5, 61000, 3600000]) {
 	calls.call("formatOutputIncompleteNotice", bash.formatOutputIncompleteNotice, n);
 	calls.call("formatTimeoutClampNotice", bash.formatTimeoutClampNotice, n, 3600);
 	calls.call("formatChangesOmitted", bash.formatChangesOmitted, Math.trunc(n));
+	calls.call("formatToolCommandsOmitted", bash.formatToolCommandsOmitted, Math.trunc(n));
 	calls.call("formatExitCodeNotice", bash.formatExitCodeNotice, -n || 0);
 	calls.call("formatEmptyOutputNotice", bash.formatEmptyOutputNotice, n);
 }
@@ -93,16 +95,16 @@ for (const value of [{ progress: 1 }, { progress: 1, total: 2.5, message: `a\n${
 }
 
 // Selectors: every way to put the pieces together, and a few by hand.
-const specOf = (scheme: string): read.InternalUrlSelectorSpec | undefined =>
+const specOf = (scheme: string): InternalUrlSelectorSpec | undefined =>
 	({ local: { selectors: "lines" as const }, ssh: { selectors: "lines" as const, portAuthority: true }, omp: { selectors: "none" as const } })[scheme];
 const TAILS = [":5", ":5-10", ":L5", ":-20", ":raw", ":RAW", ":5,", ":9", ",20", ":conflicts", ":img", ":5+3", ":7..9", ":x", ":", "-3", ":5:raw,9:raw", ":0", "/a"];
 const paths = new Set<string>(["", ":5", "a", "a:b", "C:\\x:5", "a:1:2:3", "a:5,:7,:9-10", "a:5,6:7", "a:raw:5:raw", "a:5:raw:raw"]);
 for (let i = 0; i < 500; i++) paths.add(dice.pick(["a.ts", "a:b", "x", "/"]) + dice.text(TAILS, 4));
 for (const path of paths) {
-	calls.call("splitPathAndSel", read.splitPathAndSel, path);
-	calls.call("splitPathAndSel", read.splitPathAndSel, path, { foldListColons: false });
+	calls.call("splitPathAndSel", splitPathAndSel, path);
+	calls.call("splitPathAndSel", splitPathAndSel, path, { foldListColons: false });
 	const url = `${dice.pick(["local://", "ssh://h:22", "omp://", "zz://"])}${path}`;
-	calls.add("splitInternalUrlSel", [url], read.splitInternalUrlSel(url, specOf));
+	calls.add("splitInternalUrlSel", [url], splitInternalUrlSel(url, specOf));
 }
 for (const sel of ["5", "raw", "0", "9,3", "", "x"]) calls.add("readSelectorRangeStart", [sel], read.readSelectorRangeStart(sel) ?? null);
 for (const url of ["http:/x", "https://x", "WWW.x", "x", "http:x"]) calls.call("isReadableUrlPath", read.isReadableUrlPath, url);

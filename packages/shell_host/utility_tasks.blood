@@ -57,18 +57,34 @@ priv struct UtilityBoard {
     next: u64 = 1,
     jobs: Vec<UtilityJob> = Vec.new_linear<UtilityJob>(),
     pending: Vec<UtilityWork> = [],
+    /// How many workers wait at `hands`, or are about to, and have not been promised a utility.
+    free: u64 = 0,
+    most_free: u64 = 0,
 }
+
+/// So many workers of a room wait for another utility after one has ended, and so long. A loop that calls one after the
+/// other then needs neither a new task nor the broker for each.
+priv const MOST_FREE: u64 = 2
+priv const FREE_NS: u64 = 20_000_000
+/// A worker that waits has given its place back (`ShellUtilities.give_back_task`) but holds a thread, and the places are
+/// there so that threads remain for tasks that others wait for. So none waits where the host allows few: usual are 254.
+priv const THREADS_TO_SPARE: u64 = 128
 
 struct UtilityTasks {
     board: std.sync.Shared<std.sync.Mutex<UtilityBoard>>,
     work: std.sync.Shared<std.sync.Channel<UtilityNotice>>,
+    /// Utilities for the free workers, one for each that was taken off `free`.
+    hands: std.sync.Shared<std.sync.Channel<omb_shell_base.TaskId>>,
 }
 
 fn UtilityTasks.new() -> UtilityTasks {
-    UtilityTasks { board: std.sync.Shared.new_mutex(UtilityBoard {}), work: std.sync.Shared.new(std.sync.Channel.unbounded<UtilityNotice>()) }
+    UtilityTasks {
+        board: std.sync.Shared.new_mutex(UtilityBoard {}), work: std.sync.Shared.new(std.sync.Channel.unbounded<UtilityNotice>()),
+        hands: std.sync.Shared.new(std.sync.Channel.unbounded<omb_shell_base.TaskId>()),
+    }
 }
 
-fn UtilityTasks.share(j: UtilityTasks) -> UtilityTasks { UtilityTasks { board: j.board.share(), work: j.work.share() } }
+fn UtilityTasks.share(j: UtilityTasks) -> UtilityTasks { UtilityTasks { board: j.board.share(), work: j.work.share(), hands: j.hands.share() } }
 
 /// Programs are watched from now on, by a task of their own until `Spawner.dismiss_watcher`. Without one the shell does it.
 fn UtilityTasks.watch_programs(j: UtilityTasks, turn: u64) { let _ = j.work.with({ c => c.send(.Start { id: watcher_id(turn) }) }) }
@@ -76,10 +92,11 @@ fn UtilityTasks.watch_programs(j: UtilityTasks, turn: u64) { let _ = j.work.with
 fn UtilityTasks.close(j: UtilityTasks) {
     j.board.with_mutex { mut b => for job in b.jobs.view_linear() { job.cancel.cancel() } }
     j.work.with { c => c.close() }
+    j.hands.with { c => c.close() }
 }
 
 fn UtilityTasks.release(move j: UtilityTasks) needs { omb_shell_base.Fds, ShellUtilities } {
-    let UtilityTasks { board, work } = move j
+    let UtilityTasks { board, work, hands } = move j
     std.sync.Shared.release_mutex_with(move board) { move b =>
         let UtilityBoard { jobs, pending, .. } = move b
         jobs.drain_with { move job =>
@@ -89,6 +106,7 @@ fn UtilityTasks.release(move j: UtilityTasks) needs { omb_shell_base.Fds, ShellU
         for own in pending { own.call.close(); ShellUtilities.give_back_task() }
     }
     std.sync.Shared.release_with(move work) { move c => c.release() }
+    std.sync.Shared.release_with(move hands) { move c => c.release() }
 }
 
 fn release_utility_tasks(move j: Option<UtilityTasks>) needs { omb_shell_base.Fds, ShellUtilities } {
@@ -98,14 +116,17 @@ fn release_utility_tasks(move j: Option<UtilityTasks>) needs { omb_shell_base.Fd
 fn UtilityTasks.start(j: UtilityTasks, name: str, inv: omb_shell_base.Invocation) -> omb_shell_base.TaskId needs { omb_shell_base.Fds, ShellUtilities } fails { omb_vfs.VfsError } {
     let call = UtilityCall { name: name.clone(), argv: inv.argv.to_vec(), env: inv.env.to_owned(), cwd: inv.cwd.to_vec(), stdio: inv.stdio, extra: inv.extra_fds.to_vec(), umask: inv.umask, tag: inv.tag }
     if !ShellUtilities.try_take_task() { call.close(); fail omb_vfs.VfsError.os(std.os.EAGAIN) }
-    let id = j.board.with_mutex { mut b =>
+    let (id, is_free) = j.board.with_mutex { mut b =>
         let id = omb_shell_base.TaskId { raw: b.next }
         b.next += 1
         b.jobs.push_linear(UtilityJob { id, cancel: std.tasks.CancelSource.new() })
         b.pending.push(UtilityWork { id, call: UtilityCall { task: id, ..call.clone() } })
-        id
+        let is_free = b.free > 0
+        if is_free { b.free -= 1 }
+        (id, is_free)
     }
-    if j.work.with({ c => c.send(.Start { id }) }) is .Err(_) {
+    let is_sent = if is_free { j.hands.with({ c => c.send(id) }) is .Ok(_) } else { j.work.with({ c => c.send(.Start { id }) }) is .Ok(_) }
+    if !is_sent {
         j.forget(id)
         j.clear_pending(id)
         fail omb_vfs.cancelled()
@@ -181,6 +202,8 @@ fn serve_utility_tasks_unless_inline(j: UtilityTasks, creator: i64)
 /// Runs per room only when utilities were enabled. A finished worker is joined promptly; the
 /// scope cannot return while any child still uses the room's streams or VFS.
 fn serve_utility_tasks(j: UtilityTasks) needs { ShellUtilities, omb_shell_sys.Spawner, omb_shell_base.Bells, omb_shell_base.Fds, std.tasks.Tasks, omb_shell_sys.Sys } {
+    let most_free = if std.tasks.Tasks.carrier_limit() >= THREADS_TO_SPARE { MOST_FREE } else { 0 }
+    j.board.with_mutex { mut b => b.most_free = most_free }
     scope {
         let children = Vec.new_linear<UtilityChild>()
         while j.work.with({ c => omb_utils.wait_recv(c) }) is .Some(msg) {
@@ -213,13 +236,37 @@ priv const FIRST_WATCHER: u64 = 1 << 63
 
 /// Runs a utility, or lets programs write while the shell itself is busy.
 priv fn run_broker_task(j: UtilityTasks, serial: u64, creator: i64) needs { ShellUtilities, omb_shell_sys.Spawner, omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_sys.Sys } {
-    if serial < FIRST_WATCHER { return run_utility_task(j, serial, creator) }
-    // Inline it would keep the broker from everything else.
-    if omb_shell_sys.Sys.gettid() != creator { omb_shell_sys.Spawner.watch_trees(std.u64.MAX - serial) }
+    let is_inline = omb_shell_sys.Sys.gettid() == creator
+    if serial < FIRST_WATCHER {
+        let next: Option<u64> = .Some(serial)
+        while next is .Some(one) { next = if run_utility_task(j, one, creator) { j.next_for_free() } else { .None } }
+    } else if !is_inline {
+        // Inline it would keep the broker from everything else.
+        omb_shell_sys.Spawner.watch_trees(std.u64.MAX - serial)
+    }
     let _ = j.work.with({ c => c.send(.Done { id: omb_shell_base.TaskId { raw: serial } }) })
 }
 
-priv fn run_utility_task(j: UtilityTasks, serial: u64, creator: i64) needs { ShellUtilities, omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_sys.Sys } {
+/// What a worker that counts as free does next. `None`: it has waited long enough.
+priv fn UtilityTasks.next_for_free(j: UtilityTasks) -> Option<u64> {
+    loop {
+        match j.hands.with({ c => omb_utils.wait_recv_timeout(c, FREE_NS) }) {
+            .Ok(id) => return .Some(id.raw),
+            .Err(why) => if why == .Closed { return .None },
+        }
+        // While one is free that nobody was promised, this one can go. Otherwise a utility is on its way, unless another
+        // worker that has become free meanwhile takes it. Then this one is free again, and looks after the next wait.
+        let may_go = j.board.with_mutex { mut b =>
+            let any = b.free > 0
+            if any { b.free -= 1 }
+            any
+        }
+        if may_go { return .None }
+    }
+}
+
+/// Whether the worker counts as free now.
+priv fn run_utility_task(j: UtilityTasks, serial: u64, creator: i64) -> bool needs { ShellUtilities, omb_shell_base.Bells, omb_shell_base.Fds, omb_shell_sys.Sys } {
     let id = omb_shell_base.TaskId { raw: serial }
     let call = j.board.with_mutex { mut b =>
         if b.pending.find_index({ item => item.id == id }) is .Some(i) { b.pending.try_remove(i) } else { Option<UtilityWork>.None }
@@ -239,7 +286,14 @@ priv fn run_utility_task(j: UtilityTasks, serial: u64, creator: i64) needs { She
         cancel.close()
     }
     if call is .Some(work) { work.call.close(); ShellUtilities.give_back_task() }
+    let may_wait = omb_shell_sys.Sys.gettid() != creator
+    let is_free = false
     let bell: Option<omb_shell_base.Waker> = j.board.with_mutex { mut b =>
+        // With the status, so that whoever starts the next utility at once finds this worker.
+        if may_wait && b.free < b.most_free {
+            b.free += 1
+            is_free = true
+        }
         let .Some(i) = b.jobs.find_index({ job => job.id == id }) else { return .None }
         let .Some(job) = move b.jobs.try_remove(i) else { return .None }
         job.status = .Some(code)
@@ -248,5 +302,5 @@ priv fn run_utility_task(j: UtilityTasks, serial: u64, creator: i64) needs { She
         wake
     }
     if bell is .Some(w) { omb_shell_base.Bells.ring(w) }
-    let _ = j.work.with({ c => c.send(.Done { id }) })
+    is_free
 }

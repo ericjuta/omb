@@ -1,6 +1,6 @@
 # Parity of omb_builtins_jq
 
-Port of `jq.rs` and `jq-help.txt` in upstream's `crates/builtins` (omp 19.8.11). The language is `omb_jaq`, whose own differences are in `../jaq/PARITY.md`.
+Port of `jq.rs` and `jq-help.txt` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11). The language is `omb_jaq`, whose own differences are in `../jaq/PARITY.md`.
 
 ## What the shell changes
 

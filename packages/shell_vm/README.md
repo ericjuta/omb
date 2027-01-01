@@ -23,7 +23,7 @@ s.close()
 
 `Shell.step` never waits. It runs the processes of the shell in turn and says why it stopped. After `Blocked` ask `Control.poll_runnable` when to go on, and wait on the shell's own bell, `Control.waker`: descriptors and alarms are left with that one, and a bell that only follows it hears of them when somebody waits there. After `Yield` look at the bell too (`Bells.wait` with a timeout of 0), or a loop that never blocks hides that a program ended. `Shell` is linear: `close` ends it with all it still runs.
 
-A live snapshot (`Shell.externalize`) contains versioned execution frames. The CLI does not persist these to disk or session JSONL. Worker copies use `Shell.copy_state`, which omits running frames and jobs. When a copied function has an older compiled-code blob, restore with `drop_frames: true` recompiles its source. A full snapshot of an older layout is refused before its body is decoded. A caller can then restore without frames: old runs end with status 255 and are not replayed.
+A live snapshot (`Shell.externalize`) contains versioned execution frames. The CLI does not persist these to disk or session JSONL. Worker copies use `Shell.copy_state`, which omits running frames and lists the jobs as those of another shell (`RestoreOpts.copies`). When a copied function has an older compiled-code blob, restore with `drop_frames: true` recompiles its source. A full snapshot of an older layout is refused before its body is decoded. A caller can then restore without frames: old runs end with status 255 and are not replayed.
 
 - Whoever calls it provides `Machine`: the services of `omb_shell_base`, `omb_shell_sys.Sys`, `Dialect` and `Editor`.
 - `Control` may be used from other tasks: `cancel`, `signal`, `pause`, `resume`. Whoever asked for one releases it.
@@ -34,7 +34,7 @@ A live snapshot (`Shell.externalize`) contains versioned execution frames. The C
 
 ## One shell for many commands
 
-`session.blood` has what a host needs for that; `omb_shell_host` is one. `reset_streams` gives the next command new standard streams, `keep_vars` and `put_back_vars` hide variables for one command, and `mark_boundary` after each command keeps the state for `copy_state`, from which `Shell.restore` with `drop_frames` starts a copy, also while the first shell runs. `changed_state` and `adopt_changes` bring back what the copy changed.
+`session.blood` has what a host needs for that; `omb_shell_host` is one. `reset_streams` gives the next command new standard streams, `keep_vars` and `put_back_vars` hide variables for one command, and `mark_boundary` after each command keeps the state for `copy_state`, from which `Shell.restore` with `drop_frames` starts a copy, also while the first shell runs. `changed_state` and `adopt_changes` bring back what the copy changed. The copy lists the jobs of the first shell; the host carries `take_job_ends` of the one to `job_ended_elsewhere` of the other, and says `lose_elsewhere` when the first shell ends.
 
 ## Storing a running shell
 

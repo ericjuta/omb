@@ -1,6 +1,6 @@
 # Parity with upstream `packages/coding-agent`, `src/lsp`
 
-Upstream is omp 19.8.11.
+Upstream is omp 19.9.1.
 
 | Upstream | Here | Checked by |
 |---|---|---|
@@ -13,7 +13,7 @@ Upstream is omp 19.8.11.
 | `utils.ts`, `uri.ts`, `format-options.ts` | `text`, `places`, `uri`, `disk_text` | `oracle_tests` |
 | `tool.ts`, `workspace-diagnostics.ts`, the prompt | `tool*`, `reload`, `workspace_checks`, `prompts` (generated) | `tool_tests` |
 
-`fixtures/words.jsonl` holds 1,339 answers of upstream's own functions: applying edits, overlaps, diagnostics, symbols, code actions, hovers, columns, indents, workspace edits and addresses. Upstream's tests start its servers inside of Bun and could not be replayed; those about finding servers and the most important of the others were written again with `fixtures/server.py`.
+`fixtures/words.jsonl` holds 1,351 answers of upstream's own functions: applying edits, overlaps, diagnostics, symbols, code actions, hovers, columns, indents, workspace edits and addresses. Upstream's tests start its servers inside of Bun and could not be replayed; those about finding servers and the most important of the others were written again with `fixtures/server.py`.
 
 ## Missing
 
@@ -36,6 +36,7 @@ Upstream is omp 19.8.11.
 - The project's `.venv` comes first in the `PATH` only for a server that the project brings. omp does that for all, and then a `node` or `python` of the project runs in place of yours. For pyright, name the environment in `pyrightconfig.json` or allow the project's own pyright.
 - `PATH` entries that are relative do not count.
 - After a no, the next start of omb asks again. To be left alone, set `lsp.enabled` to `false`, or turn off single servers as above; the question says both.
+- After `reload` a server whose definition changed is ended at once, also when the user has not allowed the new one yet. Servers of other projects stay, as in omp.
 - **No server, linter or checker gets keys.** omp gives them its whole environment. In omb they get what a command of `bash` gets, so nothing that comes from the project's `.env` files, and also not the variables with keys and logins of model providers, web search and the other services that omb uses (the names in `models.yml` too, and `AWS_ACCESS_KEY_ID` and its like), nor any that begin with `OMB_`, `OMP_`, `PI_` or `MNEMOPI_`. Others stay: `GH_TOKEN` and `GITHUB_TOKEN`, which omb reads for pages of GitHub, and `NPM_TOKEN` belong to your own tools, and `OTEL_EXPORTER_OTLP_HEADERS` to telemetry. omp's `lsp.json` has no place for variables, so none can be given back there.
 - `diagnostics` with `file: "*"` runs `cargo check`, `tsc`, `go build` or `pyright`, so it asks for permission like a command. omp treats it as reading. The project's own `tsc` runs only when you have allowed the project's own TypeScript server; otherwise the one on your `PATH`.
 
@@ -62,5 +63,5 @@ Upstream is omp 19.8.11.
 
 ## Not proven
 
-- Real language servers and linters: only `fixtures/server.py` and small stand-ins for `biome` and `swiftlint` were run. What is special to rust-analyzer, TypeScript, Go and `rustup` was read from upstream and is tested in parts without them.
+- Real language servers and linters: only `fixtures/server.py` and small stand-ins for `biome` and `swiftlint` were run. What is special to rust-analyzer, TypeScript, Go and `rustup` was read from upstream and is tested in parts without them, among them the start of rust-analyzer without the proxy of `rustup` and the note about a file that is in no crate.
 - Large projects, and a server that sends more than omb can read for minutes.

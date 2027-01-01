@@ -1,6 +1,6 @@
 # omb_stats parity
 
-Ports upstream `packages/stats` (`@oh-my-pi/omp-stats`) at 19.8.11. Fixtures were recorded with Bun 1.5.0 (SQLite 3.54.1).
+Ports upstream `packages/stats` (`@oh-my-pi/omp-stats`) at 19.9.1. Fixtures were recorded with Bun 1.5.0 (SQLite 3.54.1).
 
 ## Shape
 

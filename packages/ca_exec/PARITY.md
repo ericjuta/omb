@@ -1,11 +1,14 @@
 # Parity with upstream `packages/coding-agent`, slice A4
 
-omp 19.8.11, and of 19.9.1:
+Compared with omp 19.9.1; fixtures without a word about it were recorded from 19.8.11. What 19.9.1 changed here:
 
 - `d99605fb`, `1e420971`: a `bash` call with `name` and `ready` is an error when its service fails before it is ready. One that ends with status 0, that was ready before, or that has no `ready` is not.
 - `2c4119b0`: `wait` shows a job's own output or a file it writes, and never what crosses one of its pipes. Its address (`proc://<id>/streams/<n>`) still reads it.
 - What a kill and a `wait` say (`job_results`): how a killed job ended, with its last output, or that it still runs and that its end will be told; the agent of a pool's batch; the pictures of a result; nothing about jobs of `/tan`, and nothing about the silence of an agent, which has no output. `fixtures/job_results.txt` was recorded from 19.9.1.
 - `bash` tells of a shorter time only when the call named a time. The fields of `ready` have no descriptions of their own but `host`.
+- `450e905e`, `f230255e`: a call beside another one that leaves jobs running ends with `[jobs invisible to later bash calls' wait, jobs and %N]`. Later calls are in the shell of the other call, which does not know those jobs. With the installed bash no call knows the jobs of another, and nothing is said.
+- A call beside another one that has changed nothing in the shell does not say any more that its state was not kept. With the installed bash it is always said, since nobody looks what has changed.
+- `17c1ce4b`: on macOS, which has no `C.UTF-8`, commands get `C` for every part of the locale but the characters, which are `en_US.UTF-8`. Tested on Linux by the variables only.
 - The recordings of `output_meta`, `rewrites` and `file_changes` are the same from both versions.
 - **Fewer questions about critical commands (`#24201`): nothing changes in omb.** omp no longer asks about a line that consists of its own tool commands, such as `write notes.md "rm -rf /"`. omb has no tool commands: in its shell such a line starts a program. omp's 21 patterns are the same in both versions, and it goes on asking about `o2ctl`. So every command that omb asked about before it still asks about.
 
@@ -150,7 +153,7 @@ A result of the embedded shell has `shellEngine: "embedded"` in its details, a f
 
 - Kept between commands: variables with their attributes, functions, aliases, `shopt` and `set -o` options, `umask`, the directory. Not kept: `set -e`, `-x`, `-v`, traps, the job table, open descriptors, history, and variables bash manages (`SECONDS`, `RANDOM`, `DIRSTACK`, ..).
 - A command that replaces the shell (`exec`), kills it or sets its own `EXIT` trap leaves the state as it was before.
-- Two commands at once: the second starts from a copy of the state, and what it sets is always lost. Upstream can merge it. Both say so in the result.
+- Two commands at once: the second starts from a copy of the state, and what it sets is always lost, which the result says. The embedded shell and upstream take it over.
 - What a background process prints after its command has ended is read and thrown away, so that it can go on writing.
 - A reader that takes no output holds the command up, but never past its limit or a stop; what it did not take is then dropped.
 - Stopping a command asks with `TERM` first and kills after a pause. Its processes are held with `STOP` while they are looked for. Both engines do this with the same code (`omb_shell_sys.Ending`).

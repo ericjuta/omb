@@ -1,6 +1,6 @@
 # Parity of omb_ca_journal
 
-Port of `commit/selective/journal.ts` in `packages/coding-agent`.
+Port of `commit/selective/journal.ts` in `packages/coding-agent` of omp 19.9.1.
 
 ## Differs
 

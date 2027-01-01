@@ -1,6 +1,6 @@
 # Parity of omb_builtins_host
 
-Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules of upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. MIT, as upstream.
+Port of `host.rs`, `openfile.rs`, `stdio.rs`, `speech.rs` and the shared modules of upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64. MIT, as upstream.
 
 ## Different on purpose
 

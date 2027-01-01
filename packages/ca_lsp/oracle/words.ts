@@ -21,6 +21,7 @@ const put = (name: string, text: string) => {
 for (const f of ["utils", "edits", "format-options", "uri"]) put(`lsp/${f}.ts`, fs.readFileSync(`${SRC}/lsp/${f}.ts`, "utf8"));
 put("lsp/types.ts", "export {};");
 put("utils/lang-from-path.ts", "export const detectLanguageId = () => 'plaintext';");
+put("commit/selective/journal.ts", "export const readSnapshot = async () => undefined;");
 put("tools/tool-errors.ts", "export class ToolError extends Error { name = 'ToolError' }");
 put(
 	"tools/path-utils.ts",
@@ -165,6 +166,28 @@ fs.writeFileSync(`${S}/files/a.ts`, SOURCE);
 for (const spec of ["target", "target#2", "target#9", "TARGET", "targetValue", "missing", "#priv", "$x", "x", "über", "Target#1", "arg", "(target", "target#0", ""]) {
 	record("find", { spec }, await attempt(() => utils.findSymbolInFile(`${S}/files/a.ts`, spec)));
 	for (const line of [1, 2, 3, 4, 5, 6, 99]) record("column", { line, spec }, await attempt(() => utils.resolveSymbolColumn(`${S}/files/a.ts`, line, spec || undefined)));
+}
+// Where a name is when it is not on the line that was asked about.
+const DATA = `const key = "${"abcdef01".repeat(1000)}";\nundefine();\n`;
+const MISSES: [string, number, string][] = [
+	["run();\nstop();\n", 2, "run"],
+	["run();\n\nrun();\n\nrun(); run();\n\nrun();\nrun();", 6, "run"],
+	["run();\nrunner();\n\nrerun();\n", 3, "run"],
+	["RUNNER();\n\nRUN();\n", 2, "run"],
+	["RUN();\n\n\nrun();\n", 2, "run"],
+	["run();\n\nrun();\n", 10, "run"],
+	["\n\nrun();\n", 1, "run#2"],
+	["def test_real_packet_counts():\n", 1, "test_real"],
+	["rerun();\n\n\nTestRunner();\n", 3, "run"],
+	["const café = 1;\n", 1, "ca"],
+	["x\n  (foo) => bar\n", 1, ") =>"],
+	[DATA, 1, "def"],
+];
+fs.mkdirSync(`${S}/misses`);
+for (const [i, [content, line, spec]] of MISSES.entries()) {
+	const file = `${S}/misses/${i}`;
+	fs.writeFileSync(file, content);
+	record("miss", { content, line, spec }, await attempt(() => utils.resolveSymbolColumn(file, line, spec)));
 }
 for (const [line, around] of [[1, 1], [3, 1], [7, 2], [9, 1], [2, 0]]) record("around", { line, around }, await utils.readLocationContext(`${S}/files/a.ts`, line, around));
 

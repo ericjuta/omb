@@ -1,6 +1,6 @@
 # omb_ca_contract_data parity
 
-Ports the data that every coding-agent package shares, from upstream `packages/coding-agent` at 19.8.11, and the functions on it: session records and migrations, session events, tool details, `session/messages.ts`, `session/transcript/*`, `tools/streaming-output.ts`, `tools/output-meta-format.ts`, `utils/render-utils.ts`, `thinking/levels.ts`, `tiny/message-preproc.ts`, `modes/magic-keywords.ts`, `task/{task-details,types,steps,yield-sections,result-summary,session-observer-registry,workpool-yield}.ts` and the small files beside them. The functions of `packages/agent/src/compaction/messages.ts` that make and convert messages are here too.
+Ports the data that every coding-agent package shares, from upstream `packages/coding-agent` at 19.9.1, and the functions on it: session records and migrations, session events, tool details, `session/messages.ts`, `session/transcript/*`, `tools/streaming-output.ts`, `tools/output-meta-format.ts`, `utils/render-utils.ts`, `thinking/levels.ts`, `tiny/message-preproc.ts`, `modes/magic-keywords.ts`, `task/{task-details,types,steps,yield-sections,result-summary,session-observer-registry,workpool-yield}.ts` and the small files beside them. The functions of `packages/agent/src/compaction/messages.ts` that make and convert messages are here too.
 
 ## Left to other packages
 
@@ -15,6 +15,13 @@ Ports the data that every coding-agent package shares, from upstream `packages/c
 | `formatCompactQuota` in `advisor-config-types.ts` | the advisor | it needs usage reports of `ai`, not ported yet |
 | `CompactionOverride`, `CompactionMethodDef`, `ParsedCompactArgs` | compaction | nobody else uses them |
 | `streamTailUpdates` | the tools | it only joins `TailBuffer` with a tool's progress |
+
+Of 19.9.1 these have no reader in omb yet, and come with what uses them:
+
+- `shakeRewriteAt` on entries and messages, and its way through `convertToLlm`, with the shake of `omb_compaction` that sets it. An entry of omp keeps the member as it is.
+- `errorRequiresCompaction`: `message_from_entry` of `omb_compaction` is to pass over such a turn.
+- `threadId` of a session's header (ACP), `doses` of the sampling settings (`/dose`), `compactionBoundaries` of a subagent's progress (RPC). The first two stay in a session file that has them.
+- `LlmReader.takes_video` is for a model that reads videos (`takesVideoReferences`); no session sets it, because omb has no `video_read`.
 
 ## Another shape
 
@@ -61,9 +68,9 @@ Ports the data that every coding-agent package shares, from upstream `packages/c
 |---|---|---|
 | `records.txt`, `files.txt`, `title_slots.txt` | `sessions.ts` | 771 records, 44 files, 30 slots |
 | `output.txt` | `output.ts` | 2974 |
-| `details.txt` | `details.ts` | 6839 |
+| `details.txt` | `details.ts` | 6848 |
 | `conversation.txt` | `conversation.ts` | 3981 |
-| `facts.txt` | `facts.ts` | 6334 |
+| `facts.txt` | `facts.ts` | 8010 |
 | `tasks.txt` | `tasks.ts` | 2915 |
 | `upstream_tests.txt` | `record_tests.ts` | 332 |
 | `ask_todo.json` | `ask_todo.ts` | 42 forms, 7 fields with 10 answers each, 53 calls of `todo` |

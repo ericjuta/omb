@@ -1,6 +1,6 @@
 # Parity of omb_builtins
 
-Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno.rs`, `hostname.rs`, `id.rs`, `ifne.rs`, `isutf8.rs`, `nproc.rs`, `printenv.rs`, `sleep.rs`, `sponge.rs`, `tee.rs`, `ts.rs`, `uname.rs`, `uptime.rs`, `which.rs`, `whoami.rs` and `yes.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64 and macOS arm64. MIT, as upstream and as the uutils coreutils 0.8.0 most of these files come from.
+Port of `extras.rs`, `basename.rs`, `cat.rs`, `combine.rs`, `dirname.rs`, `errno.rs`, `hostname.rs`, `id.rs`, `ifne.rs`, `isutf8.rs`, `nproc.rs`, `printenv.rs`, `sleep.rs`, `sponge.rs`, `tee.rs`, `ts.rs`, `uname.rs`, `uptime.rs`, `which.rs`, `whoami.rs` and `yes.rs` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64 and macOS arm64. MIT, as upstream and as the uutils coreutils 0.8.0 most of these files come from.
 
 ## Different on purpose
 

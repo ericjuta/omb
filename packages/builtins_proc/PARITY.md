@@ -1,6 +1,6 @@
 # Parity of omb_builtins_proc
 
-Port of `ps.rs`, `top.rs`, `lsof.rs`, the Linux part of `lsof/` (`linux.rs`), `pgrep.rs`, `pkill.rs`, `pidwait.rs`, `proc_match.rs`, `proc_pattern.rs`, `proc_select.rs` and the Linux part of `proc_snapshot.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. The macOS and Windows branches are not ported: `pkill -I` and `pkill -l`, `-a` for ancestors, `-v` for `pkill`, BSD's messages and libproc, and `lsof`'s scanners of macOS and Windows.
+Port of `ps.rs`, `top.rs`, `lsof.rs`, the Linux part of `lsof/` (`linux.rs`), `pgrep.rs`, `pkill.rs`, `pidwait.rs`, `proc_match.rs`, `proc_pattern.rs`, `proc_select.rs` and the Linux part of `proc_snapshot.rs` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64. The macOS and Windows branches are not ported: `pkill -I` and `pkill -l`, `-a` for ancestors, `-v` for `pkill`, BSD's messages and libproc, and `lsof`'s scanners of macOS and Windows.
 
 ## Different on purpose
 
@@ -13,6 +13,7 @@ The shell's `kill` signals only what the shell started (`omb_shell_host/PARITY.m
 
 ## What the shell changes
 
+- As in 19.9.1 (`07f293077`), `pgrep` finds the process that runs it, the worker, unless `-A` is given; `pkill` and `pidwait` never do.
 - Native utilities run in the shell worker. "This process" is the worker: `-g 0` and `-s 0` mean the worker's group and session, and `-A` leaves out the worker's ancestors.
 - `ps` without selectors lists the processes of this process's terminal, or else of its session. The worker leads a session of its own without a terminal, so plain `ps` lists the worker alone; `ps -e`, `ps aux` and the selectors are not affected.
 - `ps` writes START in the zone of the shell's `TZ`, as `date` and `uptime` do; upstream reads the zone of its own process.

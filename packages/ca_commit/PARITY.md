@@ -1,6 +1,6 @@
 # Parity of omb_ca_commit
 
-Port of `commit/selective/` in `packages/coding-agent`: `attribution.ts`, `patch.ts`, `draft.ts`, `apply.ts` and `prelude-definition.ts`. The journal is in `omb_ca_journal`; the preludes and the approval are in `omb_ca_eval`.
+Port of `commit/selective/` in `packages/coding-agent` of omp 19.9.1: `attribution.ts`, `patch.ts`, `draft.ts`, `apply.ts` and `prelude-definition.ts`. The journal is in `omb_ca_journal`; the preludes and the approval are in `omb_ca_eval`.
 
 ## Differs
 

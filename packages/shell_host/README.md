@@ -26,7 +26,7 @@ fn work(hall: Hall) -> str needs { HallNeeds } {
 - `stop` ends a command with `TERM` or `KILL`, `stop_and_wait` with the one and a second later the other. Jobs of earlier commands go on.
 - `ShellSetup.judged` names commands that the user of the hall decides about: take them with `take_questions` and answer with `rule`. The shell asks after it has expanded the command, also in functions, substitutions and behind `command`; not for a path such as `/usr/bin/git`, nor for `exec git`.
 - `ShellSetup.through` names the program that asks about a judged command which a program starts and not the shell (`timeout 60 git ..`, `bash -c`): `Reroute` puts it in front of that command when the program starts, and in front of a shell that has such a command in reach, also through the scripts that it calls. The program then asks `Reroute.shell_start` how that shell starts. omb gives its own worker, `omb_ca_exec.run_guarded_command`.
-- `copy_state` gives the state at the end of the last command, also while the next one runs. A shell opened with it is a copy, and `adopt` gives the first one what the copy changed.
+- `copy_state` gives the state at the end of the last command, also while the next one runs. A shell opened with it is a copy, and `adopt` gives the first one what the copy changed. With the state comes the end of a pipe (`ShellSetup.hears`), on which the first shell tells the copy how each job ends: eight bytes, the number of the job's process and its status. Its end of file says that the first shell has gone.
 
 ## The shell of a whole process
 

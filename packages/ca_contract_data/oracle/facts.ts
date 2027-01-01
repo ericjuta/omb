@@ -89,6 +89,7 @@ for (const more of [
 ])
 	for (const attempt of [0, 2]) calls.call("resolveAssistantErrorPresentation", help.resolveAssistantErrorPresentation, answer([], more), attempt);
 
+for (const details of [null, {}, { async: 1 }, { async: { jobId: 5 } }, { async: { jobId: "" } }, { async: { jobId: "j1", state: "running" } }]) note("asyncJobId", [details], execution.asyncJobId(details));
 const states = [null, {}, { async: 1 }, { async: { state: 5 } }, ...["running", "completed", "failed", "cancelled", "x"].map(state => ({ async: { state } }))];
 for (const details of states) {
 	note("asyncJobState", [details], execution.asyncJobState(details));
@@ -135,6 +136,12 @@ for (let i = 0; i < 300; i++) {
 	calls.call("canonicalizeMessage", show.canonicalizeMessage, given);
 	for (const prose of [true, false]) calls.call("formatThinkingForDisplay", show.formatThinkingForDisplay, given, prose);
 }
+const headlines = new Dice(5);
+const HEADS = ["**Checking the cache**", "**Plan", "**", "*", "\n", "\n", "\n\n", " ", "**Reading…**", "**Done. ..**", "** x**", "**a** b", "**a**b**", "**é**", "****", "**.**", "I look.", "\r\n"];
+for (let i = 0; i < 240; i++) {
+	const given = i < 60 ? "\n**Checking the cache**\n\n**Reading… files…**\n".slice(0, i) : headlines.text(HEADS, 7);
+	note("thinkingHeadlines", [given], show.thinkingHeadlines(given));
+}
 const speed = new ThinkingSpeedTracker();
 const meter = new ThinkingRateMeter(speed);
 let now = 0;
@@ -157,6 +164,7 @@ for (let i = 0; i < 80; i++) {
 	const given = dice.text(["<inject>", "</inject>", "a", " ", "\n", "b\u001b[0m"], 7);
 	note("splitBtwInject", [given], splitBtwInject(given));
 	note("getBtwInject", [given], btw.getBtwInject(given));
+	note("getBtwInject", [given, " use\ttabs \n"], btw.getBtwInject(given, " use\ttabs \n"));
 }
 
 const METHODS = ["remote", "snapcompact", "handoff", "soft", "spotlight", "shake", "smolscan", "none"];
@@ -248,6 +256,7 @@ for (const at of [null, ...shapes.values()].slice(0, 45) as ({ provider: string;
 		if (level !== "auto") attempt("resolveThinkingLevelForModel", [at, level], () => levels.resolveThinkingLevelForModel(m, level as never));
 		attempt("resolveConfiguredThinkingLevel", [at, level], () => levels.resolveConfiguredThinkingLevel(m, level as never));
 		attempt("automaticThinkingLevel", [at, level], () => levels.automaticThinkingLevel(m, level as never));
+		for (const most of ["minimal", "medium", "persistent"]) attempt("resolveThinkingLevelForModelWithinCeiling", [at, level, most], () => levels.resolveThinkingLevelForModelWithinCeiling(m, level as never, most as never));
 		const other = dice.pick(LEVELS);
 		attempt("newSessionThinkingLevel", [at, level, other], () => levels.newSessionThinkingLevel(m, level as never, other as never));
 	}

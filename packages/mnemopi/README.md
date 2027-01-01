@@ -1,6 +1,6 @@
 # omb_mnemopi
 
-The memory engine of omp: it keeps what an agent learns in an SQLite file and finds it again by words, by vectors, by age and by weight. A port of upstream `packages/mnemopi` at 19.8.11 (`6259f67`). `PARITY.md` says what differs.
+The memory engine of omp: it keeps what an agent learns in an SQLite file and finds it again by words, by vectors, by age and by weight. A port of upstream `packages/mnemopi` at 19.9.1. `PARITY.md` says what differs.
 
 ```blood
 let m = Mnemopi.open("/work/memory.db", MemoryOptions { session_id: "bank-a" })?

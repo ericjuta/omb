@@ -23,14 +23,18 @@ Of the scheduler and the commands, upstream's functions that name a source of ba
 
 The session that wrote the scheduler had seen upstream's versions of three things before it was clear that they are on the list: the text of `time`, the `RETURN` trap and how often a `CHLD` trap runs. Another session that never opened upstream wrote them (`hooks.blood`), from the manual and the output of bash.
 
-## Taken from 19.9 before the pin moves
+## Taken from 19.9.1
 
-The pin is 19.8.11. These changes of 19.9 are here already. Some of them are in functions that were not opened, see above: of those only the lines that the commits change were read, and what stands here was written over this engine and compared with bash 5.3.
+The comparisons below are with 19.8.11. What 19.9.1 changed since in these files was gone through, and this is here. Some of them are in functions that were not opened, see above: of those only the lines that the commits change were read, and what stands here was written over this engine and compared with bash 5.3.
 
 - `4b1047f97b` and `1666bd12f1`: a job that is a subshell runs it itself, so `kill $!`, its traps and `wait` meet the subshell. The number of a pipeline is that of its last command, also when that is no program; `kill` of it finds nobody once that command has ended. A number reaches one process, and `%1` the whole job. `!` before a job changes nothing but that `set -e` lets the job fail, and `lastpipe` does not hold for it. `CONT` lets a stopped process go on also when it is trapped.
 - `180ba0581b`, `b846829188` and `ddb8b7ec60`, for hosts with `end_orphan_jobs`: what a subshell or a job left running is judged also when the job was one that the host tracked, once that has ended. The reader of a `>( .. )` and a coprocess read on to the end of their input, unless they loop and never looked at it. A trap that is due or runs is finished first.
 
   One thing is not upstream's. A signal that ends a job goes on to what the job waited for (`Shell.pass_on`): in `{ server | tee log; :; } &`, upstream's `kill $!` leaves both programs running, as bash does, with nothing left to name them. Here they get the signal too, and so do the traps of a subshell in the job. Jobs that the job started itself do not.
+
+- `6e0d1cca`, `86cc3cb4`, `4e697e6e`, `7587c2f1` and `1e6fb2c3`: a copy of a shell knows the jobs of that shell (`elsewhere.blood`, written from upstream's tests and the descriptions of its types). Those that still run are left out of `jobs`; `jobs %1` shows one with `(from another session)`, and `wait`, `fg`, `bg`, `kill %1` and `disown` say that it runs in another session. One that has ended is a job of the copy, which can wait for it. The copy's own jobs are numbered after all of them.
+
+  Three things are not upstream's. `kill` of such a job's process number is refused, as of every process that the shell did not start. How a signal ended such a job is shown by its status (`Exit 143`), not in words. And a job whose shell has gone has ended with status 137.
 
 ## Checked against bash 5.3
 

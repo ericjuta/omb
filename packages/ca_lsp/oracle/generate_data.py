@@ -43,8 +43,9 @@ def language_ids():
     source = open(SRC + "utils/lang-from-path.ts").read()
     table = source[source.index("EXTENSION_LANG") : source.index("/** Final segment")]
     by_language = {}
-    for extension, language in re.findall(r'^\t(\w+): \["[^"]+", "([^"]+)"\]', table, re.M):
-        by_language.setdefault(language, []).append(extension)
+    shared = dict(re.findall(r'^const (\w+): readonly \[string, string\] = \["[^"]+", "([^"]+)"\]', source, re.M))
+    for extension, language, name in re.findall(r'^\t(\w+): (?:\["[^"]+", "([^"]+)"\]|([A-Z]+),)', table, re.M):
+        by_language.setdefault(language or shared[name], []).append(extension)
     out = open("language_id.blood").read()
     head = out[: out.index("    match extension {\n")] + "    match extension {\n"
     for language, extensions in by_language.items():

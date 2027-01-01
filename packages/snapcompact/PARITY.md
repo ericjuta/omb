@@ -38,7 +38,7 @@ All 82 tests of `test/snapcompact.test.ts` are ported, none is dropped. Several 
 - "draws Gemini 4 …" also asks for `~google/gemini-hydrogen-latest`, which upstream's catalogue does not have. Its test passes there because a missing model gets the same shape. That row is left out.
 - "packs antialiased black ink at two bits" is about the renderer, and `omb_natives_media` compares the depth of each of its 440 frames.
 
-`oracle/record.ts` records upstream's answers, with a renderer that hashes what it is asked to draw. `fixtures/recorded.jsonl.gz` (seed 7, 8 rounds, with the change of `fc0296d02` in upstream's `snapcompact.ts`) has 488 lines, among them shapes, prices and budgets of every bundled model, and chains of three compactions with every view of the result. `oracle_tests.blood` compares each byte. Of the models it takes every 16th, because all of them take more than a minute; one run with all of them had no difference.
+`oracle/record.ts` records upstream's answers, with a renderer that hashes what it is asked to draw. `fixtures/recorded.jsonl.gz` (seed 7, 8 rounds, with the change of `fc0296d02` in upstream's `snapcompact.ts`) has 491 lines, those of the models from 19.9.1, among them shapes, prices and budgets of every bundled model, and chains of three compactions with every view of the result. `oracle_tests.blood` compares each byte. Of the models it takes every 16th, because all of them take more than a minute; one run with all of them had no difference.
 
 A larger recording of 1580 lines (seed 1, 60 rounds) is not kept. Two of its lines differed, both by the empty texts described above.
 

@@ -1,6 +1,6 @@
 # Parity of omb_builtins_clean
 
-Counterparts of `strings.rs`, `column.rs` and `env.rs` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64, and of the part of `ls.rs` that reads `LS_COLORS`.
+Counterparts of `strings.rs`, `column.rs` and `env.rs` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64, and of the part of `ls.rs` that reads `LS_COLORS`.
 
 ## Written without upstream's source
 

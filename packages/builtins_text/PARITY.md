@@ -1,6 +1,6 @@
 # Parity of omb_builtins_text
 
-Port of the files named like the utilities in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. Upstream is MIT. Most of these files are themselves ports of uutils coreutils 0.8.0, whose notice is in `LICENSE-uutils-MIT`; `cmp`, `diff`, `md5`, `nl` and `shasum` are omp's own.
+Port of the files named like the utilities in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64. Upstream is MIT. Most of these files are themselves ports of uutils coreutils 0.8.0, whose notice is in `LICENSE-uutils-MIT`; `cmp`, `diff`, `md5`, `nl` and `shasum` are omp's own.
 
 ## Written without upstream's source
 

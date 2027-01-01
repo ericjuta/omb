@@ -1,13 +1,15 @@
 # omb_builtins_search parity
 
-Port of `grep.rs`, `rg.rs`, `fd.rs`, `fd/exec.rs`, `find.rs`, `xargs.rs` and `flock.rs` of `crates/builtins` (omp 19.8.11) for Linux and macOS.
+Port of `grep.rs`, `rg.rs`, `fd.rs`, `fd/exec.rs`, `find.rs`, `xargs.rs` and `flock.rs` of `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11) for Linux and macOS.
 
 `find` and `xargs` follow uutils findutils 0.8.0 ([LICENSE-uutils](LICENSE-uutils)). The globs, the overrides and the file types follow the crates `globset` 0.4.22 and `ignore` 0.4.35 ([LICENSE-ripgrep](LICENSE-ripgrep)), the times of `find -printf` the crate `chrono` ([LICENSE-chrono](LICENSE-chrono)). `flock` is written from the manual page of util-linux and from what the program and upstream's tests say; nobody read the code of either. Its help text is that of util-linux's `flock.c`, which is under the MIT licence ([LICENSE-flock](LICENSE-flock)).
 
 ## Behaviour
 
 - Commands (`fd -x`, `find -exec`, `xargs`, `flock`, the programs of `rg -z`) run through `CommandRunner`, which the shell provides.
-- `grep` and `rg` show what they find in a named file while they search it, and end at the size that the file had when they opened it. Lines that something appends meanwhile are not searched, also when it is the output itself (`rg x f | tee -a f`). Upstream reads to the end and prints after that.
+- `grep` and `rg` show what they find in a named file while they search it, and end at the size that the file had when they opened it. Lines that something appends meanwhile are not searched, also when it is the output itself (`rg x f | tee -a f`). Upstream reads to the end and prints after that. Standard input is read to its end, as GNU grep does.
+- `rg` searches whatever is named and is no directory: also a pipe (`rg x <(command)`), a FIFO and a device, as ripgrep 15 does. Upstream passes over them without a word. Below a directory both search regular files only.
+- `rg --files-without-match` ends with status 1 when it has listed a file and with 0 when it has not, as upstream does. ripgrep 15 does it the other way round.
 - `rg -z` searches compressed files one after the other. `--line-buffered` and `rg -z` use one worker.
 - `rg -E` with an encoding of more than one byte for a character decodes the input at once, up to 256 MiB. Upstream does it in pieces.
 - `find -printf` with a width above 65,535 refuses the format. Upstream panics and reports an internal error.

@@ -1,6 +1,6 @@
 # Parity with upstream `crates/iso`
 
-Upstream is `6259f67`. Every Linux backend and every public item is ported.
+Upstream is that of omp 19.9.1, where only Windows has changed since 19.8.11 (`6259f67`). Every Linux backend and every public item is ported.
 
 On macOS `LinuxReflink` clones files with `clonefile` and `Rcopy` is the portable fallback. There is no separate `Apfs` backend. Open-descriptor `FICLONE`, overlay mounts and lazy no-follow unmounts are unavailable.
 

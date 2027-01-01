@@ -1,6 +1,6 @@
 # Parity of omb_ca_settings_view
 
-Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11, with the settings of 19.9.1. Fixtures were recorded from 19.8.11 with Bun 1.5.0.
+Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.9.1. Fixtures were recorded from it with Bun 1.5.0.
 
 | Upstream | Here | Checked by |
 |---|---|---|
@@ -17,7 +17,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 
 - **Where a value comes from** stands before the description of a setting that is not at its default: the user's file, the project, `--config` or this session. omp only colors it. The fixtures are compared without these sentences.
 - **A setting that omb does not use yet** is dim and says so, and can be changed all the same, because omp reads the same file. The list is `packages/ca_settings/unused.blood`; `scripts/unused-settings` makes it from the code and fails when the two differ. When the user has made one stricter than the default, the program also says so at the start, once for each value.
-- **Settings that omb words or sets otherwise**, such as `tools.textToolCalls`, show omb's own label, description and default. They are listed in `packages/ca_settings/oracle/own_words.json`. The recorded pictures have the settings of 19.8.11: `fixtures/recorded_settings.json` says how those here differ from them, and `as_upstream` in `screen_tests` puts the old ones in their place. A new entry of `own_words.json`, or a setting that a later omp changes, needs a row there.
+- **Settings that omb words or sets otherwise**, such as `tools.textToolCalls`, show omb's own label, description and default. They are listed in `packages/ca_settings/oracle/own_words.json`. The recorded pictures have omp's: `fixtures/recorded_settings.json` holds those, and `as_upstream` in `screen_tests` puts them in the place of omb's. A new entry of `own_words.json` needs a row there.
 - **The choices of `tui.resizeScrollback`** say in words of omb's own what is erased, also that the shell's output goes with it.
 - **Delete resets** the selected setting to its default. In a terminal omp can only clear texts.
 - **A change takes the place of what a flag or a command has set for the session**, as in omp, but only once it is saved: when that failed, or somebody else was faster, the session's value stays. When the project or a `--config` file would then allow the agent more than what was just saved, the session keeps to the saved value by itself, and the screen says so. Resetting a rule for the agent, such as `session.maxCost`, leaves the session's: `--max-cost` still holds. In omp it goes too.
@@ -47,7 +47,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 
 ## The same as omp, though it surprises
 
-- A search for "dark theme" chooses "Codex Daybreak Blue" first, and Enter switches that setting; "Dark Theme" is the row below. The search finds the words in descriptions too, and shows the page with the best match first. omp 19.8.11 does the same (`fixtures/screens.jsonl`, "search for a theme").
+- A search for "dark theme" chooses "Codex Daybreak Blue" first, and Enter switches that setting; "Dark Theme" is the row below. The search finds the words in descriptions too, and shows the page with the best match first. omp does the same (`fixtures/screens.jsonl`, "search for a theme").
 
 ## Missing
 

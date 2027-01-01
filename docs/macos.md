@@ -48,7 +48,7 @@ cd omb
 
 If `docs/macos.md` is missing, use the branch that contains this guide. For the port branch, run `git switch macos-arm64-port`.
 
-Run these commands at the root of the checkout. Blood's cache can exceed 10 GB. One build can use over 16 GB of memory. Avoid other builds while it runs.
+Run these commands at the root of the checkout. Blood's cache can exceed 10 GB. The build needs 22 GiB of memory on Linux and has not been measured on a Mac. With less, macOS compresses memory and adds swap, and the build can be slow or fail. Avoid other builds while it runs.
 
 ```sh
 export PATH="$HOME/.cache/omb:$PATH"
@@ -56,7 +56,7 @@ export BLOOD_CC="$(xcrun --find clang)"
 export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0
 blood pkg fetch
 mkdir -p out
-blood build omb.main -o out/omb --dev --opt=1
+blood build omb.main -o out/omb
 ./out/omb --version
 ```
 

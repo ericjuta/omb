@@ -1,8 +1,8 @@
 # Parity of omb_ca_files
 
-Upstream: omp 19.8.11 (6259f67), `packages/coding-agent/src`; the folder `edit` is that of 19.9.1.
+Upstream: omp 19.9.1, `packages/coding-agent/src`.
 
-The answers to 1433 calls in 42 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
+The answers to 1455 calls in 42 scenarios are the same as upstream's: text, failure, details and the files left behind. The fields `displayContent`, `oldText` and `newText` of the details are not compared.
 
 ## Not done yet
 
@@ -11,14 +11,15 @@ Each of these is refused by an error that names it, unless the table says otherw
 | Missing | Upstream |
 | --- | --- |
 | a browser as the last way to draw a page of a PDF: the answer names `pdftoppm` and `mutool` instead | `read-pdf.ts` |
-| `video_read`: a model that has this tool gets the preview grid like every other, and no reference to the video | `tools/video-read.ts` |
+| a video as a video, for models with `video_read` or that see videos: they get the preview grid like every other, also of a video from the web no more than its type, and are not told that it is too large to send | `tools/read.ts`, `session/provider-media.ts` |
+| telling the user why a file that he named with `@` was not attached; the model reads it in the file's place, as in 19.8.11 | `utils/file-mentions.ts` |
+| the hint that a path which is gone may stand in the archive of a `snapcompact` | `session/snapcompact-recovery.ts` |
 | folders behind an address that is no file, and members of nested archives | `tools/grep.ts`, `url-filesystem.ts` |
 | questions about a picture of the web, whose `?q=` belongs to the address | `read.ts` |
 | bytes from an address (only text) | `read.ts` |
 | edits of files on another machine | `edit/remote-mirror.ts` |
 | the code of an executable (`tool:main`, `tool:imports`): only its headers are shown, and the answer says so where upstream offers its disassembler | `tools/read-binary.ts`, `disasm/*` |
 | previews while the arguments of an edit still arrive | `edit/index.ts` |
-| `editedPaths` in the details of an edit, by which a summary of the conversation lists the files that a patch has changed; nothing in omb reads it yet | `edit/index.ts`, `agent/src/compaction/utils.ts` |
 | writing through an extension after the disk refused | `file-write-fallback.ts` |
 | `ast_grep` and `ast_edit` on addresses that no file is behind | `tools/ast-*.ts` |
 | grammars that omb does not contain are not downloaded; the answer says which files were left out | `tools/ast-*.ts` |
@@ -39,8 +40,8 @@ Terminal rendering belongs to the terminal interface.
 - **A write waits for an earlier `grep` or `glob` of its folder in the same message.** For ordering, a recursive search names the folder itself. For approvals, it keeps its separate tree key. A search of `src` does not delay a write in `src2`.
 - **The text of a conflict is judged as its file.** `read` of `conflict://N` asks as a read of the file with the conflict does. omp judges the address, which is in no folder. `write` of `conflict://*` asks about every file with a known conflict, once the calls before it in the same message have ended, because one of them may find more. Both `conflict://N` and `conflict://*` can change only files the gate judged. A later read cannot add a file to that set, even if it was empty.
 - **A missing file is not looked for in a restricted folder.** When a file is not there, `read` and `edit` take the only one with that name below the working directory, but in no mode one in a restricted folder. omp takes that one too, and has asked about the name as written, if at all.
-- **A line counts as seen only when the model gets it** (omp since `5b0768e45`, after 19.8.11). `read`, `grep` and `ast_grep` record a version with no line seen and say where their rows are (`output_rows.blood`); what a long result loses in its middle cannot be edited then. 19.8.11 counts every row that the tool has made. The tags of `ast_edit` allow no line that was not seen before either, because its preview shows parts of lines; omp, also at 19.9.0, allows all lines of the file under them.
-- **A program gets a whole page of the web** (omp since `09fc02f9f5`, in 19.8.15). `read` of an address in a cell or a tool command gives all lines, also of a range; a program gets no notices, so in 19.8.11 it takes the first 300 lines or 50 KB for the page. The model still gets those and the notice.
+- **`:transcript` is off** until the user turns `read.transcripts` on, a setting of omb's own that a project cannot turn on: each transcript is one more billed request with the recording in it. omp always offers it when a model that hears is active or set for the role `vision` or `default`.
+- The tags of `ast_edit` allow no line that was not seen before either, because its preview shows parts of lines; omp, also at 19.9.0, allows all lines of the file under them.
 - A file is replaced at once by a finished new one. Upstream empties and fills it, so a crash can leave half of it.
 - Writing into an archive keeps the archive's own permissions. A directory, pipe or device named like an archive is refused in words.
 - The list of an archive's members is read again on every call; upstream keeps some.
@@ -111,12 +112,14 @@ Ported, by upstream file:
 | `tools/read-local-image` | only its cases for SVG are taken from it; pictures in other formats are in the recorded scenarios |
 | `tools/read-image-question` | attachments; the key of a program that embeds the agent; levels of thinking with a model named `a:max`, which `omb_ca_models` tests |
 | `utils/image-question` | the limit on cost and the journal, which `omb_ca_session` tests with `SideRequests.Session` |
-| `tools/read-video` | the brightness of the second picture in the grid |
+| `tools/read-video` | the brightness of the second picture in the grid; videos that are sent as videos |
+| `tools/native-media` (19.9.1) | everything about videos that are sent as videos; that of `omb_ai` on the wire |
+| `tools/search-url-paths` (19.9.1) | drive letters |
 | `edit/auto-repair`, `edit-auto-repair-region` | the count of requests to the model |
 | `edit-auto-repair-cost-gate` | limits on cost, the journal and repeated requests, which belong to `omb_ca_session.SideRequests.Session` |
 | `edit-magic` (19.9.1) | the choice of the model by a role in a whole session; the journal, which `omb_ca_session` tests; one session at the provider for all turns about a file: here each request opens its own and closes it, so the Antigravity CLI starts again for each turn |
 | `edit-payload-scope` (19.9.1) | the names of a git directory on Windows |
-| `edit-internal-url-targets` (19.9.1) | `editedPaths`; previews of arguments that still arrive; the question about a move in the modes patch and apply_patch |
+| `edit-internal-url-targets` (19.9.1) | previews of arguments that still arrive; the question about a move in the modes patch and apply_patch |
 | `edit-blackbox` | the edit modes other than replace |
 | `cursor-exec` | what the program wires together in upstream (`bridgeToolMap`, wrappers of extensions, tools made for one call); the order of requests and their answers on the wire, which `omb_ai_agents` tests; resources of MCP servers; added context; the advisor; a `todo` tool, which is not ported |
 | `cursor-todo-persistence` | the session file and the card, which belong to `omb_ca_session` and the terminal interface; a session without a list |

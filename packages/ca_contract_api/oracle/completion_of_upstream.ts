@@ -11,7 +11,7 @@ import * as completion from "@oh-my-pi/pi-coding-agent/internal-urls/completion"
 import { parseCfgUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-url";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
-import { splitUrlScheme } from "@oh-my-pi/pi-coding-agent/internal-urls/url-scheme";
+import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import { cursorAppearance } from "@oh-my-pi/pi-coding-agent/tools/cursor-appearance";
 import { parseHelpUrl } from "@oh-my-pi/pi-coding-agent/tools/doc-topics";

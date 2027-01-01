@@ -143,11 +143,11 @@ export PATH="$HOME/.cache/omb:$PATH"
 export BLOOD_CACHE_MAX_GB=0 SOURCE_DATE_EPOCH=0
 blood pkg fetch
 mkdir -p out
-blood build omb.main -o out/omb --dev --opt=1
+blood build omb.main -o out/omb
 ./out/omb --version
 ```
 
-The build needs more than Blood's default 10 GB cache. `BLOOD_CACHE_MAX_GB=0` stops Blood from deleting files during the build. Run one build at a time.
+The build needs 22 GiB of free memory and swap together, with one job as with eight, and takes about 11 minutes on eight processors. `scripts/install` checks that first, builds, tests the program and installs it. The build also needs more than Blood's default 10 GB cache. `BLOOD_CACHE_MAX_GB=0` stops Blood from deleting files during the build. Run one build at a time.
 
 For tests, install `lld` with `ld.lld` on `PATH`, rsync and [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0). Some tests compare their results with Bun.
 

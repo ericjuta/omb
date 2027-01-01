@@ -11,7 +11,8 @@ import { canonical, digest, FIXED_NOW, withoutDerived } from "./common";
 import { withoutClaudeCode } from "./identity";
 
 const [source, out = path.join(import.meta.dir, "../fixtures/calls.txt"), keep = "12"] = process.argv.slice(2);
-const recordedAt = (await Bun.file(source!).stat()).mtimeMs;
+// The recorder runs the tests on that day.
+const recordedAt = FIXED_NOW;
 const lines = new Set<string>();
 const counts = new Map<string, number>();
 const made = new Map<string, Map<string, number>>();

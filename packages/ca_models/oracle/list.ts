@@ -18,6 +18,8 @@ const models = providers.flatMap(p => [...getBundledModels(p)]);
 const items = B.buildBrowserItems(models);
 const byKey = new Map(items.map((i: any) => [i.selector, i]));
 const lines: string[] = [];
+/** omb strikes a price out with U+0336 behind each character; upstream hands its renderers a span. */
+const plain = (text: any): string => (Array.isArray(text) ? text.map(plain).join("") : typeof text === "string" ? text : text.s === "strike" ? plain(text.t).replace(/./gu, "$&\u0336") : plain(text.t));
 const keep = 15;
 
 let state = Number(process.argv[4] ?? 7) >>> 0;
@@ -58,10 +60,10 @@ for (let round = 0; round < Number(process.argv[3] ?? 12); round++) {
 const seen = new Set<string>();
 for (const { model, selector } of items) {
 	const next = B.nextPriceChange(model);
-	const shape = `${B.previewPrice(model)}|${next}|${model.pricingStatus}`;
+	const shape = `${plain(B.previewPrice(model))}|${next}|${model.pricingStatus}`;
 	if (seen.has(shape)) continue;
 	seen.add(shape);
-	lines.push(JSON.stringify([selector, B.isFreeModel(model), B.formatCostPair(model), B.pickerPrice(model), B.formatCostDetail(model), B.previewPrice(model), Number.isFinite(next) ? next : null]));
+	lines.push(JSON.stringify([selector, B.isFreeModel(model), plain(B.formatCostPair(model)), plain(B.pickerPrice(model)), plain(B.formatCostDetail(model)), plain(B.previewPrice(model)), Number.isFinite(next) ? next : null]));
 }
 for (const n of [0, 0.001, 1e-7, 1.5e-9, 1.234567e-12, 0.005, 0.01, 0.014, 0.015, 0.125, 1, 1.005, 2.5, 3.14159, 9.999, 10, 10.25, 12.34, 99.95, 100, 100.5, 1234.5, -1, Number.NaN, Number.POSITIVE_INFINITY]) lines.push(JSON.stringify({ leg: String(n), text: B.formatCostLeg(n) }));
 for (const p of ["amazon-bedrock", "anthropic", "x", "", "llama.cpp", "a b_c", "--x", "é-ß", "-", "--..", "a--b-c"]) lines.push(JSON.stringify({ mark: p, text: B.defaultProviderMark(p).text }));

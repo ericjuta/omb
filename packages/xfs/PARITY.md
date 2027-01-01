@@ -1,6 +1,6 @@
 # omb_xfs parity
 
-Port of `crates/xfs` (omp 19.8.11) for Linux and macOS. The PCRE2 matcher of `grep/pcre.rs` is the package `omb_pcre2`, and Rust's `regex` is `omb_regex_rs`. `grep_regex/` follows the crate `grep-regex` 0.1.15 by Andrew Gallant (Unlicense or MIT).
+Port of `crates/xfs` (omp 19.9.1) for Linux and macOS. The PCRE2 matcher of `grep/pcre.rs` is the package `omb_pcre2`, and Rust's `regex` is `omb_regex_rs`. `grep_regex/` follows the crate `grep-regex` 0.1.15 by Andrew Gallant (Unlicense or MIT).
 
 ## Missing
 

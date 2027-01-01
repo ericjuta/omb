@@ -1,6 +1,6 @@
 # Parity of omb_builtins_stream
 
-Port of `sed.rs`, `sd.rs` and `awk/` in upstream's `crates/builtins` (omp 19.8.11), for Linux x86_64. Upstream is MIT. `sed.rs` is itself a port of uutils sed 0.1.1 and `sd.rs` one of sd 1.0.0; `awk/` follows GoAWK 1.32. Their notices are in `LICENSE-uutils-sed-MIT`, `LICENSE-sd-MIT` and `LICENSE-goawk-MIT`.
+Port of `sed.rs`, `sd.rs` and `awk/` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), for Linux x86_64. Upstream is MIT. `sed.rs` is itself a port of uutils sed 0.1.1 and `sd.rs` one of sd 1.0.0; `awk/` follows GoAWK 1.32. Their notices are in `LICENSE-uutils-sed-MIT`, `LICENSE-sd-MIT` and `LICENSE-goawk-MIT`.
 
 ## Differences
 

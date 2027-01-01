@@ -29,7 +29,7 @@ Nothing of the Linux code. Two groups of tests need the engine and belong to the
 - A program gets the descriptors that the shell gives it and no other: what omb itself was started with, such as the lock of a script, stops there. Upstream has no such step, so there a new interpreter can see more than a waiting one.
 - On Linux, `HostFiles.Native` keeps an open directory alive while `omb_vfs.list_open_directory` gets its entries. Only the current directory name and the listing cross the utility bridge. The descriptor number stays with the owner.
 - Waiting for a tree to exit sleeps on the pidfds instead of looking 20 times a second.
-- The pool of warm interpreters belongs to a spawner, not to the process. It compares whole environments instead of digests.
+- The pool of warm interpreters belongs to a spawner, not to the process. It compares whole environments instead of digests. As in 19.9.1 (`d63472d8b`, `c0eafcb95`), the shim of a version manager such as mise gets no waiting interpreter: it could be of another version than the directory of the command asks for.
 - `TermiosGuard` and `NativeTerminal` put the modes back when they are closed. Upstream also does that on a panic; Blood ends the process then.
 - `open_pty` opens both sides close-on-exec from the start. `openpty` leaves a moment in which another thread's child inherits them.
 - A `/proc` directory that fails half way through is taken as failed; upstream uses the entries before the failure for errors other than `ENOENT` and `ESRCH`.

@@ -11,7 +11,7 @@ import { formatFileMatches } from "@oh-my-pi/pi-coding-agent/tools/grouped-file-
 import { parseLineRanges, selectorLineRanges } from "@oh-my-pi/pi-coding-agent/tools/line-ranges";
 import * as meta from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import * as out from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
-import { splitUrlScheme } from "@oh-my-pi/pi-coding-agent/internal-urls/url-scheme";
+import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { Calls, Dice } from "./calls";
 
 const calls = new Calls();

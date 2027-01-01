@@ -9,6 +9,8 @@
 
 `task.ts` and `addresses.ts` run upstream's own code from its published package. They run only inside of `scripts/offline`: an agent that starts by mistake would send requests with whatever login upstream finds, such as the role of a machine at AWS. Its sessions may start no agents either.
 
+`addresses.jsonl` was recorded from 19.8.11 with the `session/transcript-view.ts` of 19.9.1 in place of its own, the only part of these answers that changed. `views.ts` of `ca_sessions` was run in the same way.
+
 `S` is a new directory outside the repository:
 
 ```sh

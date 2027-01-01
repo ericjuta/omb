@@ -1,7 +1,9 @@
 /// When the dashboard ingests, and what it tells the pages meanwhile (`/api/events`).
 ///
 /// No page waits for ingest. [[LiveMachine.start]] asks for a sync of everything; after that a changed
-/// transcript is synced shortly after it is written. Each batch that changes stored rows moves
+/// transcript is synced shortly after it is written. macOS reports no write through a descriptor that the
+/// writer keeps open, as a running session does, and a sync can skip a file that it could not read: so the
+/// transcripts of the last day are looked at every second while a page is open. Each batch that changes stored rows moves
 /// [[LiveStatus.version]] on, though not too often, and open pages fetch again. A sync that changes
 /// nothing leaves the version alone.
 ///
@@ -21,6 +23,10 @@ priv const VERSION_THROTTLE_MS: u64 = 1000
 priv const SYNCING_VERSION_THROTTLE_MS: u64 = 15000
 /// After a failed sync. Usually another process held the lock.
 priv const SYNC_RETRY_MS: u64 = 10000
+/// Between two looks at the recently written transcripts.
+priv const POLL_INTERVAL_MS: u64 = 1000
+/// Transcripts written so long ago are not looked at. They wait for the watcher or the next full sync.
+const POLL_WINDOW_MS: f64 = 86400000.0
 /// Between two statuses that tell only of progress.
 priv const PROGRESS_THROTTLE_MS: u64 = 150
 
@@ -28,9 +34,9 @@ priv const PROGRESS_THROTTLE_MS: u64 = 150
 pub struct SyncJob { pub files: Option<Vec<str>> }
 
 @derive(Copy, std.Eq, std.Show)
-priv enum LiveTimer { FullSync, Debounce, MaxWait, Version, Progress, Retry }
+priv enum LiveTimer { FullSync, Debounce, MaxWait, Version, Progress, Retry, Poll }
 
-priv const LIVE_TIMERS: [LiveTimer; 6] = [.FullSync, .Debounce, .MaxWait, .Version, .Progress, .Retry]
+priv const LIVE_TIMERS: [LiveTimer; 7] = [.FullSync, .Debounce, .MaxWait, .Version, .Progress, .Retry, .Poll]
 
 /// How a sync ended.
 pub enum SyncOutcome {
@@ -39,6 +45,20 @@ pub enum SyncOutcome {
     /// It was told to stop.
     Stopped,
 }
+
+/// A transcript that is looked at.
+struct PolledFile {
+    /// The file's time when its rows were stored, 0 before the first time. Only a sync that worked changes it.
+    stored_ms: f64,
+    /// From when on a sync that was asked for and has not stored it counts as having skipped it.
+    retry_at: Option<u64> = .None,
+    /// How long that took. It doubles while syncs go on skipping the file.
+    retry_ms: u64 = 0,
+}
+
+/// What a look at a file found.
+@derive(Copy, std.Eq, std.Show)
+pub enum SeenFile { Written(f64), Gone, Unreadable }
 
 /// `now` is always in milliseconds of a clock that never goes back.
 pub struct LiveMachine {
@@ -53,12 +73,15 @@ pub struct LiveMachine {
     data_version: Option<i64> = .None,
     started: bool = false,
     /// When each timer fires, in the order of `LIVE_TIMERS`.
-    timers: [Option<u64>; 6] = [.None, .None, .None, .None, .None, .None],
+    timers: [Option<u64>; 7] = [.None, .None, .None, .None, .None, .None, .None],
     last_version_at: Option<u64> = .None,
     /// What the retry timer asks for.
     retry: Option<SyncJob> = .None,
     /// Written transcripts that wait for the debounce.
     written: std.OrderedMap<str, ()> = std.OrderedMap.new<str, ()>(),
+    polled: std.OrderedMap<str, PolledFile> = std.OrderedMap.new<str, PolledFile>(),
+    /// A page listens.
+    has_pages: bool = false,
     queue_all: bool = false,
     queued: std.OrderedMap<str, ()> = std.OrderedMap.new<str, ()>(),
     has_queue: bool = false,
@@ -81,7 +104,7 @@ fn LiveMachine.status(m: LiveMachine) -> LiveStatus {
 fn LiveMachine.frame(m: LiveMachine) -> str { omb_wire.encode(m.status()) }
 
 priv fn timer_at(t: LiveTimer) -> u64 {
-    match t { .FullSync => 0, .Debounce => 1, .MaxWait => 2, .Version => 3, .Progress => 4, .Retry => 5 }
+    match t { .FullSync => 0, .Debounce => 1, .MaxWait => 2, .Version => 3, .Progress => 4, .Retry => 5, .Poll => 6 }
 }
 
 fn LiveMachine.is_armed(m: LiveMachine, t: LiveTimer) -> bool { m.timers[timer_at(t)] is .Some(_) }
@@ -101,6 +124,7 @@ fn LiveMachine.next_timer(m: LiveMachine) -> Option<(LiveTimer, u64)> {
 fn LiveMachine.start(mut m: LiveMachine) {
     if m.started { return }
     m.started = true
+    if m.has_pages { arm(mut m, .Poll, 0) }
     // The end of each full sync arms the timer for the next.
     m.request_sync(.None)
 }
@@ -110,6 +134,7 @@ fn LiveMachine.stop(mut m: LiveMachine) {
     for t in LIVE_TIMERS { disarm(mut m, t) }
     m.retry = .None
     m.written = std.OrderedMap.new()
+    m.polled = std.OrderedMap.new()
     clear_queue(mut m)
     if m.job is .Some(_) {
         // Nobody took it.
@@ -175,10 +200,15 @@ fn LiveMachine.progress(mut m: LiveMachine, p: SyncProgress, now: u64) {
 }
 
 /// The sync under way ended. `data_version` is what SQLite says now, `wall` the time of day, and
-/// `hours` how many hours of sums wait.
-fn LiveMachine.finish(mut m: LiveMachine, job: SyncJob, outcome: SyncOutcome, data_version: Option<i64>, hours: Option<f64>, now: u64, wall: f64) {
+/// `hours` how many hours of sums wait. `stored` has the times at which the files of the sync were read, or those of
+/// the last day.
+fn LiveMachine.finish(mut m: LiveMachine, job: SyncJob, outcome: SyncOutcome, data_version: Option<i64>, hours: Option<f64>, now: u64, wall: f64, stored: [(str, f64)] = []) {
     match outcome {
         .Done { processed } => {
+            for (file, at) in stored {
+                let known = m.polled.get_cloned(file)
+                if !(known is .Some(p) && p.stored_ms == at) { m.polled.insert(file.clone(), PolledFile { stored_ms: at }) }
+            }
             m.sync.phase = .Idle
             if m.visible { m.sync.processed = processed }
             m.sync.last_synced_at = .Some(wall)
@@ -254,6 +284,50 @@ fn LiveMachine.file_written(mut m: LiveMachine, path: str, now: u64) {
     if !m.is_armed(.MaxWait) { arm(mut m, .MaxWait, now + WATCH_MAX_WAIT_MS) }
 }
 
+/// Whether a page listens. Without one nothing is looked at; the first look after one comes finds what was missed.
+fn LiveMachine.set_pages(mut m: LiveMachine, some: bool) {
+    if some == m.has_pages { return }
+    m.has_pages = some
+    if !some { disarm(mut m, .Poll) } else if m.started { arm(mut m, .Poll, 0) }
+}
+
+/// A sync for what a look finds would take the place of a full one that failed and is to be repeated. Later looks find
+/// it too.
+priv fn LiveMachine.is_busy(m: LiveMachine) -> bool { m.syncing || m.is_armed(.Retry) }
+
+/// The files to look at now that the timer for it has fired. [[LiveMachine.files_seen]] says what was found.
+fn LiveMachine.begin_look(mut m: LiveMachine, now: u64) -> Vec<str> {
+    arm(mut m, .Poll, now + POLL_INTERVAL_MS)
+    if m.is_busy() { [] } else { m.polled.keys() }
+}
+
+/// Syncs the files that were written after their rows were stored, and looks no more at old ones and those that are gone.
+fn LiveMachine.files_seen(mut m: LiveMachine, seen: [(str, SeenFile)], now: u64, wall: f64) {
+    let changed: Vec<str> = []
+    for (file, found) in seen {
+        // Of a write that the watcher saw the debounce decides.
+        if m.written.contains(file) { continue }
+        let .Some(p) = m.polled.get_cloned(file) else { continue }
+        match found {
+            .Gone => { let _ = m.polled.remove(file) },
+            .Unreadable => {},
+            .Written(at) => {
+                let is_stored = at == p.stored_ms
+                if at < wall - POLL_WINDOW_MS && (is_stored || p.retry_at is .Some(_)) { let _ = m.polled.remove(file) }
+                else if !is_stored && now >= (p.retry_at ?? 0) { changed.push(file.clone()) }
+            },
+        }
+    }
+    if changed.is_empty() || m.is_busy() || !m.started { return }
+    for file in changed {
+        let .Some(p) = m.polled.get_cloned(file) else { continue }
+        p.retry_ms = if p.retry_ms > 0 { std.num.min(p.retry_ms * 2, FULL_SYNC_INTERVAL_MS) } else { SYNC_RETRY_MS }
+        p.retry_at = .Some(now + p.retry_ms)
+        m.polled.insert(file.clone(), p)
+    }
+    m.request_sync(.Some(changed))
+}
+
 /// Fires what is due, the earliest first. `hours` is how many hours of sums wait, for when the version moves.
 fn LiveMachine.tick(mut m: LiveMachine, now: u64, hours: Option<f64>) {
     while m.next_timer() is .Some((t, at)) {
@@ -265,11 +339,15 @@ fn LiveMachine.tick(mut m: LiveMachine, now: u64, hours: Option<f64>) {
                 disarm(mut m, .Debounce)
                 disarm(mut m, .MaxWait)
                 let files = m.written.keys()
+                // Looked at before anything of it is stored too, so that a sync that skips it is repeated.
+                for f in files { if !m.polled.contains(f) { m.polled.insert(f.clone(), PolledFile { stored_ms: 0.0 }) } }
                 m.written = std.OrderedMap.new()
                 m.request_sync(.Some(files))
             },
             .Version => m.advance_version(hours, now),
             .Progress => m.emit(),
+            // Whoever can read files takes this one before, with `begin_look`.
+            .Poll => { let _ = m.begin_look(now) },
             .Retry => { if std.mem.replace(mut m.retry, .None) is .Some(job) { m.request_sync(job.files.clone()) } },
         }
     }

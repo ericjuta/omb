@@ -1,6 +1,6 @@
 # Parity of omb_ca_memory
 
-Upstream is omp 19.8.11, `packages/coding-agent/src/{memory-backend,sharpshooter,mnemopi,hindsight,memories}`; `hindsight/operations.ts` and the warnings about mental models are those of 19.9.1. The fixtures were recorded with Bun 1.5.0.
+Upstream is omp 19.9.1, `packages/coding-agent/src/{memory-backend,sharpshooter,mnemopi,hindsight,memories}`. The fixtures were recorded with 19.8.11 and Bun 1.5.0; what has changed since, `hindsight/operations.ts` and the warnings about mental models, has tests of its own.
 
 ## What omp does, and what is here
 

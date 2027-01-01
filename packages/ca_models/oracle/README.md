@@ -16,10 +16,12 @@ They need the published package of upstream, whose sources are those of the pinn
 
 ```sh
 mkdir -p $S/home && cp packages/ca_models/oracle/*.ts $S && cd $S
-echo '{"private":true,"dependencies":{"@oh-my-pi/pi-coding-agent":"19.8.11"}}' > package.json && bun install
+echo '{"private":true,"dependencies":{"@oh-my-pi/pi-coding-agent":"19.9.1"}}' > package.json && bun install
 <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d \
 	XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h TZ=UTC bun --no-install resolve.ts resolve.jsonl
 ```
+
+omb names itself omp 19.8.11 still, so set that as the version in the `package.json` of each `@oh-my-pi` package before you record.
 
 Without `--no-install` Bun would fetch a newer release when `node_modules` is missing. A script stops before it loads anything of upstream when the home directory is not inside `ORACLE_SCRATCH`. Nothing is sent to a provider: requests fail, and the keys are made up.
 

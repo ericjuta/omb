@@ -1,6 +1,6 @@
 # omb_vfs parity
 
-Ports upstream `crates/vfs` at 19.8.11. No Linux behaviour is known to be missing. Windows code, including `msys.rs`, is not ported.
+Ports upstream `crates/vfs` at 19.9.1, which has changed since 19.8.11 only for Windows. No Linux behaviour is known to be missing. Windows code, including `msys.rs`, is not ported.
 
 ## Exports with another shape
 

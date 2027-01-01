@@ -1,6 +1,6 @@
 # omb_mnemopi parity
 
-Upstream `packages/mnemopi` 19.8.11 (`6259f67`), MIT. Every function of upstream's store, recall, consolidation, graph, facts, extraction, MCP server and command line is here, but for what follows.
+Upstream `packages/mnemopi` 19.9.1, MIT. Every function of upstream's store, recall, consolidation, graph, facts, extraction, MCP server and command line is here, but for what follows.
 
 ## Names
 

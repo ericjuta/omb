@@ -1,6 +1,6 @@
 # Parity of omb_ca_daemon
 
-Upstream: `packages/coding-agent/src/daemon` and `src/launch`, 19.8.11, and of 19.9.1:
+Upstream: `packages/coding-agent/src/daemon` and `src/launch`, compared with 19.9.1. What changed since 19.8.11:
 
 - `9c77e1e69e`, `95556b7f86`, `4c2c1a0454`: a stop sends `TERM` only to omb's shell when that is the main process of the service, on pipes or on a terminal. The shell tells everything that it runs, once, and stays until that has ended. When the time of the stop is up, everything that is left gets `KILL`.
 - `78f22f26`: the claim of a start names the started daemon and holds until that one has opened its door or has ended. The error for a daemon that does not answer names the process.

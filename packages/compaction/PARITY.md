@@ -40,7 +40,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 
 `fixtures/counter.txt` is recorded with Bun 1.5.0 by `oracle/counter.ts`, and `upstream_tests.blood` compares with it:
 
-- 167 messages, each counted in three ways, for 212 models: one for each combination of the settings that decide a count. The replies have every kind of reasoning, with every way to stop, made by the same model and by another one.
+- 167 messages, each counted in three ways, for 210 models (of 212; 2 are no longer in the catalogue): one for each combination of the settings that decide a count. The replies have every kind of reasoning, with every way to stop, made by the same model and by another one.
 - 200 generated sessions with resets, earlier compactions, branch summaries and calls that were cut off: the threshold, the cut point and all of the preparation. 150 of them have something to summarize, and in 132 the cut is inside a turn.
 - One conversation as text, in all 11 dialects, with and without its reasoning.
 

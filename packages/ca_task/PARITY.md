@@ -1,6 +1,21 @@
-# Parity with oh-my-pi 19.8.11, and 19.9.1 for `wait` and `proc://<id>/kill`
+# Parity with oh-my-pi 19.9.1
+
+Most recordings are of 19.8.11; those of `wait`, `proc://<id>/kill` and the views of `history://` are of 19.9.1.
 
 Same as upstream, compared with recordings of its code: the description of `task`; which calls are refused and why; how arguments are mended; `yield` with its schema, its answers and its counts of refusals; how parts of a result go together; the final result with its checks; the system prompt of an agent; spawn policy and tips; which agent of a work pool gets which item, with its texts, its status and its `yield`; what `history://` shows of a transcript for each `?detail=`, `?budget=` and `?turns=`, and the progress that `agent://` shows.
+
+## Taken from 19.9.1
+
+- `dc394569`, `af256d01`: an agent that used too many requests and rests beside a job is asked for its result at once, and the job goes to its parent. Before, the end of the job woke it for more requests. One that gives no result then is stopped.
+- `da4e2474`: a parent and its agents, or agents that asked each other in a ring, no longer wait for each other until the time is up: the last one to wait is told who waits for it (`omb_ca_registry`).
+- A prompt that is too long for the budget of `history://` no longer costs the messages that would fit (`omb_ca_sessions`).
+
+Not here:
+
+- `task.agentSpotlightOverrides`, because omb has no Spotlight.
+- `/reload` does not hand the parent's new rules, skills and context files to agents that run (`2a0fec02`). They have them after their next start.
+- `history://current/archive`, the calls and results that an archive of `snapcompact` covers (`c23fedf2`).
+- An agent of an earlier process does not go on, so nothing that 19.9.1 changed about that is here.
 
 ## On purpose
 

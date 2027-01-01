@@ -1,6 +1,6 @@
 # Parity of omb_builtins_tar
 
-Port of `tar.rs` in upstream's `crates/builtins` (omp 19.8.11), with the parts of the `tar` crate (tar-rs 0.4.46) that it uses: header fields, `Builder`, and the reading of `Archive::entries`. It targets Linux x86_64.
+Port of `tar.rs` in upstream's `crates/builtins` (omp 19.9.1; the recordings are of 19.8.11), with the parts of the `tar` crate (tar-rs 0.4.46) that it uses: header fields, `Builder`, and the reading of `Archive::entries`. It targets Linux x86_64.
 
 It runs inside the shell's worker, on archives from anywhere. Where upstream would write outside the extraction root, lose a file or miss that an archive is damaged, this `tar` does what GNU tar 1.35 does, or is stricter. "GNU" below means what `/usr/bin/tar` 1.35 did when it was run on the same archive on 2026-12-29.
 

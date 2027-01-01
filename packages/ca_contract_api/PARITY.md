@@ -1,6 +1,6 @@
 # omb_ca_contract_api parity
 
-Ports the interfaces that the packages of the coding agent share, from upstream `packages/coding-agent` at 19.8.11. `capability` and `cache_warmer` are those of 19.9.1.
+Ports the interfaces that the packages of the coding agent share, from upstream `packages/coding-agent` at 19.9.1.
 
 ## Ported
 
@@ -53,6 +53,7 @@ Ports the interfaces that the packages of the coding agent share, from upstream 
 - **`extensions/flags.ts`:** six lines over the extensions that are loaded; the extension host has them.
 - **`tools/tool-state.ts`:** a bag of objects of five packages. Each package keeps its own.
 - **`autocomplete/`, the rest** (mentions, emoji, models, prompt actions): not part of this slice.
+- **New in 19.9.1, for the packages that will use it:** of `AgentSessionHandle` `inheritableContext`, `renderTranscript`, `withdrawQueuedInput`, `preferredModel` and the answer of `reloadContext`; `getOwnerKey` of `ToolSession`; tool specs of a pinned head in `context-usage.ts` (omb counts the tools as they are now); `types.ts`' new events are in `extension_events.blood`, which the extension host's package owns.
 - **`fuzzyFind`:** `FileSearch` has no layer that searches yet.
 
 `tools/session-id.ts` is `ToolEnv.session_id`. `tools/approval-scope.ts` does nothing upstream. `extensibility/skill-tokens.ts` is in `omb_ca_util`.
