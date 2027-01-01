@@ -81,6 +81,8 @@ Of the commands (see also `fixtures/run_skips.txt`):
 - In `"${x["{1,2}"]}"` the braces stand between quotes here. bash takes them for unquoted and expands them.
 - In `[[ a[1<(2)] -eq 1 ]]` the `<(` begins a process substitution, and not a comparison.
 - `set -x` shows a `PS4` whose expansion runs a command, or fails, as it is written. The value of a list in `declare a=(..) b=$(..)` is shown after all words were expanded.
+- Some assignments cannot wait for a command: those of `cd`, `getopts`, `mapfile`, `printf %n`, `select`, `wait -p` and `{name}>`. When the variable is an integer one, or a reference to an element, and its value or subscript leads to a `$(..)`, they print `NAME: cannot run the command that this assignment needs`, give a status other than 0, and leave the variable as it was. bash runs the command.
+- The elements of an integer list are all evaluated before one is stored. A value that reads or changes another element of the same list, as in `declare -ai c=(1 2); c+=('c[0]++')`, sees and changes the list of before, and its change is lost; bash stores one element after the other.
 - With `PS4=$'\xff\xfe'` bash 5.3.15 aborts; this does not.
 - `mapfile` gives up at `EngineConfig.input_limit` bytes, as `read` does. The line before that one is stored, also with a callback; upstream leaves it out then.
 - In a directory that is gone, `cd .` fails and `cd ..` goes to the parent by its name. bash says so and stays, with `..` as its directory.

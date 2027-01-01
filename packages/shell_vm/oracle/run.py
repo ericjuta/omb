@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Scripts, and what bash 5.3 does with them: fixtures/run.txt and fixtures/run_signals.txt, or with
-`--builtins` fixtures/builtins.txt, with `--jobs` fixtures/job_control.txt.
+`--builtins` fixtures/builtins.txt, with `--jobs` fixtures/job_control.txt, with `--replays` fixtures/replays.txt.
 
-    BASH53=/path/to/bash oracle/run.py [--times N] [--only REGEX] [--show] [--builtins | --jobs]
+    BASH53=/path/to/bash oracle/run.py [--times N] [--only REGEX] [--show] [--builtins | --jobs | --replays]
 
 A record is script, 0x1f, output, 0x1f, exit status, 0x1f, option words, 0x1f, lines, 0x1e; no 0x1e
 after the last one. The shell was started as `bash OPTIONS -c SCRIPT` in an empty directory, with
@@ -20,6 +20,9 @@ nothing is written and the exit status is 1. `--only` runs the scripts that matc
 
 The scripts of builtin_cases.txt find the files of `TREE` in their directory, and those of job_cases.txt the
 programs of `KILLERS` too, which stop or end themselves. The umask is 022.
+
+`--replays` makes texts that mix expressions and assignments with command substitutions. The engine expands such a
+text anew after each substitution, and must neither do a thing twice nor take the value of another one.
 """
 import argparse
 import collections
@@ -282,6 +285,112 @@ class Generator:
         return " ".join(options), "\n".join(lines)
 
 
+class Replay:
+    """One script whose here-documents, lists and words are expanded in several goes. Those of a program are expanded
+    in its process, where assignments are lost, so here `read` takes them."""
+
+    REPORTED = ["i=1; cat <<EOF\n$((i+1)) $((60*60)) $((i+1)) $(echo x)\nEOF",
+                "i=1; a=($((i+1)) $((60*60)) $((i+1)) $(echo x)); echo ${a[@]}",
+                "x='a[$(echo 1)]'; a=(1 2); i=0; declare -i n; n='i++ + x'; echo $i $n",
+                "a=(1 2); declare -n r='a[$(echo x >>log; echo 1)]'; r=5; echo ${a[@]} $(cat log)",
+                "b=(1 2); x='b[$(echo x >>log; echo 1)]'; b[x]=5; echo ${b[@]} $(cat log)",
+                "x='a[$(echo 1)]'; a=(1 2); i=0; let 'i++ + x'; echo $i $?",
+                "x='a[$(echo 1)]'; a=(1 2); i=0; [[ 2 -eq 'i++ + x' ]]; echo $i $?",
+                "x='a[$(echo 1)]'; a=(1 2); i=0; [[ 'i++ + x' -eq 'i++ + x' ]]; echo $i $?",
+                "x='a[$(echo 1)]'; a=(1 2); declare -i n; for n in x 3 x+1; do echo $n; done",
+                "x='a[$(echo 1)]'; a=(1 2); [[ -v a[x] ]]; echo $?; test -v 'a[x+7]'; echo $?",
+                "x='a[$(echo 1)]'; a=(1 2); i=0; declare -ai b; read -a b <<< 'i++ x i++'; echo ${b[@]} $i",
+                "x='a[$(echo 1)]'; a=(1 2); i=0; declare -ai b='($(echo i++ >>log; echo 4) i++ x)'; echo ${b[@]} $i $(cat log)",
+                "i=0; sleep 0 & declare -a \"p=(\\$((i++)) \\${!:+p} z)\"; echo $i ${p[@]}",
+                "x='a[$(echo 1)]'; a=(1 2); declare -i n=1; n+='n++ + x'; echo $n",
+                "x='a[$(echo 1)]'; a=(1 2); declare -ai c=(4 5); c[0]+='c[0]++ + x'; echo ${c[@]}; c+=('i++' x 'i++ + x'); echo ${c[@]} $i",
+                "x='a[$(echo 1)]'; a=(1 2); declare -ai c=(1 2); c+=([0]+='c[0]++ + x'); echo ${c[@]}",
+                "x='a[$(echo 1)]'; a=(1 2); declare -Ai m=([k]=1); m+=([k]+='m[k]++ + x' [l]+=x); echo ${m[k]} ${m[l]}",
+                "a=(5 6); declare -n r='a[r]'; echo $((r)); echo after",
+                "a=(5 6); declare -n r='a[r]'; echo $r; echo after",
+                "a=(5 6); i=r; declare -n r='a[i]'; echo $r; echo after",
+                "e=; c=(4 5); c[$e]=8; c[$(:)]+=1; c[]=3; echo ${c[@]}",
+                "a=(5 6); declare -n r='a[@]'; echo $((r)) $((r+1)) $(echo x); echo after",
+                "a=(5 6); declare -n r='a[*]'; echo $((r)) $((r+1)) $(echo x); echo after",
+                "declare -A a=([@]=7 [k]=8); declare -n r='a[@]'; echo $((r)); echo after",
+                "for h in 1 2 3; do cat <<EOF\n$(($h*60)) $((h+1)) $(echo x >>log; echo 7) $(($h*60)) $((h+1))\nEOF\ndone; cat log"]
+
+    def __init__(self, index):
+        self.rnd = random.Random("replay %d/%d" % (SEED, index))
+        self.pick = self.rnd.choice
+        # From few expressions, since the second time one takes another way.
+        self.plain = [self.expression() for _ in range(4)]
+
+    def expression(self):
+        return self.pick(["i+1", "i*j", "60*60", "7", "07", "$h*60", "i++", "++j", "j+=2", "i>1?j:s", "s", "a[1]", "a[i-1]", "a[$i-1]", "a[1]++", "m[k]+1",
+                          "m[$k]", "i=j*2", "r", "r+1", "r=i+5", "r++", "q", "q=q+1", "${s}0+1", "${#s}+i", "2**3", "(i,j)", "d", "d=i+1", "u+1", "i==1&&j", "-i",
+                          "x1", "i++ + x1", "a[x1]", "a[x1]++", "t1", "t1=i", "a[i++]", "w1", "a[a[0]-5]"])
+
+    def command(self):
+        return self.pick(["$(echo x >>log; echo %d)", "$(echo x >>log; echo %d)", "`echo y >>log; echo %d`", "$(echo $((i+%d)))", "$(i=9; echo z >>log; echo $i%d)"]) % self.rnd.randrange(1, 9)
+
+    def piece(self):
+        k = self.rnd.randrange(20)
+        if k < 9:
+            return "$((%s))" % self.pick(self.plain)
+        if k < 13:
+            return self.command()
+        if k == 13:
+            return "$(($(echo x >>log; echo 4)+%s))" % self.pick(self.plain)
+        return self.pick(["${n:=1+2}", "${v:=w}", "${n:=i+1}", "${a[i-1]}", "${a[1+1]}", "${s:1:1+1}", "${s:i-1:2}", "${#a[@]}", "${t:-$((i+1))}", "${t:-$(echo x >>log; echo 5)}",
+                          "$i", "$j", "$r", "${m[k]}", "${a[$(echo x >>log; echo 1)]}", "${s:$(echo 1):2}"])
+
+    def pieces(self, between):
+        return between.join(self.piece() for _ in range(self.rnd.randrange(2, 7)))
+
+    def statement(self):
+        return self.pick([
+            lambda: "read -rd '' x <<EOF\n%s\n%s\nEOF\necho \"$x\"" % (self.pieces(" "), self.pieces(":")),
+            lambda: "read -r x <<EOF\n%s\nEOF\necho $x" % self.pieces(" "),
+            lambda: "b=(%s); echo \"${b[@]}\"" % self.pieces(" "),
+            lambda: "b=([i]=%s [$((%s+20))]=%s); echo \"${!b[@]} ${b[@]}\"" % (self.piece(), self.pick(["i", "j", "3"]), self.piece()),
+            lambda: "echo \"%s\" %s" % (self.pieces(" "), self.pieces("_")),
+            lambda: "read -r x <<< \"%s\"; echo $x" % self.pieces(" "),
+            lambda: "x=%s; echo $x" % self.pieces("."),
+            lambda: "[[ %s == %s ]]; echo $?" % (self.pieces("-"), self.pieces("-")),
+            lambda: "a[%s]=%s; echo ${a[@]}" % (self.pick(["i++", "x1", "i", "1+1", "t1-8"]), self.pieces("")),
+            lambda: "c[%s]=%s; echo ${c[@]}" % (self.pick(["i++", "x1", "i", "$((i+1))", self.command()]), self.pick(["i++", "x1+1", "i++ + x1", self.command()])),
+            lambda: "d='%s'; echo $d" % self.pick(["i++", "x1", "i++ + x1", "x1 + i++", "t1", "r"]),
+            lambda: "d+='%s'; echo $d" % self.pick(["i++", "x1", "i++ + x1"]),
+            lambda: "t1=%s; echo $t1" % self.piece(),
+            lambda: "let '%s' '%s'; echo $?" % (self.pick(["i++ + x1", "x1", "y1=x1+i", "a[x1]=i++"]), self.pick(["i++ + x1", "i", "t1", "y1=i++"])),
+            lambda: "[[ %s -%s %s ]]; echo $?" % (self.pick(["'i++ + x1'", "x1", self.command(), "a[x1]"]), self.pick(["eq", "lt", "ge"]), self.pick(["'x1 + i++'", "i", "t1", self.command()])),
+            lambda: "sleep 0 & b=(%s ${!:+p} %s); echo ${b[@]}" % (self.pieces(" "), self.piece()),
+            lambda: "sleep 0 & x=%s${!:+p}%s; echo $x" % (self.piece(), self.piece()),
+            lambda: "sleep 0 & declare -a \"b=(\\$((i++)) \\${!:+p} \\$((%s)))\"; echo ${b[@]}" % self.pick(["i++", "x1", "j"]),
+            lambda: "d+='%s'; c[1]+='%s'; echo $d ${c[@]}" % (self.pick(["d++ + x1", "x1 + d++"]), self.pick(["c[1]++ + x1", "x1", "i++"])),
+            lambda: "declare -i e='%s'; echo $e" % self.pick(["i++ + x1", "x1", "t1+i"]),
+            lambda: "declare -ai c='(%s)'; echo ${c[@]}" % " ".join(self.pick(["i++", "x1", "$(echo x >>log; echo 2)", "[x1]=4", "t1"]) for _ in range(3)),
+            lambda: "read a[i] a[x1] <<< '%s'; echo ${a[@]}" % self.pick(["8 9", "7 i"]),
+            lambda: "printf -v 'a[x1]' %%s %s; echo ${a[@]}" % self.piece(),
+            lambda: "unset 'c[x1]' 'c[%s]'; echo ${c[@]}" % self.pick(["i", "x1+1"]),
+            lambda: "for d in 'i++ + x1' %s; do echo $d; done" % self.piece(),
+            lambda: "[[ -v a[x1] ]]; echo $?",
+            lambda: "(( x = %s + %s )); echo $x" % (self.pick(self.plain).replace("i==1&&j", "i").replace("a[a[0]-5]", "a[0]"), self.command()),
+            lambda: "for x in %s; do echo $x; done" % self.pieces(" "),
+        ])()
+
+    def script(self):
+        body = "\n".join(self.statement() for _ in range(self.rnd.randrange(1, 4)))
+        if self.rnd.random() < 0.6:
+            body = "for h in 1 2; do\n%s\ndone" % body
+        return ("h=3 i=1 j=2 s=4567 k=k; a=(5 6 7); declare -A m=([k]=8); declare -n r='a[1]' q=i; declare -i d=3 n; : >log\n"
+                "x1='a[$(echo v >>log; echo 1)]' w1='a[i++]'; declare -n t1='a[$(echo w >>log; echo 2)]'; c=(4 5); declare -i c\n" + body
+                + "\necho \"$i $j $s $d $n $v\" \"${a[@]}\" $e $(cat log)")
+
+
+def replays(count):
+    for i, script in enumerate(Replay.REPORTED):
+        yield Case("reported %d" % i, "", script, False)
+    for i in range(count):
+        yield Case("replays", "", Replay(i).script(), False)
+
+
 def written(name, signals):
     group = None
     for block in re.split(r"(?m)^(?:---$|(?==== ))\n?", open(os.path.join(HERE, name), encoding="utf-8").read()):
@@ -348,7 +457,7 @@ def run(case, top, round_, kind=""):
         # This thread and what it starts; one processor orders processes in another way.
         os.sched_setaffinity(0, {sorted(free)[round_ // 2 % len(free)]})
     cwd = tempfile.mkdtemp(dir=top)
-    if kind:
+    if kind in ("builtins", "jobs"):
         plant(cwd, kind)
     env = {"PATH": "/usr/bin:/bin", "HOME": os.path.join(top, "home"), "LC_ALL": "C.UTF-8"}
     try:
@@ -403,13 +512,14 @@ def main():
     options.add_argument("--show", action="store_true")
     options.add_argument("--builtins", action="store_true")
     options.add_argument("--jobs", action="store_true")
+    options.add_argument("--replays", action="store_true")
     options.add_argument("--count", type=int, default=GENERATED)
     options = options.parse_args()
     os.umask(0o022)
-    kind = "jobs" if options.jobs else "builtins" if options.builtins else ""
-    cases = [*written("job_cases.txt", False)] if options.jobs else [*written("builtin_cases.txt", False)] if options.builtins else [*written("run_cases.txt", False), *written("run_signals_cases.txt", True)]
+    kind = "jobs" if options.jobs else "builtins" if options.builtins else "replays" if options.replays else ""
+    cases = [*replays(800)] if options.replays else [*written("job_cases.txt", False)] if options.jobs else [*written("builtin_cases.txt", False)] if options.builtins else [*written("run_cases.txt", False), *written("run_signals_cases.txt", True)]
     for c in cases:
-        if not options.jobs and (MISSING if options.builtins else FORBIDDEN).search(c.script):
+        if kind in ("", "builtins") and (MISSING if options.builtins else FORBIDDEN).search(c.script):
             sys.exit("not allowed in a script: " + c.script)
     want = lambda c: not options.only or re.search(options.only, c.group + "\n" + c.script)
     records, unstable, table, skipped = {False: [], True: []}, 0, collections.Counter(), collections.Counter()
@@ -455,7 +565,7 @@ def main():
         sys.exit(1)
     if options.only or options.count != GENERATED:
         return
-    for signals, name in ((False, "job_control.txt" if options.jobs else "builtins.txt"),) if kind else ((False, "run.txt"), (True, "run_signals.txt")):
+    for signals, name in ((False, {"jobs": "job_control.txt"}.get(kind, kind + ".txt")),) if kind else ((False, "run.txt"), (True, "run_signals.txt")):
         with open(os.path.join(HERE, "..", "fixtures", name), "wb") as out:
             out.write(b"\x1e".join(records[signals]))
 
