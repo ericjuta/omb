@@ -22,7 +22,8 @@ The session file, which has the texts of calls and results, follows omp and the 
 
 ## Missing
 
-- What the commands of `bash` write. omp sees it because its own shell runs them; omb still runs the system's shell. To follow that one from outside, the kernel would have to report its file calls (seccomp), and for that a process must give up new rights (`no_new_privs`), with which `sudo` no longer works. It comes with the embedded shell, which starts each program itself (`omb_shell_sys` `tracking`).
+- What programs that `bash` starts write, unless `bash.trackChanges` is `all`. omp notes it. By default each file that a redirection or a utility of omb's shell changed is noted when the command has ended, as `bash`; nothing is with the installed bash, in the background after the call has returned, on a terminal and for services (`omb_ca_exec`'s `PARITY.md`).
+- **Of a command or a cell only the two ends of its time are known, so a change of somebody else in between could count as its own.** What another tool has noted since the command began is taken out. A content that the journal has already and that is there again after a command (`git stash` and `git stash pop`, or a copy that is put back) gets no line: who wrote it is in the journal, or that it was nobody of omb. omp notes both as the agent's. What the user writes into a file while a redirection, a utility or a cell works on the same one still counts to the command, as in omp. What comes later, while the command goes on with something else, does not: a file like that gets no line (`omb_ca_exec`'s `PARITY.md`).
 - What programs started by a cell of `eval`, and isolated agents of `task`, write. What a cell does itself is there: `omb_ca_eval`.
 
 ## Tests

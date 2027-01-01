@@ -51,11 +51,11 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.8.11
 
 ## Missing
 
-- The page of installed plugins. Its tab is there and says that omb does not show them yet.
+- On the page of installed plugins: features and settings of a plugin from a marketplace, and installing one there (`/marketplace` does). A plugin with code is turned on by the question of `/plugins`, for which the screen closes; the same goes for a feature that is turned on. A secret of a plugin is asked for in the form of a login.
 - The previews of a composer shape and of a snapcompact shape under their menus, and that of status line settings.
 - The mouse. The screen gets only keys (`omb_ca_tui/README.md`, "Screens of other packages").
 - The native window of a Tern terminal: omb draws rows there too.
-- From omp's model hub: the list of all models with its chart, the choice of roles for a model, presets, the limit for compaction, and what it does for providers.
+- From omp's model hub (the list of all models is in `omb_ca_tui`): its chart, the choice of roles for a model, presets, the limit for compaction, and what it does for providers.
 - The list of providers for `/logout`: omb's `/logout` lists the accounts themselves. The states "checking" and "invalid" of a credential, which only that list and `/login` show.
 
 ## Upstream's tests

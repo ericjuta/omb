@@ -36,7 +36,7 @@ The journal has a hash of the content after each write, not of the change itself
 ## Missing
 
 - `preview.ts`: `diff()` prints a long line that was edited in place as two lines, not as one with marks.
-- What `bash` and programs started by a cell write is unrecorded: `omb_ca_journal` says why.
+- What programs started by a cell write is unrecorded, and what those of `bash` write where omb does not watch them: `omb_ca_journal` says when.
 
 ## Tests
 

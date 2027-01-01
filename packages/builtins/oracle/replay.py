@@ -80,6 +80,7 @@ CASES = {
     'rg': ('rg --color never -n beta a', b''),
     'rm': ('rm -r tree', b''),
     'rmdir': ('rmdir tree', b''),
+    'rsync': ('rsync -ai --delete tree/ made; rsync -an --delete a made', b''),
     'sd': ("sd 'alpha' 'new'", b'alpha beta\n'),
     'sed': ("sed -i 's/beta/new/' a", b''),
     'seq': ('seq -s : 1 2 7', b''),
@@ -129,7 +130,7 @@ OTHER_SYSTEM = {
 }
 
 # The program on `PATH` comes first for these.
-AFTER_PATH = {'file'}
+AFTER_PATH = {'file', 'rsync'}
 
 
 def prepare(cwd):

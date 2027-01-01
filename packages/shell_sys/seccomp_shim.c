@@ -1,7 +1,8 @@
 // File-change tracking of a spawned process tree: a seccomp filter in the child turns every call that
 // may create, write, rename, link, truncate or remove a file into a notification, wherever in the
-// tree it is made. `changes.blood` tells how it is used.
-#include "shim.h"
+// tree it is made, and so does every start of a program, which may lose rights by the filter.
+// `tracking.blood` tells how it is used, `keeper_shim.c` who answers when nobody here does.
+#include "keeper.h"
 #if defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -18,12 +19,18 @@ int64_t omb_shell_sys_gains_privileges(const uint8_t *path, size_t path_len) {
 
 int64_t omb_shell_sys_filter_sockets(void) { return -ENOSYS; }
 void omb_shell_sys_install_filter(int sock) { close(sock); }
-int64_t omb_shell_sys_recv_listener(int32_t sock) { (void)sock; return -ENOSYS; }
-int64_t omb_shell_sys_next_call(int32_t listener, uint64_t *id, char *out, size_t len) {
-    (void)listener, (void)id, (void)out, (void)len;
+void omb_shell_sys_own_exec(const char *path, char *const *argv, char *const *envp) { execve(path, argv, envp); }
+int64_t omb_shell_sys_recv_listener(int32_t sock, int32_t *slot) { (void)sock, (void)slot; return -ENOSYS; }
+int64_t omb_shell_sys_drop_listeners(int32_t sock) { (void)sock; return 0; }
+int64_t omb_shell_sys_next_call(int32_t listener, int32_t slot, uint64_t *id, int32_t *kind, char *out, size_t len) {
+    (void)listener, (void)slot, (void)id, (void)kind, (void)out, (void)len;
     return -ENOSYS;
 }
-int64_t omb_shell_sys_let_call_go_on(int32_t listener, uint64_t id) { (void)listener, (void)id; return -ENOSYS; }
+int64_t omb_shell_sys_let_call_go_on(int32_t listener, int32_t slot, uint64_t id) {
+    (void)listener, (void)slot, (void)id;
+    return -ENOSYS;
+}
+int64_t omb_shell_sys_leave_listener(int32_t slot) { (void)slot; return 0; }
 #else
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -37,11 +44,25 @@ int64_t omb_shell_sys_let_call_go_on(int32_t listener, uint64_t id) { (void)list
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 // Open flags that may change the file opened. `O_TMPFILE`, which includes `O_DIRECTORY`, makes a file
 // without a name, which only a later `linkat` gives it.
 #define WRITE_FLAGS (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)
+
+// Newer than some headers. Without the first, a signal ends a held call with `EINTR`, which few programs
+// expect of a file. Without the second, kernels before 5.16 slow the whole tree down, as if it were a sandbox.
+#ifndef SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV
+#define SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV (1UL << 5)
+#endif
+#ifndef SECCOMP_FILTER_FLAG_SPEC_ALLOW
+#define SECCOMP_FILTER_FLAG_SPEC_ALLOW (1UL << 2)
+#endif
+
+// The fourth argument, which `execve` does not have, of the exec that ends a spawn. That one must not be held:
+// until it is done the thread that would answer waits for it. The spawner has looked at that program itself.
+#define OWN_EXEC 0x6f6d6278
 
 #define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
 #define ALLOW BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
@@ -52,6 +73,10 @@ int64_t omb_shell_sys_let_call_go_on(int32_t listener, uint64_t id) { (void)list
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 5), LOAD(args[arg]),                \
         BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_DIRECTORY, 1, 0),                   \
         BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, WRITE_FLAGS, 1, 0), ALLOW, NOTIFY
+
+#define IF_NOT_OURS(nr)                                                            \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 4), LOAD(args[3]),                  \
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, OWN_EXEC, 0, 1), ALLOW, NOTIFY
 
 // Calls of another ABI (32-bit code) go through.
 static const struct sock_filter FILTER[] = {
@@ -71,12 +96,12 @@ static const struct sock_filter FILTER[] = {
     ALWAYS(SYS_rename),
     ALWAYS(SYS_unlink),
     ALWAYS(SYS_link),
+    IF_NOT_OURS(SYS_execve),
+    ALWAYS(SYS_execveat),
     ALLOW,
 };
 
-// Whether this kernel can track: 5.5 lets a notified call go on, 5.8 hangs a listener up once no
-// process uses its filter.
-int64_t omb_shell_sys_can_track(void) {
+static int kernel_can_track(void) {
     struct utsname name;
     int major = 0, minor = 0;
     if (uname(&name) != 0 || sscanf(name.release, "%d.%d", &major, &minor) != 2) return 0;
@@ -85,81 +110,133 @@ int64_t omb_shell_sys_can_track(void) {
     return syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) == 0;
 }
 
-// Whether the program at `path` is set-user-ID or set-group-ID. It would lose its privileges.
+// Whether a debugger or a tracer such as `strace` or `rr` follows this process. It follows the programs
+// too, and a held call may confuse it.
+static int is_traced(void) {
+    char status[1024];
+    int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, status, sizeof status - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    status[n] = 0;
+    const char *tracer = strstr(status, "\nTracerPid:\t");
+    return tracer != NULL && tracer[12] != '0';
+}
+
+// Whether spawns can be tracked now. The kernel: 5.5 lets a notified call go on, 5.8 hangs a listener up
+// once no process uses its filter. Not after a filter was refused: this process is under a listener
+// itself, or its container forbids filters.
+int64_t omb_shell_sys_can_track(void) {
+    static int kernel;  // 1 for yes, 2 for no
+    int known = __atomic_load_n(&kernel, __ATOMIC_RELAXED);
+    if (known == 0) {
+        known = kernel_can_track() ? 1 : 2;
+        __atomic_store_n(&kernel, known, __ATOMIC_RELAXED);
+    }
+    return known == 1 && !omb_keeper_refuses() && !is_traced();
+}
+
+// Whether the program at `path` has more rights than who runs it, as set-user-ID and set-group-ID ones have
+// and those with capabilities, such as `ping`. Below the filter it would not get them.
 int64_t omb_shell_sys_gains_privileges(const uint8_t *path, size_t path_len) {
     char name[PATH_MAX];
     struct stat st;
-    if (shim_path(name, path, path_len) != 0 || stat(name, &st) != 0) return 0;
-    return (st.st_mode & (S_ISUID | S_ISGID)) != 0;
+    if (shim_path(name, path, path_len) != 0 || stat(name, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (st.st_mode & (S_ISUID | S_ISGID)) return 1;
+    return geteuid() != 0 && getxattr(name, "security.capability", NULL, 0) > 0;
 }
 
 // The sockets the child's listener comes over: the parent's end in the upper half.
 int64_t omb_shell_sys_filter_sockets(void) {
     int ends[2];
+    int started = omb_keeper_start();
+    if (started != 0) return started;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends) != 0) return -errno;
-    return (int64_t)ends[0] << 32 | ends[1];
+    // The child puts the program's descriptors in place before it uses its end.
+    return (int64_t)ends[0] << 32 | omb_keeper_lift(ends[1]);
 }
 
-union control {
-    char room[CMSG_SPACE(sizeof(int))];
-    struct cmsghdr align;
-};
-
-static int send_fd(int sock, int fd) {
-    char byte = 1;
-    struct iovec iov = {&byte, 1};
-    union control control;
-    memset(&control, 0, sizeof control);
-    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
-    struct cmsghdr *head = CMSG_FIRSTHDR(&msg);
-    head->cmsg_level = SOL_SOCKET;
-    head->cmsg_type = SCM_RIGHTS;
-    head->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(head), &fd, sizeof fd);
-    ssize_t sent;
-    do { sent = sendmsg(sock, &msg, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
-    return sent >= 0;
-}
-
-// The child's last step before its exec: installs the filter, sends its listener over `sock` and
-// closes both. Where the filter is refused (a tree under a listener already), the program runs
-// untracked. With the filter in place and no way to pass the listener on, every notified call would
-// fail, so the child ends instead.
+// The child's last step before its exec: installs the filter, sends its listener to the keeper and over
+// `sock`, and closes both. Where the filter is refused (a tree under a listener already) or nobody could
+// keep it, the program runs untracked. With the filter in place and no way to pass the listener on, every
+// notified call would fail, so the child ends instead.
 void omb_shell_sys_install_filter(int sock) {
-    static const char LOST[] = "omp: file-change tracking: cannot pass the seccomp listener on\n";
+    static const char LOST[] = "omb: file-change tracking: cannot pass the seccomp listener on\n";
     const struct sock_fprog program = {sizeof FILTER / sizeof *FILTER, (struct sock_filter *)FILTER};
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) == 0) {
-        long listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &program);
+    int slot = omb_keeper_take_slot();
+    if (slot >= 0) {
+        long listener = -1;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) == 0) {
+            const unsigned long flags = SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+            listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV, &program);
+            // Before Linux 5.19.
+            if (listener < 0 && errno == EINVAL) listener = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &program);
+        }
         if (listener >= 0) {
-            int sent = send_fd(sock, (int)listener);
+            int kept = omb_keeper_give(slot, (int)listener);
+            int sent = omb_keeper_send_fd(sock, (int)listener, slot, 0);
             close((int)listener);
-            if (!sent) {
+            if (!sent && !kept) {
                 ssize_t ignored = write(2, LOST, sizeof LOST - 1);
                 (void)ignored;
                 _exit(126);
             }
+            if (!sent) omb_keeper_leave(slot);
+        } else {
+            if (errno != EMFILE && errno != ENFILE && errno != ENOMEM) omb_keeper_refuse();
+            omb_keeper_drop_slot(slot);
         }
     }
     close(sock);
 }
 
-// The next listener that waits on `sock`; `-EAGAIN` when none does, `-EPIPE` when none will come,
-// `-ENOMSG` for a message without one.
-int64_t omb_shell_sys_recv_listener(int32_t sock) {
-    char byte;
-    struct iovec iov = {&byte, 1};
-    union control control;
+// The exec after that. It returns when it fails, with `errno`.
+void omb_shell_sys_own_exec(const char *path, char *const *argv, char *const *envp) {
+    syscall(SYS_execve, path, argv, envp, (unsigned long)OWN_EXEC);
+}
+
+// The next listener that waits on `sock`, and its place at the keeper; `-EAGAIN` when none does, `-EPIPE`
+// when none will come, `-ENOMSG` for a message without one.
+int64_t omb_shell_sys_recv_listener(int32_t sock, int32_t *slot) {
+    int32_t place = -1;
+    struct iovec iov = {&place, sizeof place};
+    union {
+        char room[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } control;
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
     ssize_t got;
     do { got = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT); } while (got < 0 && errno == EINTR);
     if (got < 0) return errno == EAGAIN ? -EAGAIN : -EPIPE;
     if (got == 0) return -EPIPE;
     struct cmsghdr *head = CMSG_FIRSTHDR(&msg);
-    if (head == NULL || head->cmsg_level != SOL_SOCKET || head->cmsg_type != SCM_RIGHTS) return -ENOMSG;
+    if (head == NULL || head->cmsg_level != SOL_SOCKET || head->cmsg_type != SCM_RIGHTS) {
+        // The table of descriptors is full. The keeper has its copy.
+        if (place >= 0) omb_keeper_leave(place);
+        return -ENOMSG;
+    }
     int fd;
     memcpy(&fd, CMSG_DATA(head), sizeof fd);
+    *slot = place;
     return fd;
 }
+
+// Leaves the listeners that wait on `sock` to the keeper.
+int64_t omb_shell_sys_drop_listeners(int32_t sock) {
+    for (;;) {
+        int32_t slot;
+        int64_t fd = omb_shell_sys_recv_listener(sock, &slot);
+        if (fd == -ENOMSG) continue;
+        if (fd < 0) return 0;
+        close((int)fd);
+        omb_keeper_leave(slot);
+    }
+}
+
+// The spawner answers the listener at `slot` no more, and closes its copy. A tree that still runs goes on
+// untracked: the keeper lets its calls pass. 1 when it had taken over before, 0 else.
+int64_t omb_shell_sys_leave_listener(int32_t slot) { return omb_keeper_leave(slot); }
 
 static ssize_t read_memory(pid_t pid, uint64_t at, void *out, size_t len) {
     struct iovec local = {out, len}, remote = {(void *)(uintptr_t)at, len};
@@ -206,20 +283,34 @@ static size_t absolute_path(pid_t pid, int dir, uint64_t at, char *out, size_t l
     return base + (size_t)n + 1;
 }
 
+// What the paths of a call are: files that change; one that is moved to the second; one that gets the second
+// as a further name; a program that starts.
+enum { CHANGES = 0, MOVES = 1, LINKS = 2, STARTS = 3 };
+
+// The two paths of a call, for `kind` if both can be told, else only the one that can.
+static int64_t two_paths(pid_t pid, const __u64 *a, int with_folders, int32_t kind_of, int32_t *kind, char *out, size_t len) {
+    const int at = with_folders;
+    size_t from = absolute_path(pid, at ? (int)a[0] : AT_FDCWD, a[at], out, len);
+    size_t to = absolute_path(pid, at ? (int)a[2] : AT_FDCWD, a[at ? 3 : 1], out + from, len - from);
+    if (from > 0 && to > 0) *kind = kind_of;
+    return (int64_t)(from + to);
+}
+
 // Takes one notified call from `listener`: `id` names it for `omb_shell_sys_let_call_go_on`, and
-// `out` gets the absolute paths it is about to change, each ended by a NUL. Answers their length,
-// `-ENOENT` when the caller is gone.
-int64_t omb_shell_sys_next_call(int32_t listener, uint64_t *id, char *out, size_t len) {
-    struct seccomp_notif call;
-    memset(&call, 0, sizeof call);
-    while (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &call) != 0) {
+// `out` gets its absolute paths, each ended by a NUL; `kind` says what they are. Answers their length,
+// `-ENOENT` when the caller is gone, `-ECANCELED` when the keeper has taken over.
+int64_t omb_shell_sys_next_call(int32_t listener, int32_t slot, uint64_t *id, int32_t *kind, char *out, size_t len) {
+    *kind = CHANGES;
+    if (omb_keeper_took(slot)) return -ECANCELED;
+    struct seccomp_notif *call = omb_keeper_call(slot);
+    memset(call, 0, sizeof *call);
+    while (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, call) != 0) {
         if (errno != EINTR) return -errno;
     }
-    *id = call.id;
-    pid_t pid = (pid_t)call.pid;
-    const __u64 *a = call.data.args;
-    size_t n = 0;
-    switch (call.data.nr) {
+    *id = call->id;
+    pid_t pid = (pid_t)call->pid;
+    const __u64 *a = call->data.args;
+    switch (call->data.nr) {
     case SYS_openat2: {
         uint64_t flags;
         if (read_memory(pid, a[2], &flags, sizeof flags) != sizeof flags) return 0;
@@ -231,26 +322,35 @@ int64_t omb_shell_sys_next_call(int32_t listener, uint64_t *id, char *out, size_
         return (int64_t)absolute_path(pid, (int)a[0], a[1], out, len);
     case SYS_renameat:
     case SYS_renameat2:
-        n = absolute_path(pid, (int)a[0], a[1], out, len);
-        return (int64_t)(n + absolute_path(pid, (int)a[2], a[3], out + n, len - n));
+        return two_paths(pid, a, 1, MOVES, kind, out, len);
     case SYS_linkat:
-        return (int64_t)absolute_path(pid, (int)a[2], a[3], out, len);
+        return two_paths(pid, a, 1, LINKS, kind, out, len);
     case SYS_rename:
-        n = absolute_path(pid, AT_FDCWD, a[0], out, len);
-        return (int64_t)(n + absolute_path(pid, AT_FDCWD, a[1], out + n, len - n));
+        return two_paths(pid, a, 0, MOVES, kind, out, len);
     case SYS_link:
-        return (int64_t)absolute_path(pid, AT_FDCWD, a[1], out, len);
+        return two_paths(pid, a, 0, LINKS, kind, out, len);
+    case SYS_execve:
+        *kind = STARTS;
+        return (int64_t)absolute_path(pid, AT_FDCWD, a[0], out, len);
+    case SYS_execveat:
+        *kind = STARTS;
+        return (int64_t)absolute_path(pid, (int)a[0], a[1], out, len);
     default:  // truncate, open, creat, unlink
         return (int64_t)absolute_path(pid, AT_FDCWD, a[0], out, len);
     }
 }
 
-// Lets the call `id` proceed. `-ENOENT` when its caller is gone or was interrupted.
-int64_t omb_shell_sys_let_call_go_on(int32_t listener, uint64_t id) {
+// Lets the call `id` proceed. `-ENOENT` when its caller is gone or was interrupted, `-ECANCELED` when it
+// waited too long and the keeper let it pass.
+int64_t omb_shell_sys_let_call_go_on(int32_t listener, int32_t slot, uint64_t id) {
     struct seccomp_notif_resp answer = {.id = id, .flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE};
+    int64_t result = 0;
     while (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &answer) != 0) {
-        if (errno != EINTR) return -errno;
+        if (errno == EINTR) continue;
+        result = -errno;
+        break;
     }
-    return 0;
+    omb_keeper_served(slot);
+    return omb_keeper_took(slot) ? -ECANCELED : result;
 }
 #endif

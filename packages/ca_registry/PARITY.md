@@ -36,7 +36,7 @@ Slice B7 of upstream `packages/coding-agent` at 19.8.11: `src/registry/`, `src/i
 |---|---|---|---|
 | `registry/agent-awaits`, `registry/agent-result-acceptance`, `tools/irc-roster-activity` | 10 | 10 | |
 | `registry/agent-lifecycle` | 39 | 34 | the global instance (2), a dropped warm reviver (1), cancelling a park before it begins (2) |
-| `registry/persisted-*` | 22 | 21 | the sum of a session's cost, which belongs to the agent hub |
+| `registry/persisted-*` | 22 | 21 | the sum of a session's cost: `/hub` makes its own from the numbers of each agent |
 | `irc/bus-receiver` | 3 | 3 | |
 | `tools/irc` | 24 | 13 | a bus with a registry of its own (1); replies after a wake (4) and `AgentSession.deliverIrcMessage` (6) belong to `ca_task` and `ca_session` |
 | `tools/agent-message` | 10 | 5 | reading `agent://` paths and refusing them belongs to the tool `write` |

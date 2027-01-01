@@ -43,15 +43,15 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - The worker of omp that runs in its own process when no other can be started. Without a Bun on the `PATH`, omb offers Python alone.
 - The message `tool-cancel`: when a cell of JavaScript waits for a call no more, though nobody stopped the cell, the tool runs to its end.
 - The helpers `archive`, `budget`, `computer`, `dsm`, `ratchet` and `torbox`, and `%environment`. The prompt does not name them, and a cell that uses one gets an error, `omb does not have ... in eval yet`. Their documents `help://eval/..` come with them.
-- What programs that a cell starts write, and what `bash` writes, is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
+- What programs that a cell starts by itself write is not in the journal, so `commit` shows it as unrecorded. Its document says so. omp gives the programs a hook of its own over a socket, which omb does not have. For `bash` see `omb_ca_journal`.
 - The calls of `commit` and `browser` in the record of a cell: omp shows a line for each.
 - `browser` has the pages of the terminal Tern only; `omb_ca_browser` lists what is missing. The prompt names it only inside Tern.
 - `agent(tools=)` and `workpool(tools=)`, the tools of a cell, and `agent(merge=True)`. They are refused by name. For `isolated` see `omb_ca_task`.
 - `completion(model="m1")`: models that the user names in a message. omb has no such names yet.
 - The file with what a provider streamed when a completion failed, and its place in `/debug`.
-- The line on the screen that shows how far a `judge_batch()` is. `proc://` and `wait` say it.
+- The line in the transcript that shows how far a `judge_batch()` is. `/jobs`, the tray in Tern, `proc://` and `wait` say it.
 - Python that omp installs by itself. `<agent dir>/python-env` is used when it is there.
-- Cards for the files that a cell changed (`details.changes`), and the progress that an MCP server reports for a call.
+- The progress that an MCP server reports for a call. Cards for what `write()` and other tools have written for a cell: `details.changes` has what the cell itself and its `sh()` changed.
 - The names of the commands in the background that a cell has started (`details.backgroundJobs`), and the note that a shell has lost output: no shell of omb hands commands over as jobs, or loses output so.
 - The guard over the memory of a kernel: omp empties an idle one above 2 GB, and above 4 GB it asks the model to reset it.
 
@@ -73,6 +73,8 @@ python3 cells.py cells.json cells     # or: python3 cells.py cells.json js, for 
 - A checkout below `/tmp` is recorded too. omp leaves out all temporary directories, because it does not ask for a checkout everywhere.
 - Of git's rules `.gitignore`, `info/exclude` and `git/ignore` in the user's config directory count, not `core.excludesFile`; and also for a file that git follows all the same.
 - `open` is an object that passes for the function: name, text, signature and pickling are the same, `isinstance(open, types.BuiltinFunctionType)` is not. A traceback that a cell makes itself shows a frame of `runner.py` when `open` fails.
+
+- The cards of a cell show those of these files that are in a checkout of the session's folders and not in `tools.restrictedFolders`, without secrets. The journal gets them all, as they are.
 
 **JavaScript.**
 - omp is a Bun program and runs cells in a process or a worker of its own binary. omb needs a `bun` of 1.5.0 or newer. It takes the first on the `PATH` that lies outside of the project; relative entries and `node_modules` do not count.

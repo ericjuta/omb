@@ -58,21 +58,21 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 - `cmd &` is no job: the children of a command are not followed, and their output is lost once the command has ended (`shell-job-controller.ts`). It needs the embedded shell.
 - A question to the user inside a command does not move the call to the background, since there are no tool commands.
 - Tool commands, `apply_patch` as a command, addresses as paths and as working directory: they need the embedded shell (`omb_shell_vm`). An address in `cd <address> && ..` is refused; elsewhere bash sees it as a file name.
-- Traces of the run, lists of files it changed, pictures in its output, rewriting of paths into a worktree, dropping GitHub caches after a command, the Spotlight.
+- Traces of the run, pictures in its output, rewriting of paths into a worktree, dropping GitHub caches after a command, the Spotlight.
 - `prompts/bash.md` says what this version can do, so its text differs from upstream's. The parts for the embedded shell are in it under `embeddedShell`.
 
 **Whole files of the slice:**
 
 | Upstream | Why |
 |---|---|
-| `exec/shell-job-controller.ts`, `shellMounts` of `shell-process.ts`, `file-change-privacy.ts` | they serve the embedded shell: children of a command as jobs, addresses as paths in a shell process, its list of changed files |
+| `exec/shell-job-controller.ts`, `shellMounts` of `shell-process.ts` | they serve the embedded shell: children of a command as jobs, addresses as paths in a shell process |
 | `exec/tool-cli.ts`, `tool-command-host.ts`, `tools/tool-commands.ts` | tools as commands need the embedded shell |
 | the rest of `tools/shell-viz.ts` | draws a run with the native visualization |
 | `tools/run-scope.ts` | bookkeeping of JavaScript promises in the worker that runs the user's scripts |
 
 **Judge:** `ToolJudge` has no implementation with a model here; `ToolJudge.None` lets every call pass that only a question could turn away.
 
-**Built but not yet used by `bash`:** `FileChanges` (nothing says yet which files a command changed), `apply_patch_shell_input`, `rewrite_git_worktree_add` and the functions on traces. What they lead to is among the missing parts above.
+**Built but not yet used by `bash`:** `apply_patch_shell_input`, `rewrite_git_worktree_add` and the functions on traces. What they lead to is among the missing parts above.
 
 **Jobs:**
 
@@ -108,6 +108,21 @@ Print mode, and background jobs. Fixtures were recorded with Bun 1.5.0. The stat
 **A `deny` in `tools.approval` under a server tool's old name** stands before any other policy under its new name. In omp the new name comes first, and a project could write one there.
 
 **`toolInterceptor.rules` of a project** come after the user's and go to the judge in a request of their own. omp sends all questions in one request; when that fails, none of them turns a call away. A request with only the user's questions that fails still turns nothing away, as in omp.
+
+**The files that a command changed** (`command_changes.blood`; `tools/file-changes.ts`, `exec/file-change-privacy.ts`). With omb's own shell a call of `bash` lists them in `details.changes`, and the journal gets them as `bash`, so that `commit` knows them. The model hears nothing of them. `sh()` of a cell and a command behind `!` do the same.
+
+- The setting `bash.trackChanges`, which omp lacks, says which. Only the user's settings and runtime changes count.
+- **`own`, the default: redirections and utilities of omb's shell.** When other programs ran too, a line below the cards says that their files are not listed (`details.changesUnseen`). None of these is in the journal, so `commit` asks about them.
+- **A file that somebody writes into when the command is already done with it gets its card, but no line in the journal**, and `commit` asks about it: the lines cannot be told apart. With `own` that somebody can be a program of the same command, as in `echo a > x; formatter x`. omb compares size, times and inode with those of the moment when the redirection was closed or the utility ended. What is written into the file before that counts to the command. omp counts all of it to the agent. A write through `mmap` into a page that was written before changes no time, so omb does not see it.
+- **So it is with content that a command only brings from elsewhere**: what `mv`, `cp`, `ln`, `rsync`, `tar`, `gunzip` and `unzstd` put somewhere, and a file that ends up with just the content of another one that the shell or a utility has read, as after `cat notes.md.bak > notes.md`. The lines can be the user's. `commit` then asks also after the agent has moved its own files, unless the same command had written them. Still counted to the command is what only holds such content among other text (`cat a b > c`, `cat a >> b`, `split`), what a filter makes of it (`zcat a.gz > b`, `base64 -d`), and what comes from a program that omb does not see reading, as in `git show stash@{0}:a > a`; with `all` also what a program such as `/bin/cp` writes.
+- **`all`, an experiment on Linux: the programs too**, each with its change, as omp does it by default. The kernel holds every write of the command's programs until omb has looked at the file (`omb_shell_sys`'s `PARITY.md` has the limits). **Such a program cannot raise its rights**: `sudo`, `ping`, `crontab` or `fusermount` below a script fail or do less, and so they do for as long as a server lives that the command has left running. omb does not watch a command that names such a program, or `tmux`, `screen`, `zellij`, `podman`, `strace` and the like. When one was started all the same, the result names it and the setting. omp leaves out only a program that is itself set-user-ID, and says nothing.
+- Only files in the session's folders and there in a checkout are told, and none in `tools.restrictedFolders`. omp tells of all checkouts.
+- What is private stays so when the command moves, links or copies it, for as long as that command runs. `cat .env > x.txt` is told.
+- Secrets are taken out of both texts before they are compared. omp puts them into the card as they are.
+- **The changes of a command that goes on in the background are not listed**, and the card says so. The journal lacks them too, so `commit` asks about them. omp shows them with the job. Services, commands on a terminal and `o2ctl` are never looked at.
+- When omb had to stop looking, `details.changesMissed` says so. omp says nothing.
+- For a command behind `!` the cards are in `meta` of its entry in the session, where omp passes over them. omp shows none.
+- With the installed bash there are no such lists.
 
 **What is left of a long result.** `post_process_tool_result` also says which lines of the tool's text the model gets whole (omp since `5b0768e45`, after 19.8.11), so that `edit` accepts only those.
 

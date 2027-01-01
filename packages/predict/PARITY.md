@@ -14,6 +14,7 @@ Skipped as macOS code: the `apple` engine and the Metal decoder. `apple` as a me
 - **Hostile files.** Counts and lengths in model files and snapshots are checked before anything is reserved, where upstream reserves first. Token ids stop at 16 million and a snapshot's payload at 1 GiB. The rotary tables grow with use instead of being built for `max_position_embeddings`.
 - **Diagnostics.** The engines' heap size report is left out; omp does not read it.
 - **Search.** `complete_nbest` over a `Rows` trait is a `Search` that is asked for the next path and handed its row, because a trait method in Blood 0.0.19 cannot declare effects.
+- **Spelling.** `Engine.knows`, `guesses` and `learned` are ours: omp asks macOS for spelling, omb the words of the web prior and its word list (`ngram/spelling.blood`).
 - **Web prior.** Blood 0.0.19 cannot embed a file, so `ngram/web_data.blood` holds upstream's `web-prior.bin.zst` in Base64. A test checks its SHA-256.
 
 ## Checks against upstream

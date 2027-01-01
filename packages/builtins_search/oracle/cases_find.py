@@ -18,7 +18,7 @@ def add_cases(t):
     s = ["-s"]
 
     t.tree("ages", {"before": {"text": "x", "mtime": -1}, "first": {"text": "x", "mtime": -2147483648}, "last": {"text": "x", "mtime": 2147483647}})
-    t.rows("printf_keeps_out_of_range_timestamps", [s + ["-type", "f", "-printf", f + "\n"] for f in ("%f %T@", "%f %t", "%f %TY-%Tm-%Td %TT", "%f %Ts %TI %Tp %Tj %TG %TV", "%f %T+")] + [s + ["-type", "f", "-newermt", d] for d in ("1969-12-31T23:59:59Z", "@-1", "@-2", "1901-01-01", "@1e30", "@-1e30", "@nan", "@inf")], tree="ages")
+    t.rows("printf_keeps_out_of_range_timestamps", [s + ["-type", "f", "-printf", f + "\n"] for f in ("%f %Tq", "%f %T@", "%f %t", "%f %TY-%Tm-%Td %TT", "%f %Ts %TI %Tp %Tj %TG %TV", "%f %T+")] + [s + ["-type", "f", "-newermt", d] for d in ("1969-12-31T23:59:59Z", "@-1", "@-2", "1901-01-01", "@1e30", "@-1e30", "@nan", "@inf")], tree="ages")
     zone = {"TZ": "Asia/Tokyo"}
     name = "printf_times_use_the_shell_time_zone"
     t.rows(name, [["a.txt", "-printf", f] for f in (
@@ -67,7 +67,7 @@ def add_cases(t):
             t.add("piece_matching_agrees_with_the_regex", s + [o, "./" + g if o == "-path" else g], tree="names")
     t.rows("lname", [s + [o, g] for o in ("-lname", "-ilname") for g in ("*", "DEEP", "[dn]*", "..")] + [["-L"] + s + ["-lname", "*"]], tree="mix")
     for f in (
-        "%p", "%P", "%f", "%h", "%H", "%d %y %Y", "%m %M %n", "%l", "%5d|%-5d|%05d|% 5d", "%%", "%q", "%", "\\n", "\\t\\a\\b\\f\\r\\v\\0\\\\", "\\101\\60", "\\777", "\\8", "\\1", "\\c after", "%p\\c%p", "\\", "%Tq", "%T", "%-20f|", "%.3f", "%S",
+        "%p", "%P", "%f", "%h", "%H", "%d %y %Y", "%m %M %n", "%l", "%5d|%-5d|%05d|% 5d", "%%", "%q", "%", "\\n", "\\t\\a\\b\\f\\r\\v\\0\\\\", "\\101\\60", "\\777", "\\8", "\\1", "\\c after", "%p\\c%p", "\\", "%T", "%-20f|", "%.3f", "%S",
         "\u00e9%f\u00e9", "%20p", "%b %k", "%F", "%U %G"):
         t.rows("printf", [s + ["deep", "-printf", f + "\n"]], tree="mix")
     # The size of a directory depends on the file system.

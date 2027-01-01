@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 void omb_shell_sys_install_filter(int sock);
+void omb_shell_sys_own_exec(const char *path, char *const *argv, char *const *envp);
 
 enum { PLACE_INHERIT = 0, PLACE_GROUP = 1, PLACE_SESSION = 2 };
 enum { STEP_OPEN = 0, STEP_DUP = 1, STEP_CLOSE = 2 };
@@ -409,7 +410,7 @@ static int child_main(void *arg) {
     apply_steps(c, limits + 5 * p->limits);
     // Last, because the filter would see everything above.
     if (p->filter_sock >= 0) omb_shell_sys_install_filter(p->filter_sock);
-    execve(c->path, c->argv, c->envp);
+    omb_shell_sys_own_exec(c->path, c->argv, c->envp);
     fail(c, c->exec_diag, errno == ENOENT ? 127 : 126);
 }
 

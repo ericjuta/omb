@@ -67,6 +67,7 @@ There while the session has a goal that goes on, or while the agent asks for one
 - A further folder of the workspace (`--add-dir`) that cannot be read is a warning too, and its other files still count.
 - An agent looks at the workspace anew for its own prompt. In omp it gets the tree of the session that started it.
 - After a change of the model (`/model`) the prompt keeps what `inlineToolDescriptors: auto` and `tools.format: auto` meant for the first one. Tools go out as text for a model that needs it all the same.
+- Which parts of the prompt are instruction files and skills, for `/context`: omp notes the places while it builds the prompt, and omb finds them by what its own templates write around them (`prompt_sources.blood`). With a template of yours nothing is found, and what is in it counts as the prompt; omb does not say so, as omp does when the prompt was changed later. A file whose text looks like the end of a file with another one behind it is cut there, and its rest counts as the prompt. This is only for showing.
 - An interactive session has no line about LaTeX and colors, which the screen does not draw.
 - omp uses what it has when finding these files takes more than five seconds. omb waits.
 - What is wrong with `SYSTEM.md`, `APPEND_SYSTEM.md` or a found template is a warning for the user too; omp writes it to its log. An `APPEND_SYSTEM.md` that cannot be read adds nothing. omp then sends the model the path of the file as if it were its text.

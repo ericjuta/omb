@@ -106,7 +106,20 @@ The built-in uses the current invocation after redirections, as for a numbered o
 - `sort --compress-program` starts its compressor through the room too, as a program only (`ShellCommand.program_only`): a builtin or utility of that name does not count, a host tool does (judged ones are asked about). It is a subshell of the room like the others, so a stop or cancel of the command reaches it, while upstream's helper is a child of the utility alone. Where no shell runs `sort`, it starts the program itself as before.
 - All programs on the separate PTY worker path still use `PATH`; a judged command behind `timeout`, `env`, `xargs` or a shell is judged there too (`reroute.blood`). See `omb_builtins`’s `PARITY.md` for the registry inventory. `timeout`, `time` with options and `git worktree add` with copies are tools of upstream's; here they are the programs too.
 - `bash`, `sh` and `zsh` in a script start the program and not a shell inside of this one.
-- Commands and files that the host provides (`commands.rs`, `vfs.rs`, `mounts.rs`, addresses as paths), background jobs as jobs of the host (`units.rs`), copies of what crosses pipes (`taps.rs`), events for a trace, the list of changed files.
+- Commands and files that the host provides (`commands.rs`, `vfs.rs`, `mounts.rs`, addresses as paths), background jobs as jobs of the host (`units.rs`), copies of what crosses pipes (`taps.rs`), events for a trace.
+
+
+## The files that a command changes
+
+`CommandAsk.watch` and `CommandEnd.changes` (`changes.blood`, `checkout_rules.blood`; upstream `crates/natives/src/shell/changes.rs`). What the shell opens itself and its utilities report to one collector, which compares when the command has ended. Programs do so only for `ChangeWatch.programs`; else `changes_unseen` says that one ran.
+
+- Only files in the folders of the watch are told. omp tells of every checkout that a command writes to.
+- Of git's rules `.gitignore`, `info/exclude` and the user's list count, not `core.excludesFile`, and none that is longer than 1 MB. The rules at the end of the command decide what is told.
+- What a command moves, links or copies out of a private place is not told under its new name either.
+- `ChangedFile.foreign` says that somebody else has changed the file after the last redirection, utility or watched program that worked on it was over (`omb_vfs`'s `ChangeCollector.part`). It goes by size, times, inode, and what is new in a folder that the command has made. A change of the permissions alone is none. It also says so of what the command has only brought: by `mv`, `cp`, `ln` or `rsync`, out of an archive with `tar`, `gunzip` or `unzstd`, or as the whole of a file that the shell or a utility has read (`cat a > b`, `tee`, `sort -o`). omp does not look for either.
+- What is still running when the command has ended is followed no more, and its programs do not wait for omb from then on. A job of an earlier command that starts a program while a later command runs counts to the later one.
+- Not seen, and not said: writes through a descriptor that an earlier command opened (`exec 5>file`), and 32-bit programs.
+- At most 1024 files, 4 MB for each and 60 MB for one command. Where the number or the sum is reached, or a write did not wait until its file was read, `changes_missed` says so. omp says nothing.
 
 ## Tests
 

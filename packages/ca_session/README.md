@@ -40,6 +40,7 @@ line.release()
 | `queue_view.blood` | what waits to be sent, as the user sees it, and the event `queue_update` |
 | `exit.blood` | the entry about the end, and the repair of a turn that a dead process left open |
 | `side_requests.blood` | requests beside the conversation, for the tools: the key of the model's own provider, no secrets, the limit on cost, and the entry about what was spent |
+| `proposal.blood` | the user's next message as the model guesses it after a turn (`composer.predictions`) |
 | `side_question.blood` | a question beside the conversation (`/btw`) with its lookups, and what the model reads of it |
 | `desk.blood` | a desk: work that a task beside the session does for its layers |
 | `desk_layers.blood`, `desk_cursor.blood`, `desk_gates.blood`, `desk_mcp.blood`, `desk_memory.blood` | the desks for keys, other models, the web, the memory, Cursor's tools and the checks of its calls, and logins of MCP servers, and the layers in front of them |

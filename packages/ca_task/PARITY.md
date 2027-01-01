@@ -112,6 +112,8 @@ With `models.offline` an agent runs on a model of its parent's provider, whateve
 - Transcripts are found only below the directory of the session at the top, and links are not followed. Upstream also looks at other sessions of the process, of which omb has none.
 - Every reminder about pending jobs (`task.pendingJobs`) counts only jobs that hold the run.
 - Todo lists and Cursor's own tools do not count for the last report of an agent: omb has neither.
+- When a project's definition has the name of one of the user's, the project's counts, as in omp. `/agents` says so and names the file that does not count.
+- What the user changes in `/agents` (`task.disabledAgents`, `task.agentModelOverrides`) counts for agents that are started from then on. Those that run keep their model. The description of `task` stays as the session has it, so the model may still ask for an agent that was turned off and is refused then.
 
 ## Not proven
 

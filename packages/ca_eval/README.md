@@ -53,7 +53,7 @@ queue.release()
 
 With `CellJobs.Waiting` every call waits for its cell.
 
-What cells ask models needs a second hub, further out, where models can be asked:
+What cells ask models needs a second hub, further out, where models can be asked. Its task also chooses the models of `completion()`:
 
 ```blood
 let hub = RequestHub.open()

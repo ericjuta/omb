@@ -107,6 +107,34 @@ int64_t omb_uucore_chownat(int32_t dir, const char *name, size_t len, int64_t ui
     return answer(fchownat(dir, name, (uid_t)uid, (gid_t)gid, follow ? 0 : AT_SYMLINK_NOFOLLOW));
 }
 
+int64_t omb_uucore_readlinkat(int32_t dir, const char *name, size_t len, char *out, size_t n) {
+    (void)len;
+    return answer(readlinkat(dir, name, out, n));
+}
+
+int64_t omb_uucore_symlinkat(const char *target, size_t target_len, int32_t dir, const char *name, size_t len) {
+    (void)target_len, (void)len;
+    return answer(symlinkat(target, dir, name));
+}
+
+// The time of the last change of `name` itself. The time of the last read stays.
+int64_t omb_uucore_modifiedat(int32_t dir, const char *name, size_t len, int64_t secs, int64_t nanos) {
+    (void)len;
+    struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, { .tv_sec = (time_t)secs, .tv_nsec = (long)nanos } };
+    return answer(utimensat(dir, name, times, AT_SYMLINK_NOFOLLOW));
+}
+
+// macOS has `mknodat` only since version 13.
+int64_t omb_uucore_mknodat(int32_t dir, const char *name, size_t len, uint32_t mode) {
+    (void)len;
+#if defined(__APPLE__)
+    (void)dir, (void)name, (void)mode;
+    return -ENOTSUP;
+#else
+    return answer(mknodat(dir, name, (mode_t)mode, 0));
+#endif
+}
+
 // A listing of an open directory from its start. The caller keeps its own descriptor.
 int64_t omb_uucore_list_open(int32_t dir) {
     int fd = fcntl(dir, F_DUPFD_CLOEXEC, 0);

@@ -27,6 +27,8 @@ ExtProc.release(p)
 
 `SpawnConfig.sessions` decides where externals live: in a session each (`Detach`), as jobs in this session (`Share`), or in this process's group (`Inherit`).
 
+With `SpawnChanges`, `Spawner.spawn` also tells an `omb_vfs.ChangeCollector` of every file that the program and its descendants are about to change (Linux 5.8). Such programs get no rights that their caller does not have. Run `Spawner.watch_trees` in a task of its own, or they wait whenever the task that does the chores is busy, and end it with `dismiss_watcher`. Both take the number of the turn, from 1 up, so that a watcher that starts late does not outlive its end. When the caller has its answer, `Spawner.end_tracking` leaves what still runs to itself and names the programs that lost rights.
+
 ## Processes that are not externals
 
 `Process` and `TerminationTargets` (`proctree.blood`) hold processes by pidfd, so a signal never reaches a number that was used again. `list_processes` and `signal_pinned` (`procs.blood`) read `/proc`.

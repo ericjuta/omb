@@ -35,10 +35,16 @@ The command line of omb, and the one place where all services of the program mee
 | `subcommands.blood` | the commands of omp, and where omb stops because it does not have one |
 | `worktree_command.blood` | `omb worktree`, which shows the copies of agents, removes those left by an omb that has ended, and adds a worktree |
 | `session_worktree.blood` | `/wt`, and the settings `worktree.{clone,cleanSource,onStart,onExit}`: the worktrees that sessions go to |
+| `hub_host.blood` | what the hub of `/model`, `/context` and `/agents` shows, and the user's choices for agents |
+| `moved_names.blood` | the line, once ever, about roles and agents that go to another provider than by omp's order |
+| `recent_models.blood` | the models that the user has taken last, in a file of omb's own |
+| `usage_host.blood` | the two pages of `/usage`, and when a provider is asked again |
+| `plugins_page_host.blood` | the page of plugins in `/settings` |
 | `git_host.blood` | the task that works on the repository for `/git`, and looks every two seconds whether it has changed |
 | `review_host.blood`, `review_prompt.blood` | `/review`: what is to be read, the question with the number of reviewers, and the request for the agent |
 | `commit_command.blood` | `/commit`, which asks the agent to commit its own changes |
 | `export_command.blood` | `/export`, `/dump`, `/fresh`, `/changelog` and `--export` |
+| `fleet_host.blood`, `deeds_host.blood` | what an open `/hub` gets by itself: the opened agent as it works, numbers from transcripts, and the log of what agents did |
 | `screen_host.blood` | what the interactive mode asks for: other sessions, models, thinking levels and accounts |
 | `form_pictures.blood` | pictures for a form of `ask`: files that no restricted folder has, and addresses that the user has clicked on |
 

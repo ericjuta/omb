@@ -58,6 +58,11 @@ Ports the models slice of upstream `packages/coding-agent` at 19.8.11.
   - The ARN of an inference profile names `amazon-bedrock`.
   - When the user has no provider for chats with a key or login, all this is as in omp: a session then starts on the machine's account. A provider of his whose list could not be fetched counts as one,
     but not a local server that omb looks for by itself.
+- **What you took last does not decide which provider a name means** (`ModelChoices.usage_decides`). In omp a model that was used last goes before `modelProviderOrder`, also for a role, for
+  `task.agentModelOverrides` and for an agent's own model. So one choice in `/model` moves all of them to another provider, whom you then pay, and nothing says so. In omb the order of use is for lists alone.
+  A name without a provider goes to the provider that `modelProviderOrder` or omp's own order names first, also when you type it. omb went by omp's order before. The first screen after that says once ever which
+  roles and agents of yours go to another provider now, and how to pin them, and once for each folder the same of those that a project brings (`packages/ca_cli/moved_names.blood`). What could not be compared,
+  for instance because the screen was closed or a list of models did not come, is tried again at the next start. A run with `-p` says nothing and leaves it to the next screen.
 - When an agent runs on its parent's model because omb cannot use the one that the user has chosen for it, omb says so in one line. omp says nothing.
 
 - **An update keeps the frontmatter that a skill has.** `enabled`, `hide` and `disable-model-invocation` stay as in omp since `6ecd5bf21c` and `fca9eb8737` (19.9.1); 19.8.11 drops them, so a hidden or disabled skill comes back. All members that omb does not know stay too, with the same values; omp, also at 19.9.1, drops those. Comments of YAML and the way a value is spelled are not kept. When the frontmatter is no valid YAML, a member without a value, or with one that cannot be read for certain, is left out.

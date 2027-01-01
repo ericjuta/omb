@@ -11,7 +11,15 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `commands.blood` | the commands behind `/`, and the names of those that omb lacks |
 | `field.blood` | the text field: earlier prompts, and the list of completions |
 | `complete.blood` | the task that finds files |
+| `mentions.blood` | the list behind `@` and `^`: agents, models, changed files and pull requests beside the files |
+| `address.blood` | messages that begin with an agent's name and go to it |
+| `words.blood`, `words_task.blood` | the ends of words, the marks of spelling, `/words`; and the task that has the words, learns and forgets |
+| `emoji.blood`, `emoji_data.blood` | emoji by name and by signs |
+| `proposal.blood` | the next message as the model guesses it |
+| `glow.blood` | what stands out in the text of the box |
+| `box_look.blood` | the settings of all these |
 | `picker.blood` | lists to choose from |
+| `hub_view.blood`, `hub_view_tern.blood` | the hub of `/model`, `/context` and `/agents` |
 | `login.blood` | the form of a login |
 | `form.blood` | forms of `ask`, of MCP servers and of extensions: keys, drawing, and what is read of a server's |
 | `ask_form.blood` | the form of the tool `ask`: made from the model's HTML, and its answers |
@@ -22,6 +30,11 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `dialog_time.blood` | the time after which a question of an extension closes by itself |
 | `widgets.blood` | the lines of extensions above and below the message box |
 | `aside.blood`, `aside_tern.blood` | the cards of side questions (`/btw`), and what the user does with them |
+| `agents.blood`, `fleet_side.blood` | `/hub`: the list of agents with its filter, details and sums, and the opened agent |
+| `fleet_feed.blood` | what the program sends to an open `/hub` by itself |
+| `fleet_activity.blood` | the tab "Activity", and the Tape in Tern |
+| `fleet_back.blood` | how `/hub` makes way for the question of an agent or a list of models, and comes back |
+| `relays.blood` | notes about messages between agents |
 | `todo.blood` | the list of the tool `todo` above the prompt, and `/todo` |
 | `settings.blood` | the frame of `/settings`, whose screen is `omb_ca_settings_view` |
 | `console.blood` | programs that the user drives (`bash` with `pty: true`): the terminal in memory, its picture, its keys |
@@ -33,11 +46,18 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `question_tern.blood` | the question about a call for Tern, and what a click on it does |
 | `turn.blood` | thoughts that fold, tries that failed, summaries, small rows, and the way back to a prompt |
 | `turn_tern.blood` | the same for Tern, with the buttons of prompts, answers and errors |
+| `request_line.blood` | the line about a request that is slow or silent, and asking again |
+| `steps.blood` | how much of the calls shows (`display.toolActivity`), and the line below a step (`display.stepSummaries`) |
 | `card.blood` | calls of tools |
+| `coming.blood` | calls that the model still writes: their cards grow with what has come |
+| `media_tern.blood` | files in the cards of `read` that Tern has a viewer for |
 | `eval_card.blood` | calls of `eval` |
 | `approval.blood` | the question whether a call may run |
 | `plugins.blood` | the question before a plugin is changed, and the words behind `/plugins` and `/marketplace` |
 | `charts.blood` | charts under the tables of an answer: the task that draws them, and their colors |
+| `figures.blood`, `answer_pictures.blood` | drawings in an answer, and the pictures that it names |
+| `figures_tern.blood` | Mermaid diagrams in Tern |
+| `rich_copy.blood` | an answer or a table on the clipboard with its formatting |
 | `visible.blood` | the text of a call with every hidden character made visible |
 
 ## Rules
