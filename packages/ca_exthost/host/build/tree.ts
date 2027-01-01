@@ -9,6 +9,8 @@ export const pin = JSON.parse(fs.readFileSync(path.join(hostDir, "upstream.json"
 	repository: string;
 	commit: string;
 	version: string;
+	/** The version that the bundle gives as its own, as all of omb does (`PORTING.md`). */
+	identity: string;
 	bun: string;
 	assets: Record<string, { path: string; sha256: string }>;
 	/** The native addon upstream's own tests need; the bundle does not. */
@@ -21,7 +23,7 @@ export function option(name: string): string | undefined {
 }
 
 /** Where `--upstream` is without the option. */
-export const defaultUpstream = (): string => path.join(os.homedir(), ".cache/omb/oh-my-pi");
+export const defaultUpstream = (): string => path.join(os.homedir(), `.cache/omb/oh-my-pi-${pin.version}`);
 
 export function run(command: string[], cwd: string, env: Record<string, string | undefined> = process.env): void {
 	const result = Bun.spawnSync(command, { cwd, env, stdout: "pipe", stderr: "pipe" });

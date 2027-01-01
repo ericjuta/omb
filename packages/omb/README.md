@@ -134,6 +134,8 @@ python3 packages/omb/oracle/project_servers.py compare <empty scratch directory>
 
 `oracle/agent_keys.py <empty scratch directory> <omb program>` runs agents with the models of four providers and two accounts of one of them at the same time, and reads from each request whose key it brought. Play it when something changes in how requests get their keys.
 
+`scripts/no-account <omb program>` starts omb where nothing is set up, on a machine that has credentials of Amazon or Google, played on 127.0.0.1. Nothing may be sent to such an account before the user has named its provider, and then something must be. Play it when something changes in the choice of a model or in the logins.
+
 `oracle/envrc.py <empty scratch directory> <omb program>` plays a project with an `.envrc` and a `direnv` of its own. With `secrets.enabled: on` no request may hold the password that the file sets, though each command has it. On a small screen the question takes no yes before the end of the file was seen, and a file that is too long is refused.
 
 `oracle/agent_threads.py <empty scratch directory> <omb program>` counts the threads that an agent really holds, while it waits for its model and while it runs a command, and compares them with `SESSION_TASKS`. It prints who holds them. Play it when a stage of a session gets or loses a task. The program needs its symbols.

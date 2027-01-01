@@ -11,12 +11,18 @@ import { FencedThinkingScanner } from "../src/dialect/fenced-thinking";
 import { ThinkingInbandScanner } from "../src/dialect/thinking";
 import * as headers from "../src/providers/inference-headers";
 import * as speed from "../src/providers/stencil-speed";
+import * as grammar from "../src/providers/grammar";
 import * as transform from "../src/providers/transform-messages";
 import * as vision from "../src/providers/vision-guard";
 import * as blobRef from "../src/utils/blob-ref";
 import * as source from "../src/utils/reasoning-source";
 import * as args from "../src/utils/tool-call-arguments";
+import type { Tool } from "../src/types";
+import * as types from "../src/types";
+import { resolveCacheAffinitySessionId } from "../src/utils";
+import * as healing from "../src/utils/stream-markup-healing";
 import * as carry from "../src/utils/tool-carry";
+import * as changes from "../src/utils/tool-changes";
 import * as choice from "../src/utils/tool-choice";
 import { maybe, one, pick, some } from "./random";
 
@@ -91,18 +97,58 @@ function assistant(models: Model[], target: Model, at: number): AssistantMessage
 
 function conversation(models: Model[], target: Model): Message[] {
 	return Array.from({ length: 1 + pick(8) }, (_, at): Message => {
+		const message = messageAt(models, target, at);
+		return pick(6) === 0 ? { ...message, shakeRewriteAt: pick(10) } : message;
+	});
+}
+
+function messageAt(models: Model[], target: Model, at: number): Message {
 		switch (pick(7)) {
 			case 0: return { role: "user", content: one([one(TEXTS), [{ type: "text", text: one(TEXTS) }, { type: "image", data: "aGk=", mimeType: "image/png" }]]), ...one([{}, {}, { historyRewriteAt: pick(10) }]), timestamp: at } as Message;
 			case 1: return { role: "developer", content: one(TEXTS), ...one([{}, { providerPayload: { type: "anthropicMessage", effort: "low" } }, { providerPayload: { type: "anthropicMessage", toolChanges: [] } }]), timestamp: at } as Message;
 			case 2:
 			case 3: return {
 				role: "toolResult", toolCallId: one(IDS), toolName: "read", content: one([[], [{ type: "text", text: one(TEXTS) }], [{ type: "text", text: "a" }, { type: "text", text: "b" }]]),
-				isError: pick(2) === 0, ...one([{}, {}, { prunedAt: pick(10) }]), timestamp: at,
+				isError: pick(2) === 0, ...one([{}, {}, { prunedAt: pick(10) }, { compactedAt: pick(10) }]), timestamp: at,
 			} as Message;
 			default: return assistant(models, target, at);
 		}
-	});
 }
+
+const TOOL_NAMES = ["a", "b", "c", "d", "e"];
+
+function toolOf(name: string): Tool {
+	return { name, description: one(["one", "two"]), parameters: one([{ type: "object" }, { type: "object", properties: { x: { type: "string" } } }]), ...one([{}, {}, { strict: true }]) } as Tool;
+}
+
+function someNames(): string[] {
+	return TOOL_NAMES.filter(() => pick(2) === 0);
+}
+
+function planAtRandom(): void {
+	const definitions = new Map(someNames().map(name => [name, toolOf(name)] as const));
+	const live = someNames().map(name => (definitions.has(name) && pick(2) === 0 ? definitions.get(name)! : toolOf(name)));
+	const turns = Array.from({ length: pick(4) }, (_, at) => ({
+		index: at * 2 + 1,
+		...(pick(3) === 0 ? { added: someNames() } : { active: someNames() }),
+		...(pick(2) === 0 ? { redefined: someNames().map(toolOf) } : {}),
+	}));
+	changes.planToolChanges({
+		definitions, offered: [...definitions.keys()].filter(() => pick(4) !== 0), turns, redefines: pick(4) !== 0,
+		...(pick(4) === 0 ? { unknown: new Set(someNames()) } : {}),
+		...(pick(4) !== 0 ? { live: { index: 9, tools: live, withdraws: pick(3) !== 0 } } : {}),
+	});
+	const context = { messages: [], tools: someNames().map(toolOf), inactiveTools: someNames().map(toolOf), supersededTools: someNames().map(toolOf) };
+	const kept = new Set(someNames());
+	changes.declaredToolDefinitions(context, name => kept.has(name));
+}
+
+const MEDIA = [
+	{ type: "text", text: "t" }, { type: "image", data: "aGk=", mimeType: "image/png" }, { type: "audio", data: "aGk=", mimeType: "audio/mp3" },
+	{ type: "audio", data: `blob:sha256:${"0123456789abcdef".repeat(4)}`, mimeType: "audio/mp3" },
+	{ type: "video", videoId: "v", sourcePath: "/v.mp4", mimeType: "video/mp4" }, { type: "video", videoId: "v", sourcePath: "/v.mp4", mimeType: "video/mp4", data: "aGk=" },
+	{ type: "video", videoId: "v", sourcePath: "/v.mp4", mimeType: "video/mp4", preview: { type: "image", data: "aGk=", mimeType: "image/png" }, metadata: { fileSize: 3 } },
+];
 
 const PIECES = [
 	"<think>", "</think>", "<thinking>", "</thinking>", "<scratchpad>", "</scratchpad>", "```thinking\n", "```", "``", "`", "\n", "\n\n", " ", "   ", "\t", "    ", "\\", "\\\\", "~~~", "- ", "1. ", "001) ", "# ", "> ",
@@ -129,7 +175,12 @@ test("messages", () => {
 	for (let i = 0; i < Number(process.env.RECORD_COUNT ?? 6000); i++) {
 		const target = one(models);
 		const messages = conversation(models, target);
-		transform.transformMessages(messages, target as never, one([undefined, normalize, normalize, underscored]) as never, one([undefined, undefined, { targetCredentialId: 1 }, { declaredToolNames: new Set(["a.b", "bad name"]) }, { duplicateToolCallIdSuffixPrefix: "dup", maxNormalizedToolCallIdLength: 9 }, { targetCompat: one(models).compat }]) as never);
+		try {
+			transform.transformMessages(messages, target as never, one([undefined, normalize, normalize, underscored]) as never, one([undefined, undefined, { targetCredentialId: 1 }, { declaredToolNames: new Set(["a.b", "bad name"]) }, { duplicateToolCallIdSuffixPrefix: "dup", maxNormalizedToolCallIdLength: 9 }, { targetCompat: one(models).compat }]) as never);
+		} catch (error) {
+			// Two of upstream's rules contradict each other for some models that only this script puts on a host.
+			if (!(error instanceof Error) || error.name !== "AmbiguousOverlapError") throw error;
+		}
 		if (i % 4 === 0) transform.withCredentialRedaction(true, () => transform.redactSensitiveCredentials(one(TEXTS)));
 		const turn = messages.find(message => message.role === "assistant");
 		if (turn) {
@@ -144,6 +195,19 @@ test("messages", () => {
 	}
 	for (const model of models) {
 		carry.carriesToolChanges(model);
+		carry.toolRedefinition(model);
+		carry.toolRedefinition({ ...model, baseUrl: "https://proxy.example/v1" });
+		vision.sendsAudioInputOnWire(model);
+		vision.sendsVideoInputOnWire(model);
+		vision.inlineMediaBudget(model);
+		types.serviceTierFamily(model);
+		for (const tier of [undefined, "flex", "priority", "ultrafast", "scale"] as const) {
+			types.getServiceTierCostMultiplier(model, tier);
+			types.realizesPriorityServiceTier(tier, model);
+			types.getPremiumServiceTierRequests(tier, model, { served: pick(2) === 0 });
+			types.shouldSendServiceTier(tier, model);
+		}
+		healing.writesToolCallsAsText(model, one([undefined, true, false]));
 		choice.allowsForcedToolChoice(model);
 		vision.sendsImageInputOnWire(model);
 		renderDemotedThinking(model.id, one(THOUGHTS));
@@ -159,6 +223,27 @@ test("messages", () => {
 			const tier = one([undefined, "priority", "ultrafast", "flex"] as const);
 			speed.applyStencilSpeedHeader({ ...sent }, model, tier);
 			headers.resolveOpenCodeGoCacheAffinity({ ...model, providerType: one([undefined, "opencode-go"]) }, one([undefined, "", "k"]));
+		}
+	}
+	for (let i = 0; i < 2000; i++) planAtRandom();
+	for (let i = 0; i < 300; i++) vision.flattenFallbackMediaBlocks(some(MEDIA, 4) as never, one([undefined, {}, { audio: true }, { video: true }, { audio: true, video: true }]) as never);
+	for (const bytes of [0, 1, 2, 3, 4, 1000, 1001]) vision.base64Length(bytes);
+	for (const format of [{ syntax: "lark", definition: "start: x // c\nx: /a/" }, { syntax: "regex", definition: "a+" }] as const) {
+		for (const parameters of [{}, { properties: {} }, { properties: { input: { type: "number" } } }, { type: "object", properties: { a: {}, input: { type: "string", description: "d" }, z: { type: "string" } }, required: ["input"] }]) {
+			grammar.withArgumentGrammar(parameters, format);
+		}
+	}
+	for (const written of ["", '{"a":1}', "x".repeat(600)]) {
+		for (const why of [undefined, "off", "no-intent"] as const) {
+			const call = { type: "toolCall", id: "c", name: "read", arguments: healing.refusedTextToolCallArguments(written, why) } as const;
+			healing.textToolCallRefusal(call);
+		}
+	}
+	healing.textToolCallRefusal({ type: "toolCall", id: "c", name: "read", arguments: { __parseError: "other" } });
+	healing.textToolCallRefusal({ type: "toolCall", id: "c", name: "read", arguments: { path: "a" } });
+	for (const cacheAffinitySessionId of [undefined, "", "fork"]) {
+		for (const parentSessionId of [undefined, "", "parent"]) {
+			for (const cacheRetention of [undefined, "none", "long"] as const) resolveCacheAffinitySessionId({ cacheAffinitySessionId, parentSessionId, cacheRetention });
 		}
 	}
 	for (const id of [...IDS, "|", "a|b|c", "x".repeat(64), `${"é".repeat(40)}|${"y".repeat(80)}`]) {

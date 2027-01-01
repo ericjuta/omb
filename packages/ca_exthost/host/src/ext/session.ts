@@ -203,6 +203,7 @@ export class HostSession {
 			const guidance = params.nativeTools?.[name];
 			return guidance === undefined ? undefined : { tool: this.#nativeTool(name, guidance), makeContext: () => ({}) as AgentToolContext };
 		});
+		this.runner.setApprovalModeReader(() => callSync("session.approvalMode", { session }) as never);
 		this.runner.onError(error => notify("ext.error", { session, ...error }));
 		for (const extension of loaded.extensions) this.#watch(extension);
 	}

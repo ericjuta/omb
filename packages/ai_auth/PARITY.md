@@ -1,6 +1,6 @@
 # omb_ai_auth parity
 
-Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry` and `usage` at 6259f67 (19.8.11).
+Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry` and `usage` at a1f4b25 (19.9.1).
 
 ## Left out on purpose
 
@@ -11,7 +11,7 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 - Subscribers to disabled credentials are one switch, `listen_disabled`. Host events are sent after the state's lock is released.
 - `PI_PROXY` for logins and refreshes is the layer `ProxiedHttp("")`, which `main` puts around the network, where upstream replaces the global `fetch`.
 - `AuthOptions` has no resolvers for ranking strategies and usage providers, and no override of the refresh. Extensions go through `AuthHost`.
-- A known double: `oauth/antigravity_credentials` and `oauth/antigravity_binary` read agy's login and install it as `agy_credentials` and `agy_binary` of `omb_ai_google` do. Those need the whole logger, which is dear below a login (PORTING.md, layers). A change of one belongs in the other too.
+- A known double: `oauth/antigravity_credentials` and `oauth/antigravity_binary` read agy's login and install it as `agy_credentials` and `agy_binary` of `omb_ai_google` do. Those need the whole logger, which is dear below a login (PORTING.md, layers). A change of one belongs in the other too; `ai_stream/agy_copies_tests` compares the variables and the directory that both give agy.
 - The Antigravity CLI installer requests the Darwin manifest on macOS and the Linux manifest on Linux.
 - `run_login` does not look at paused providers, ask to accept a risk, or ask for a pasted code by prompt. Those are for `AuthStorage.login`.
 - Sources of lent logins are polled only under `AuthStorage.serve`. Removing a source ignores its running listing instead of ending it.
@@ -19,10 +19,16 @@ Upstream: `packages/ai/src/auth`, `auth-storage.ts`, `auth-retry.ts`, `registry`
 ## Differences
 
 - A key from the project's `.env` comes after all of the user's (`get_project_api_key`).
+- **Stricter on purpose: a locked login is not replaced by a key that bills differently** (`AuthState.held_login`). When the keyring does not open the login of a subscription, omp goes on with a pasted key, the one of an extension, the environment or any other stored key, and says nothing. omb asks the keyring again, waits up to 3 seconds and then fails with a `SealedCredentialError` that says how to use the other key and how to be rid of the login. Only another login of the provider serves in its place, or the token of one in the environment (`OPENAI_CODEX_OAUTH_TOKEN` and four more). A key from a login prompt counts as a subscription where the provider's rules say so. `--api-key` and `models.yml` go before logins as always. `source` names the login, `held` with it, so the provider's models stay in the lists. Requests for model lists and usage use no other key either. A stored key that is locked and is no subscription gives way to the next key as in omp.
+- **The same when a login cannot be renewed for the moment**: omp goes on with any other key, omb tries again and then fails with the `OAuthRefreshUnavailableError`, which then names `/login`, `/logout` and the ways to give a key. Without such a key it is as in omp.
+- **The same when the provider has ended a login for good**: omb turns it off and says so with the sentence of omp, at once. omp then goes on with the next key. In omb the request fails with an `EndedLoginError` when there is such a key, also after the next start, because the row stays in the store with its cause. `/logout` of that account, a new login, a key from a login prompt, `--api-key` or `models.yml` ends that. Without such a key it is as in omp. A login that omp has turned off counts too, unless the user has signed out, also with `omp auth-broker logout`, or the row comes from the first database of omp, which kept no reason (`is_ended_cause`).
+- **The same when the login does not offer the service tier** ("Fast"): omp sends the request with a key, omb with the login and without the tier, and says so once. Only the key of another subscription, or the token of a login in the environment, goes before.
+- A login that is locked or has ended can be taken away: `remove_by_id` and `remove` note in its row that the user has signed out, and a new login of the same account takes its place, by the identity key that the row keeps unsealed. omp stores the new login beside a locked one, and its `remove` with an id finds neither. `CredentialStore.idle` tells what the last reading of the store has met, so a store that cannot be read any more frees no other key.
+- Logging out of the Antigravity CLI deletes the directory that requests have made for the account, with agy's copy of the login and its conversations. Signing in anew deletes the old copy. When that fails, omb names the directory. In omp both stay. An agy that another omb or omp runs for the account may write its copy again until it ends.
 - An environment variable that is set but empty counts as missing.
 - The lookup of the Google credentials file is not cached.
 - LiteLLM and Fireworks Nexus send their two usage requests one after the other.
-- Fireworks Nexus: when `/verifyApiKey` does not lead to the user of a key, omb looks at the accounts and users that the key may list, and takes the user when there is exactly one; omp gives no report. With several, `/usage` says that Fireworks does not tell whose key it is. The month has its real length where omp takes 30 days, and the report says when overage is off. A key from `models.yml` has a report too, as long as its requests go to `https://api.fireworks.ai`.
+- Fireworks Nexus: when `/verifyApiKey` does not lead to the user of a key, omb looks at the accounts and users that the key may list, and takes the user when there is exactly one; omp gives no report. With several, `/usage` says that Fireworks does not tell whose key it is. The month has its real length where omp takes 30 days, and the report says when overage is off. The log names the address without its query, which has the user's email. A key from `models.yml` has a report too, as long as its requests go to `https://api.fireworks.ai`.
 - A usage answer's body is read before its status is judged, so a 401 whose body breaks off counts as a network error and does not drop the kept report.
 - ClinePass skips a window type that is named like a member of a JavaScript object (`toString`); upstream makes a broken row of it.
 - A body that is only a byte order mark reads as `null`; Bun gives an error.
@@ -71,11 +77,11 @@ Moving logins (`transfer.blood`, from `commands/auth.ts`):
 Refreshing and accounts:
 
 - New tokens that the store does not take stay in the memory of this process, serve from there and are offered to the store again, at the latest when it closes. `AuthHost.on_unsaved` hears of it. Upstream gives them up after its last try. When the store refuses them although the row and the lease are unchanged, `refreshed` is true; upstream says false.
-- A store that another process writes to keeps no login from being used (omp since `186b59ed0`, after 19.8.11): the refresh counts as one that may work later, and no block of five minutes is written, which every process would share. That version also saves without the write lock what the store holds already; here `save_refreshed` leaves the store alone then.
+- Tokens that the store holds already are not written again when another process keeps it busy; upstream tries without the write lock.
 - A lease under which tokens could not be saved ends at once but still names its owner, so that the next process does not take a refusal of the old token for a dead login. Upstream releases it.
 - Errors of a refresh by an extension, the host or a broker are quoted without secrets, also in `disabled_cause`. Whether the login is dead is decided on the whole text.
 - `refresh_stored` has no `credentialFromRow`: its only caller outside of this package, the MCP login, passes the row on as it is. `canRefresh`, `refresh` and `mergeRefreshedCredential` are `can_renew_row`, `renew_row` and `merge_row` of `AuthHost`.
-- After each wait a credential is found again by the id of its row: in a choice, for a stored key, after a refusal and for a spent quota. Upstream uses the place that the row had in the list, so when a row before it goes meanwhile, it takes the neighbour. `moved_rows_tests.blood` has the cases.
+- After each wait a credential is found again by the id of its row: in a choice, for a stored key, after a refusal and for a spent quota. In some of these upstream uses the place that the row had in the list, so when a row before it goes meanwhile, it takes the neighbour. `moved_rows_tests.blood` has the cases.
 - Before a token leaves, it is compared once more with its row and with the accounts that the session may use. A token of another account is an error; upstream has no such check.
 - The usage of a login that does not say whose it is belongs to a row only by its token. Upstream takes the first such row.
 
@@ -107,23 +113,23 @@ Usage reports and saved resets:
 
 | Fixture | What it holds | Written by |
 |---|---|---|
-| `env_keys.txt` | the variables of 115 providers | `oracle/env_keys.ts` |
-| `usage_calls.txt` | 315 calls of 18 functions of `usage-report.ts`, `rank.ts` and `usageCacheIdentity` | `oracle/usage_state.ts` |
+| `env_keys.txt` | the variables of 118 providers | `oracle/env_keys.ts` |
+| `usage_calls.txt` | 284 calls of 18 functions of `usage-report.ts`, `rank.ts` and `usageCacheIdentity` | `oracle/usage_state.ts` |
 | `usage-plans.txt` | the usage calls of 17 of upstream's test files | `oracle/usage-record.ts` |
 | `usage-plans-generated.txt` | the same modules with missing members, wrong types, cut JSON, error statuses and network errors | `oracle/usage-generate.ts` |
-| `usage_modules.jsonl` | 444 calls of the other usage modules, the ranking strategies and the header parsers | `oracle/usage-modules-preload.ts`, `oracle/usage-modules-generate.ts` |
-| `usage_service.jsonl` | 10 made-up stories played against `AuthStorage`: requests, cache rows, history and blocks after each step | `oracle/usage_service.ts` |
-| `select_generated.jsonl`, `select_tests.jsonl` | which credential each step gives, for made-up accounts and for upstream's own tests | `oracle/select-generate.ts`, `oracle/select-record.ts` |
-| `sign_in.jsonl` | 406 logins and refreshes of the engines, with prompts, requests and results | `oracle/sign-in.ts` |
-| `flows-a-tests.txt` | 63 calls of upstream's tests for Copilot, Cursor, Devin, Kiro, Z.ai and Muse Code | `oracle/flows-a-preload.ts` |
-| `flows-a-generated.txt` | 398 calls of the same functions with cut, malformed and refusing answers | `oracle/flows-a-cases.ts` |
-| `flows_b.jsonl` | 377 calls of the other providers' functions | `oracle/flows-b.ts` |
+| `usage_modules.jsonl` | 425 calls of the other usage modules, the ranking strategies and the header parsers | `oracle/usage-modules-preload.ts`, `oracle/usage-modules-generate.ts` |
+| `usage_service.jsonl` | 11 made-up stories played against `AuthStorage`: requests, cache rows, history and blocks after each step | `oracle/usage_service.ts` |
+| `select_generated.jsonl`, `select_tests.jsonl` | which credential each step gives, for made-up accounts and for upstream's own tests | `oracle/select-generate.ts`, `oracle/select-record.ts`; in two calls omb means to do otherwise, and they have its answer beside upstream's (`OWN` in `oracle/select-pack.ts`) |
+| `sign_in.jsonl` | 411 logins and refreshes of the engines, with prompts, requests and results | `oracle/sign-in.ts` |
+| `flows-a-tests.txt` | 80 calls of upstream's tests for Copilot, Cursor, Devin, Kiro, Z.ai and Muse Code | `oracle/flows-a-preload.ts` |
+| `flows-a-generated.txt` | 438 calls of the same functions with cut, malformed and refusing answers | `oracle/flows-a-cases.ts` |
+| `flows_b.jsonl` | 378 calls of the other providers' functions | `oracle/flows-b.ts` |
 | `auth_db.json` | databases of every version from 0 to 10 as upstream leaves them, 150 random operations with what upstream's store gives after each, sealed rows under a fixed key | `oracle/auth_db.ts` |
 | `clients.txt` | the SHA-256 of each client id and secret | `oracle/clients.ts` |
 
 Client ids and secrets have placeholders in the fixtures, such as `{google_ai_ultra.client_secret}`. The tests put the constants of the source in, and `clients_tests.blood` compares those with upstream's by their SHA-256.
 
-The generated fixtures are a part of longer recordings, chosen by `oracle/shorten.ts`: some calls for each function or provider that end differently. The whole recordings passed before they were cut: 1595 calls in `flows-a-generated.txt`, 1273 in `flows_b.jsonl` (with 44 left out, see below), 924 in `sign_in.jsonl`, 5646 in `select_generated.jsonl`, 1435 in `usage-plans-generated.txt`, 1350 in `usage_calls.txt`, 20777 calls of the usage modules, 200 usage stories and 400 operations on `agent.db`.
+The generated fixtures are a part of longer recordings, chosen by `oracle/shorten.ts`: some calls for each function or provider that end differently. The whole recordings passed too: 1635 calls in `flows-a-generated.txt`, 1317 in `flows_b.jsonl` (with 44 left out, see below), 948 in `sign_in.jsonl`, 5646 in `select_generated.jsonl`, 1435 in `usage-plans-generated.txt`, 1323 in `usage_calls.txt`, 1744 calls of the usage modules and 60 usage stories. What differs: the address in five lines of Fireworks' log, and a story with an empty answer, which the recorder's made-up `fetch` refuses and a real one reads as `null`.
 
 `oracle/auth_db.sh` also lets upstream open the files that omb wrote. `oracle/vault.sh` compares the keyring calls.
 
@@ -139,9 +145,11 @@ Of the usage tests: `claude-usage-retry` is dropped (a usage request is sent onc
 
 That logins are renewed side by side is shown by a token endpoint that answers nobody before three requests are there.
 
-`auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.
+`auth-retry.test.ts` is ported except the `isAuthError` override, which nothing uses, the table of `isAuthRetryableError`, which `omb_ai` has, and the resolver that works once. The stream retry tests need the driver of `streamSimple`. Of the recorded selections these are left out: tests with a ranking strategy of their own or without the built-in usage module; Claude logins (copies of 12 test files with `kimi-code` check the same rules); calls during which the user pins, another process changes the store or the keyring opens, or the caller leaves, because a recording has only the state before the call; stand-ins for `getOAuthApiKey` or the store; and a refused key that is an older token of the account. Tests by hand cover the last, a caller that has left, and a peer that refreshes first.
 
 `auth-transfer.test.ts` is ported by hand in `transfer_tests`, with the cases where omb is stricter. The runs of the command itself are in `ca_cli/auth_command_tests`.
+
+`sealed_tests.blood` has the cases of `auth-storage-sealed-credentials.test.ts` with a keyring that is locked at first, opens later, or never answers, what serves for a locked login of each kind, and after a login has ended.
 
 `moved_rows_tests.blood` stops a task at one step, removes a row there and lets the task go on. Upstream has no such tests; `oracle/moved_rows.ts` shows what it does in two of the cases.
 

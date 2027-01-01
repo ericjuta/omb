@@ -213,7 +213,7 @@ Every request has `session` where it concerns one. (b) marks blocking calls.
 **Session**, all under `session.`:
 
 - (b) `activeTools`, `allTools`, `commands`, `thinkingLevel`, `serviceTiers`, `name`, `model`, `isIdle`, `hasPendingMessages`,
-  `contextUsage`, `systemPrompt`, `skills`, `modeState`, `pendingPlanReview`, `resolvePlanReview {reviewId, choice, input}`
+  `contextUsage`, `systemPrompt`, `approvalMode`, `skills`, `modeState`, `pendingPlanReview`, `resolvePlanReview {reviewId, choice, input}`
 - `sendUserMessage {content, options, extension}` (the path of the extension that sends it), `setActiveTools {names}`, `setModel {model}`, `setName {name}`, `openPlanReview`,
   `setMode {request}`, `compact {instructions | options}`, `setSkillHidden {name, hidden}`, `contextBreakdown`, `ephemeralTurn {options,
   signal}`, `startLive {options}`, `waitForIdle`, `newSession {parentSession, setup}`, `branch {entryId}`, `navigateTree {targetId,

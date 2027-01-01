@@ -44,7 +44,7 @@ export function encode(value: unknown, seen: object[] = []): unknown {
 	if (value === undefined) return { $undefined: true };
 	if (typeof value === "function" || typeof value === "symbol" || typeof value === "bigint") throw new Unsupported(typeof value);
 	if (typeof value === "string" && !value.isWellFormed()) throw new Unsupported("lone surrogate");
-	if (typeof value === "number" && !Number.isFinite(value)) throw new Unsupported("not finite");
+	if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))) throw new Unsupported("not finite, or -0");
 	if (value === null || typeof value !== "object") return value;
 	if (seen.includes(value)) throw new Unsupported("cycle");
 	const inside = [...seen, value];
@@ -73,6 +73,7 @@ export function encode(value: unknown, seen: object[] = []): unknown {
 	const out: Record<string, unknown> = {};
 	for (const [key, item] of Object.entries(value)) {
 		if (isTool && key === "parameters" && typeof item === "function") out[key] = { $type: definitionOf(item) };
+		else if (value.type === "toolCall" && key === "arguments" && item && Object.values(item).includes(undefined)) throw new Unsupported("an undefined argument");
 		// Notes of one provider's parser, which upstream's tests leave on the calls.
 		else if (value.type === "toolCall" && (key === "partialArgs" || key === "streamIndex")) continue;
 		else if (item !== undefined && !((isModel || isTool) && typeof item === "function")) out[key] = encode(item, inside);
@@ -160,6 +161,10 @@ export function wrap(name: string, original: (...args: unknown[]) => unknown, li
 		};
 		const real = Date.now();
 		setSystemTime(new Date(NOW));
+		if (Date.now() !== NOW && given) {
+			given = undefined;
+			skip(name, "a test with a clock of its own");
+		}
 		depth += 1;
 		try {
 			const result = original.apply(this, args);

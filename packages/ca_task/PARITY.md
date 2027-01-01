@@ -116,7 +116,7 @@ With `models.offline` an agent runs on a model of its parent's provider, whateve
 - The last reminder to `yield` does not force the tool on the model; the session cannot ask for a tool yet.
 - A turn that a message began reports to the parent as a job, whoever wrote the message. Upstream relays an answer to another agent to that one.
 - When omb ends while an agent is just starting, the agent sends nothing more once the session at the top is closed and has printed its answer. A request that began in the last moment before that goes out and is paid for.
-- A message that came too late for the run under way begins a turn one second after its end. A prompt within that second takes it along. After a stop it waits for the next prompt, and is lost if the agent is parked before.
+- A message that came too late for the run under way begins a turn one second after its end. A prompt within that second takes it along. What the user has written and the agent has not read comes back to him when he stops it: into the line to that agent, or into the history of prompts.
 - A name that is not a text is ignored in messages about a wrong call; upstream shows it as an empty name.
 - `proc://<id>/kill` waits up to two seconds until the command of a job has ended, and says when it has not; see "Jobs" in the `PARITY.md` of `omb_ca_exec`.
 - `wait` asks the daemon for services once, for at most 2 seconds, before it begins.

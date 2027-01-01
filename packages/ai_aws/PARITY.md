@@ -1,6 +1,6 @@
 # omb_ai_aws parity
 
-Ports the AWS part of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11: `providers/aws-sigv4.ts`, `aws-eventstream.ts`, `aws-credentials.ts`, `aws-fetch.ts`, `amazon-bedrock.ts`, `bedrock-request-metadata.ts`, `providers/kiro/`, `utils/aws-profile.ts`, `registry/aws.ts`, `registry/amazon-bedrock.ts`, and the cases for Bedrock and Kiro in `mapOptionsForApi` of `stream.ts`.
+Ports the AWS part of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.9.1: `providers/aws-sigv4.ts`, `aws-eventstream.ts`, `aws-credentials.ts`, `aws-fetch.ts`, `amazon-bedrock.ts`, `bedrock-request-metadata.ts`, `providers/kiro/`, `utils/aws-profile.ts`, `registry/aws.ts`, `registry/amazon-bedrock.ts`, and the cases for Bedrock and Kiro in `mapOptionsForApi` of `stream.ts`.
 
 A request has the same address, headers and JSON text as upstream's for the same call, and an answer becomes the same events and message.
 

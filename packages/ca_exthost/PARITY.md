@@ -1,8 +1,7 @@
 # Parity: extension host
 
-Upstream: oh-my-pi 19.8.11 (`6259f679`), Bun 1.5.0. `host/dist/host.js` runs upstream's extension loader, runner, tool wrappers,
-JavaScript evaluator and page driver; the parts below differ. The prelude of its evaluator, the functions that a cell of JavaScript has, is already
-that of 19.9.1 (`LATER_TEXTS` in `host/build/rules.ts`): `omb_ca_eval` says what is new in it.
+Upstream: oh-my-pi 19.9.1 (`a1f4b256`), Bun 1.5.0. `host/dist/host.js` runs upstream's extension loader, runner, tool wrappers,
+JavaScript evaluator and page driver; the parts below differ. The version that it names to other services is still omb's, 19.8.11 (`identity` in `host/upstream.json`).
 
 ## In a session
 
@@ -47,7 +46,7 @@ forbid or change an agent, what you type or a command of yours. The line then sa
     lets them through.
   - When its `stream` has omb's adapter do the work (`streamOpenAICompletions`, with a `fetch` of its own if it likes), omb takes the model and settings of the request that it sent out, not what the extension made of the model.
 - **Another session** (`/new`, `/clear`, `/resume`, `/fork`) begins with a new process, so extensions hear `session_shutdown` and `session_start`, and never `session_switch`, `session_clear` or `session_branch`.
-- **Agents** of a session, however deep, go past `tool_call` and `tool_result` of the session's extensions, with the session's `ctx`. As in omp they have no interface: `ctx.hasUI` is false then, and a dialog is answered at once as if it was closed, so no agent waits for the user there. The other events, the tools and the commands of extensions are not there for them; in omp they are. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
+- **Agents** of a session, however deep, go past `tool_call`, `tool_call_final` and `tool_result` of the session's extensions, with the session's `ctx`. As in omp they have no interface: `ctx.hasUI` is false then, and a dialog is answered at once as if it was closed, so no agent waits for the user there. The other events, the tools and the commands of extensions are not there for them; in omp they are. An agent does not get a tool of omb's own that an extension has replaced, and it can use the providers of extensions.
 - **Tools turned on or off** with `pi.setActiveTools` change with the next prompt; in omp with the next request.
 - **Commands** (`pi.registerCommand`) run at once, also while the agent works. omb's own commands and the user's files come first. Not yet: completions of their arguments, and commands in a prompt of `-p`.
 - **A changed `content` of `tool_result` that omb cannot read**: the model is told that the result was left out, and the user is told why. omp sends what the extension gave, whatever it is. In both the model never gets the original then. When a handler throws or takes too long, the original goes on, as in omp.
@@ -56,6 +55,15 @@ forbid or change an agent, what you type or a command of yours. The line then sa
   - Messages of `before_agent_start` are the extension's (`attribution` `agent`), whatever they say of themselves. A system prompt from there holds for that prompt and is not hidden in the session file's record of the request's head.
   - `before_provider_request` comes for the requests of the conversation. In omp it also comes for the request of a summary.
 - **`tool_call`** comes before the question to the user, and the arguments that come back are the ones he is asked about and that run. An extension that fails, does not answer or says something unreadable refuses the call.
+- **`tool_call_final`** comes last, after the rules and the user's answer, for every call of the session and its agents, also in the mode `yolo`. It can only refuse: whatever else it returns or changes counts for nothing, and a call that a rule or the user refuses does not reach it. An extension that fails or does not answer there refuses the call. `pi.supportsFinalToolCall` is `true`.
+- **`path` and `paths` of an `edit`** in these events are the files that omb itself would change, in the format that is set. As in omp a move names both places, but not one in the format with hashes.
+- **`ctx.getApprovalMode()`** gives the mode of the settings. omb looks at it whenever the session does something, so a change can reach an extension a moment later than in omp.
+- **The reason for an answer to an approval** (`ctx.resolveToolApproval` with `reason`) has nothing to belong to, because extensions do not answer approvals here. `tool_approval_requested` is not told either, so nobody gets its new `source`, `input` and `masked`.
+- **`/reload`** ends the host and starts a new one with the session; omp puts new extensions into the process that runs. The old ones hear `session_shutdown` with `reason: "reload"`, and the new ones `session_start`. Modules are read anew, also behind a link that leads elsewhere now. The project's files need the user's yes as at every start. omb tries the new ones before it ends the old ones: `packages/ca_tui/PARITY.md`.
+- **Extensions that do not start in a later session** (`/reload`, `/new`, `/resume`): the session opens without them, and no tool runs there, for its agents neither, because one may have been a guard. The screen says why. `/reload` tries them again. They may take a minute. The first start ends with the error, as before, and so does `-p`.
+  - Nothing goes to a model before the user has allowed it, once for the session: "Extensions are missing. Send to <model> without them?", with the no first. That holds for prompts, agents, titles, side questions, goals, loops, compactions, web searches, the memory's own models and a Hindsight server, whose pieces wait in the outbox. A prompt, `/btw` and `/compact` ask; everything else is refused until then. After a no only `/reload` asks again.
+  - When the session's model comes from such an extension, another one stands in, and the session's file keeps its own. A new session keeps the one that `/new` handed on. Without any other the screen opens without a model, and `/model` chooses one. A yes holds for the whole session, also after `/model`.
+  - The same question comes when the host ends by itself in a running session and an extension listened to `context` or `before_provider_request`: a request that the host had just then is not sent, agents at work stop at their next one, and in `-p` the run ends with an error.
 - **`tool_result`** hears of a result without secrets, and what it makes of it is cleaned again. Once the call was stopped nobody waits for it, and the model gets only a line that the output is left out; in omp the handler still hears of it and the call waits. Neither program shows it what comes on another way: updates while a tool runs, which only the screen gets, and what a job in the background or an agent says when it is done, which comes as a message. `context` has those.
 - **`input`** runs in the interactive mode only, as in omp, but also before a message to the working agent. A text that an extension has changed goes to the agent as it stands, with a line that says so. It calls no skill and no command but one of an
   extension, and takes only files of the project along; in omp it counts as typed. An extension that fails there refuses the text, which goes back to the prompt; omp goes on without it.
@@ -112,7 +120,7 @@ forbid or change an agent, what you type or a command of yours. The line then sa
 - **An extension that never returns** freezes omp. omb ends the host when it does not answer for five seconds after a call was
   cancelled, or while loading takes longer than 30 seconds. A tool that nobody cancels may take as long as it likes, as in omp, and calls that wait for it do not
   change that; one that is cancelled while it waits ends at once.
-- **A host that ended** fails the calls that were open; the session goes on without extensions until they are loaded again. omp ends when an
+- **A host that ended** fails the calls that were open; the session goes on without extensions until they are loaded again, after the question above if one of them could change what goes to a model. omp ends when an
   extension ends its process.
 - **When omb is killed** or ends at a signal, the host and the programs that extensions have started are gone soon after, also out of an endless loop. In omp such programs can live on.
 
@@ -190,21 +198,22 @@ An extension's own provider runs in the host as before, also when it builds on `
 `host/test/upstream/expected.json` is the exact list. "Ported" means: upstream's unchanged test file runs on the modules that the
 bundle is built from, with the native addon and built-in tools in another process behind the protocol.
 
-- 57 upstream files, 566 tests pass. 3 tests in them are not ported. Model requests in them cross the protocol to upstream's own
+- 57 upstream files, 589 tests pass. 7 tests in them are not ported. Model requests in them cross the protocol to upstream's own
   providers in the other process, with a `fetch` the test supplies.
 - 22 upstream examples (extensions, hooks, the custom tool) load in the bundle.
 - One test runs the same probe in the bundle and on upstream's modules and compares the client identities.
-- 86 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
+- 106 tests of omb's own drive the bundle through the protocol, 13 of them about model requests and providers.
 - `oracle_tests.blood` loads the small extensions of `oracle/cases.ts` and compares with what omp's own loader, runner and tool adapter made of them
   (`fixtures/tools.json`): 23 tools, 6 files that do not load, 49 calls with arguments, approval, reports, results and errors. The words of
   every error are the same. Not in it: what the agent loop does before and after a call, which `omb_agent` compares itself.
-- `events_tests.blood` tells the extensions of `oracle/event_cases.ts` about events and compares with what omp's own runner did (`fixtures/events.json`): 26 events of 18
+- `events_tests.blood` tells the extensions of `oracle/event_cases.ts` about events and compares with what omp's own runner did (`fixtures/events.json`): 30 events of 19
   kinds, with what the handlers saw, their joined answers, their errors, `notify` and `setStatus`. Not in it: time limits, `tool_call` and `tool_result`.
 - `trust_tests.blood` and `host/test/files.test.ts`: what of a project runs, and when. omp has nothing to compare with.
 - `hub_tests.blood` runs the packed host from Blood: a tool, errors, a crash, nonsense on the pipe, an endless loop, and SIGKILL to omb.
 
-Two files of extension features are not run, because they measure omp's session or interactive mode in the same process:
-`extension-session-modes.test.ts` and `extension-context-breakdown.test.ts`. Two tests of `extensions-runner.test.ts` run
+Three files of extension features are not run, because they drive omp's session or interactive mode in the same process:
+`extension-session-modes.test.ts`, `extension-context-breakdown.test.ts` and `extension-hot-reload.test.ts`. Four tests of `extensions-runner.test.ts` ask omp's edit tool
+for its files; `final_check_tests.blood` of `omb_ca_builder` has two of their formats. Two tests of `extensions-runner.test.ts` run
 omp's own eval and bash tools and are left out. The Blood side has to test these. One test of
 `legacy-pi-bundled-subpath-overrides.test.ts` calls `anthropicModelManagerOptions`, which the host refuses (Claude Code's headers).
 

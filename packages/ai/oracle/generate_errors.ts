@@ -78,6 +78,11 @@ test("errors", async () => {
 		AIError.isProviderRetryableError(new Error(text));
 		AIError.isDefinitiveOAuthFailure(text);
 		AIError.createInBandProviderErrorFromText(text);
+		AIError.isThinkingPrefixBindingError(text);
+		const wantsLess = { errorMessage: text, errorRequiresCompaction: true, errorId: one([undefined, 0x1000, AIError.create(AIError.Flag.PayloadRejected)]), stopReason: one(["error", "stop"]) } as const;
+		AIError.isContextOverflow(wantsLess, one([undefined, 1000]));
+		AIError.isTextAmbiguousContextOverflow(wantsLess.errorId, wantsLess);
+		AIError.classifyMessage({ ...wantsLess, api: one(APIS), provider: one(PROVIDERS) });
 		for (const status of STATUSES) {
 			AIError.classifyMessage({ errorMessage: text, errorStatus: status, api: one(APIS), provider: one(PROVIDERS), model: one([undefined, "gpt-5.5", "claude-opus-5-6"]) });
 			AIError.isUsageLimitOutcome(status, text);

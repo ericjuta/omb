@@ -11,7 +11,7 @@ Each of these is refused by an error that names it, unless the table says otherw
 | Missing | Upstream |
 | --- | --- |
 | a browser as the last way to draw a page of a PDF: the answer names `pdftoppm` and `mutool` instead | `read-pdf.ts` |
-| a video as a video, for models with `video_read` or that see videos: they get the preview grid like every other, also of a video from the web no more than its type, and are not told that it is too large to send | `tools/read.ts`, `session/provider-media.ts` |
+| a video through `video_read`, the tool of models behind the Responses API: they get the preview grid like models that take no videos | `tools/read.ts` |
 | telling the user why a file that he named with `@` was not attached; the model reads it in the file's place, as in 19.8.11 | `utils/file-mentions.ts` |
 | the hint that a path which is gone may stand in the archive of a `snapcompact` | `session/snapcompact-recovery.ts` |
 | folders behind an address that is no file, and members of nested archives | `tools/grep.ts`, `url-filesystem.ts` |
@@ -40,6 +40,7 @@ Terminal rendering belongs to the terminal interface.
 - **A write waits for an earlier `grep` or `glob` of its folder in the same message.** For ordering, a recursive search names the folder itself. For approvals, it keeps its separate tree key. A search of `src` does not delay a write in `src2`.
 - **The text of a conflict is judged as its file.** `read` of `conflict://N` asks as a read of the file with the conflict does. omp judges the address, which is in no folder. `write` of `conflict://*` asks about every file with a known conflict, once the calls before it in the same message have ended, because one of them may find more. Both `conflict://N` and `conflict://*` can change only files the gate judged. A later read cannot add a file to that set, even if it was empty.
 - **A missing file is not looked for in a restricted folder.** When a file is not there, `read` and `edit` take the only one with that name below the working directory, but in no mode one in a restricted folder. omp takes that one too, and has asked about the name as written, if at all.
+- **A video goes out whole only when the user has turned `read.nativeVideo` on**, a setting of omb's own that a project cannot turn on, and for `@file` too. Until then a model that takes videos gets the grid like every other, and the result names the setting and what the video would cost: about 300 tokens for each second, in every later request. omp always sends the video. Its conversion to MP4 may take two minutes here, and then the grid takes its place; omp has no limit.
 - **`:transcript` is off** until the user turns `read.transcripts` on, a setting of omb's own that a project cannot turn on: each transcript is one more billed request with the recording in it. omp always offers it when a model that hears is active or set for the role `vision` or `default`.
 - The tags of `ast_edit` allow no line that was not seen before either, because its preview shows parts of lines; omp, also at 19.9.0, allows all lines of the file under them.
 - A file is replaced at once by a finished new one. Upstream empties and fills it, so a crash can leave half of it.
@@ -112,8 +113,8 @@ Ported, by upstream file:
 | `tools/read-local-image` | only its cases for SVG are taken from it; pictures in other formats are in the recorded scenarios |
 | `tools/read-image-question` | attachments; the key of a program that embeds the agent; levels of thinking with a model named `a:max`, which `omb_ca_models` tests |
 | `utils/image-question` | the limit on cost and the journal, which `omb_ca_session` tests with `SideRequests.Session` |
-| `tools/read-video` | the brightness of the second picture in the grid; videos that are sent as videos |
-| `tools/native-media` (19.9.1) | everything about videos that are sent as videos; that of `omb_ai` on the wire |
+| `tools/read-video` | the brightness of the second picture in the grid |
+| `tools/native-media` (19.9.1) | a video that is too large to send, which gets a note beside its grid; the test of videos that are sent is `films` in `media_tests`, and that of the limits `media_limits_tests` of `omb_ca_session` |
 | `tools/search-url-paths` (19.9.1) | drive letters |
 | `edit/auto-repair`, `edit-auto-repair-region` | the count of requests to the model |
 | `edit-auto-repair-cost-gate` | limits on cost, the journal and repeated requests, which belong to `omb_ca_session.SideRequests.Session` |

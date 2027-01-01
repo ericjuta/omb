@@ -1,6 +1,6 @@
 # omb_compaction_remote parity
 
-Port of upstream `packages/agent/src/compaction` at 19.8.11: the requests of `compaction-v2-streaming.ts` and `openai.ts`, `bedrock.ts` and `azure-openai-endpoint.ts`. What needs no request is in `omb_compaction`.
+Port of upstream `packages/agent/src/compaction` at 19.9.1: the requests of `compaction-v2-streaming.ts` and `openai.ts`, `bedrock.ts` and `azure-openai-endpoint.ts`. What needs no request is in `omb_compaction`.
 
 ## Another shape
 

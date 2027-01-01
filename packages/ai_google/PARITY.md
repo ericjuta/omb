@@ -1,10 +1,8 @@
 # omb_ai_google parity
 
-Ports the Google family of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11: `providers/google.ts`, `google-shared.ts`, `google-types.ts`, `google-partial-args.ts`, `google-vertex.ts`, `google-auth.ts`, `google-interactions.ts`, `ollama.ts`, `antigravity-cli.ts` with its helpers, `dialect/thinking-fence-strip.ts`, and the parts of `streamSimple` for these APIs.
+Ports the Google family of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.9.1: `providers/google.ts`, `google-shared.ts`, `google-types.ts`, `google-partial-args.ts`, `google-vertex.ts`, `google-auth.ts`, `google-interactions.ts`, `ollama.ts`, `antigravity-cli.ts` with its helpers, `dialect/thinking-fence-strip.ts`, and the parts of `streamSimple` for these APIs.
 
 A request has the same address, headers and JSON text as upstream's for the same call. Events, messages, retries and error texts are the same too.
-
-Newer than 19.8.11 on purpose: a call of Ollama gets an id of its own, as in omp 19.9.x (`fc0296d02`, #23520). 19.8.11 named it after its place in the reply, so replies shared ids. Ollama is never sent the id, so requests stay the same.
 
 ## Another shape
 
@@ -22,6 +20,7 @@ For agy:
 
 - Two installs at once in one program wait for each other by the file lock; upstream shares one promise.
 - Updates in the background stop when the program ends.
+- `leave_agy_account` ends every agy of an account when the user logs out of it. omp has nothing for that.
 - Closing ends agy with all its children. What agy writes to stderr is read and dropped.
 - A damaged entry of the ledger means that the conversation is not taken up again.
 - A broken release archive gives the error text of `omb_utils.ar`.
@@ -42,14 +41,12 @@ For agy:
 
 | Fixture | What | Made by |
 |---|---|---|
-| `calls.txt` | the calls of upstream's tests | `record-preload.ts`, `calls.ts` |
-| `generated.txt` | 260 random calls to the Gemini API and Vertex AI: replies in segments, streamed arguments, damaged chunks, refusals | `generate.ts`, `calls.ts` |
-| `generated_ollama.txt` | 300 random calls to Ollama, with calls and reasoning written into the text | `generate.ts`, `calls.ts`; see below |
+| `calls.txt` | 118 calls of upstream's tests, without those whose record is longer than 100,000 characters | `record-preload.ts`, `calls.ts` |
+| `generated.txt` | 250 random calls to the Gemini API and Vertex AI: replies in segments, streamed arguments, damaged chunks, refusals | `generate.ts`, `calls.ts` |
+| `generated_ollama.txt` | 290 random calls to Ollama, with calls and reasoning written into the text | `generate.ts`, `calls.ts` |
 | `agy_pure.txt` | functions of the agy provider | `agy_pure.ts` |
 | `functions.txt` | the calls of single functions in upstream's tests | `record-preload.ts`, `functions.ts` |
-| `simple.txt` | 3927 sets of general options | `simple.ts` |
-
-In `calls.txt` and `generated_ollama.txt` the ids that 19.8.11 gave to Ollama's calls were replaced by `call_R`, which `calls.ts` writes for the ids of 19.9.x.
+| `simple.txt` | 2926 sets of general options | `simple.ts` |
 
 `oracle/upstream.ts` prepares a copy of upstream that runs without its native addon; the head of each script has its command. To replay a longer recording, put it in the place of a fixture; 1200 random calls to Gemini and Vertex AI and 1200 to Ollama came out equal that way.
 
@@ -75,4 +72,4 @@ Not proven: nothing here has talked to a real agy, Google's list of its releases
 
 ## Known double
 
-`agy_credentials` and `agy_binary` do what `oauth/antigravity_credentials` and `oauth/antigravity_binary` of `omb_ai_auth` do. A change of one belongs in the other too.
+`agy_credentials` and `agy_binary` do what `oauth/antigravity_credentials` and `oauth/antigravity_binary` of `omb_ai_auth` do. A change of one belongs in the other too. `ai_stream/agy_copies_tests` compares what both give agy.

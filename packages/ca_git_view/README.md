@@ -19,7 +19,7 @@ match view.key(event, height) {                                   // or `hear(wh
 ```
 
 - `take` may answer with another wish. After every `Do`, also a failed one, give it a new picture.
-- When something cannot be read, give it `.Trouble`; `.End` means that a deed is over.
+- When a file cannot be read, give it `.File(LoadedFile.unreadable(..))`, and for anything else `.Trouble`; `.End` means that a deed is over.
 - A `GitDeed` carries what the user has seen. `do_deed` looks again first and refuses when that has changed.
 - What cannot be brought back, and an amended commit that a server already has, is asked about in the view before the wish is made.
 - `do_deed` with `Commit` runs the hooks of the repository, which may take minutes or hang: call it in a task of its own, with a `signal` that

@@ -22,11 +22,6 @@ export const LIVE_CLASSES: Readonly<Record<string, string>> = {
 
 const ENGINE = "starts or drives omp's own engine";
 
-/** Texts that are ahead of the pinned commit: a file under src/ has the one of 19.9.1. They go when the pin moves. */
-export const LATER_TEXTS: Readonly<Record<string, string>> = {
-	[`${CA}/eval/js/shared/prelude.txt`]: "replace/eval-prelude.txt",
-};
-
 /** Files whose tool classes become proxies of omb's tools; their schemas, details and helpers stay. */
 const TOOL_FILES = [
 	"edit/index",
@@ -124,8 +119,8 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 	[`${CA}/extensibility/extensions/loader.ts`]: {
 		edits: [
 			[
-				"		return this.runtime.sendUserMessage(content, options);",
-				"		return (this.runtime.sendUserMessage as (...args: unknown[]) => Promise<void>)(content, options, this.extension.path);",
+				"		return this.#runtime.sendUserMessage(content, options);",
+				"		return (this.#runtime.sendUserMessage as (...args: unknown[]) => Promise<void>)(content, options, this.extension.path);",
 			],
 		],
 		reason: "omb says from which extension a message is",
@@ -140,7 +135,8 @@ export const PRUNE: Readonly<Record<string, PruneRule>> = {
 			],
 			[
 				"	const resolved = Bun.resolveSync(specifier, import.meta.dir);",
-				'	throw new (require("omb-engine") as { MissingModuleError: new (key: string) => Error }).MissingModuleError(specifier);\n\tconst resolved = "";',
+				// Upstream's tests run its sources, where the host's own packages are files.
+				'	if (USE_BUNDLED_PI_MODULES) throw new (require("omb-engine") as { MissingModuleError: new (key: string) => Error }).MissingModuleError(specifier);\n\tconst resolved = Bun.resolveSync(specifier, import.meta.dir);',
 			],
 			[
 				"			return commonJsGraphModulePaths.has(graphPath) ? evaluateGraphCommonJs(graphPath) : nativeRequire(specifier);",

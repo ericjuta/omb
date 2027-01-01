@@ -69,8 +69,9 @@ Upstream has three such ways: `tool-command-host.ts` (bash), `eval/js/tool-bridg
 5. The extensions' `tool_call` may block, change the arguments or add instructions.
 6. The stream rules look at the changed arguments.
 7. The approval mode decides on the changed arguments and asks the user when it must; without anyone to ask, the call fails.
-8. The tool runs.
-9. Secrets are replaced, then the stream rules look at the result, then secrets again, then the extensions' `tool_result`.
+8. The extensions' `tool_call_final` may refuse the call, and do nothing else with it.
+9. The tool runs.
+10. Secrets are replaced, then the stream rules look at the result, then secrets again, then the extensions' `tool_result`.
 
 Upstream skips these for such calls, and so does omb: the order of calls in a batch, steering, `tool_execution_*` events, the providers' safety checks, arguments that an ACP client approved, `coerceToolResult`, and what the session and the loop do before and after a call of their own.
 

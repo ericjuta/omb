@@ -27,7 +27,7 @@ The patterns of all modules are in `patterns.blood`. Upstream draws charts as SV
 
 ## Checks against upstream
 
-`fixtures/record.ts` runs upstream under Bun 1.5.0 and keeps a hash of each answer in `fixtures/cases.jsonl`, for 91 tables of upstream's tests and 640 generated ones. `cases_tests.blood` compares all of them, byte for byte:
+`fixtures/record.ts` runs upstream under Bun 1.5.0 and keeps a hash of each answer in `fixtures/cases.jsonl`, for 95 tables of upstream's tests and 640 generated ones. `cases_tests.blood` compares all of them, byte for byte:
 
 | Answer | Compared |
 | --- | --- |

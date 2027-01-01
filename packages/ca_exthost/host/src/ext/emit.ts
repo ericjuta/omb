@@ -23,8 +23,8 @@ export interface EmitReply {
 	readonly changes?: Record<string, unknown>;
 }
 
-/** Sent for every token or already detached by upstream: changes to them never had an effect worth the copy. */
-const NOT_COMPARED = new Set(["message_update", "message_end", "tool_execution_update", "assistant_message", "input", "resources_discover"]);
+/** Sent for every token or already detached by upstream: changes to them never had an effect worth the copy. Those of a last check have none. */
+const NOT_COMPARED = new Set(["tool_call_final", "message_update", "message_end", "tool_execution_update", "assistant_message", "input", "resources_discover"]);
 
 export async function emit(session: HostSession, params: EmitParams): Promise<EmitReply> {
 	const { event, signal } = params;
@@ -67,6 +67,8 @@ function dispatch(runner: ExtensionRunner, { event, signal, agent, model }: Emit
 	switch (type) {
 		case "tool_call":
 			return runner.emitToolCall(event as never, signal, agent);
+		case "tool_call_final":
+			return runner.emitFinalToolCall(event as never, signal, agent);
 		case "tool_result":
 			return runner.emitToolResult(event as never, agent);
 		case "user_bash":
@@ -96,13 +98,27 @@ function dispatch(runner: ExtensionRunner, { event, signal, agent, model }: Emit
 		case "session_stop":
 			return runner.emitSessionStop(fields as never);
 		case "session_shutdown":
-			return emitSessionShutdownEvent(runner);
+			return event.reason === "reload" ? endForReload(runner) : emitSessionShutdownEvent(runner);
 		case "link_activate":
 			return runner.emitLinkActivate(event.url);
 		case "context":
 			throw new Error('Send the "context" event with ext.context');
 	}
 	return runner.emit(event as never);
+}
+
+/** What upstream's `reloadExtensions` does to the extensions that ran until then. omb starts the next ones in a process of their own. */
+async function endForReload(runner: ExtensionRunner): Promise<boolean> {
+	try {
+		if (!runner.hasHandlers("session_shutdown")) return false;
+		await runner.emit({ type: "session_shutdown", reason: "reload" });
+		return true;
+	} finally {
+		runner.disposeFileFallbacks();
+		runner.clearManagedTimers();
+		for (const extension of runner.getLoadedExtensions()) extension.disposeEvents?.();
+		await runner.closeExtensionAgents();
+	}
 }
 
 /** Parameters of `ext.context`: the conversation of the last call, cut to `keep`, plus `messages`. */

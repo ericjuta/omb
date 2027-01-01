@@ -1,6 +1,6 @@
 # Parity with upstream
 
-Upstream: `packages/ai/src/stream.ts` and `providers/register-builtins.ts`.
+Upstream at 19.9.1: `packages/ai/src/stream.ts` and `providers/register-builtins.ts`.
 
 ## Differences by design
 
@@ -52,6 +52,7 @@ A model that the catalogue does not know well is tested before its first request
 
 ## Missing
 
+- `managesServerContext`, with which a provider says that it trims its context itself. None of upstream's does.
 - The broker that counts the requests of other omp processes: `SlotBroker` is only the interface, and `SlotBroker.None` counts nothing.
 
 ## Tests

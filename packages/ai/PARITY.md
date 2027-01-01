@@ -1,6 +1,6 @@
 # omb_ai parity
 
-Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11 that every provider uses. So far:
+Ports the parts of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.9.1 that every provider uses. So far:
 
 - `types.ts`, `utils/event-stream.ts`, `tool-effects.ts`, and the declarations other packages need from the Anthropic slow mode, the Cursor provider and the providers' options;
 - all of `error/`, with `utils/retry-after.ts` and `utils/http-inspector.ts`;
@@ -58,8 +58,8 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 ## Different results
 
-- **A reply that makes the same tool call 16 times in a row is cut** (omp 19.9: `a88d3dd40`, `f0d15c3ab`, `5d37b650b`), and the model gets one more request with all that it wrote before. 19.8.11 reads on until the output limit. Calls that differ, or that stand in different replies, do not count together; omb also starts to count anew when a provider starts a reply over, which upstream does not.
-- **A call that a model writes as text runs only when `StreamOptions.text_tool_calls` is `true`** (omp since `7d1befff3`, after 19.8.11). Without a word it does not run, and the model gets a failed call for it, with the words of that later version. 19.8.11 runs it unless the option is `false`. The failed call keeps the arguments, where 19.8.11 keeps the markup. The later version's check whether a call has its `i` (`textCallLacksIntent`) is not here.
+- The count of equal tool calls in one reply begins anew when a provider starts the reply over; upstream goes on counting.
+- A call that a model wrote as text and that does not run keeps its arguments; omp's keeps the markup.
 - `pass_on_watched` takes an event that has come before its limit ran out, however late it is read; upstream may still give up. When the caller stops a request, the message keeps what was written: omb's agent loop reads the same message, where upstream's has the text from earlier events and the stream's own result is empty.
 - A schema, or arguments, whose members have names such as `"0"` keep them in the order in which they were written, where JavaScript lists them first. `JsonObject` lists them as JavaScript does.
 - An item that a model skips in a flattened list (`a[1].b` without `a[0]`) becomes `null`; upstream leaves a hole.
@@ -71,6 +71,7 @@ What `packages/wire/PARITY.md` says about numbers, lone surrogates and nesting h
 
 - `utils/schema/compatibility.ts`, which only upstream's own tests use, and `utils/foundation-models.ts` (macOS).
 - `streamSimple`, the providers and credentials are in packages of their own (`ai_stream`, `ai_anthropic`, `ai_auth` and others).
+- `images/`, `speech/`, `video/`, `rerank/`, `utils/media-request.ts`, and the server sides of `auth-gateway/` and `auth-broker/` are not in this package.
 - In `utils.ts`: what replays OpenAI Responses history. It belongs to the OpenAI family.
 - `raceWithSignal`, `resolvePeer`, `withResolvedHeaders`: Blood's signals, the gateway and the catalogue cover them.
 - `wrapCursorExecHandlers` of `utils/glyph-codec.ts`: Cursor's tools get their arguments as the model wrote them.
@@ -90,7 +91,7 @@ Not ported, as macOS only: the options of `apple-foundation-models`.
 | `stream-timeout-defaults.test.ts` | all but `iterateWithTerminalGrace`, and the two about timers and iterators left behind: there are none |
 | `register-builtins.test.ts` | the limits, stalls, aborts and local work, here and in `omb_ai_stream`; the replacement of a provider's module at run time does not exist |
 | `mock-provider.test.ts` | all but the two that hand it a foreign model or an iterator: there is no such model, and a script is a list |
-| `thinking-loop.test.ts` at 19.9.1, "repeated tool calls in one reply" | all, in `thinking_loop_tests.blood` |
+| `thinking-loop.test.ts`, "repeated tool calls in one reply" | all, in `thinking_loop_tests.blood` |
 | what upstream's tests ask the functions above | all, as recorded calls |
 | `claude-block-healing`, `gemini-gemma-dialect`, `glyph-codec`, `harmony-leak`, `harmony-marker-escaping`, `inband-tools`, `leaked-thinking-stream`, `owned-stream-*`, `stream-markup-healing`, `thinking-loop`, `tool-call-loop-guard`, `tool-examples`, `tool-input-loop`, `tool-markup-defuse*`, `zai-block-healing` | as recorded calls, below; what they check of a whole request belongs to `omb_ai_stream` and the providers |
 
@@ -100,19 +101,19 @@ Most of upstream's tests of these functions check what a call returns. `oracle/r
 
 | Recording | From upstream's tests | Random |
 |---|---|---|
-| `errors` | 1,612 calls, all kept in `fixtures/calls_errors.tsv` | 90,698 agreed, 1,512 kept |
-| `messages` | 4,300 agreed, 1,216 kept | 29,953 agreed, 1,420 kept |
-| `schemas` | 989 calls, all kept in `fixtures/calls_schemas.tsv` | 30,102 of 30,119 agreed, 463 kept |
-| `scanners` | 1,052 agreed, 420 kept | 15,594 agreed, 240 kept |
-| `dialects` | 348 calls, all kept in `fixtures/calls_dialects.tsv` | 14,930 agreed, 1,124 kept |
-| `streams` | 1,063 of 1,064 agreed, 204 kept | 2,046 agreed, 115 kept |
-| `loops` | 1,102 agreed, 518 kept | 7,134 agreed, 1,694 kept |
+| `errors` | 5,923 agreed, 1,980 kept | 346,122 recorded, 38,458 of them compared, all agreed, 1,849 kept |
+| `messages` | 6,633 agreed, 1,424 kept | 33,978 agreed, 2,309 kept |
+| `schemas` | 1,032 agreed, 1,013 kept | 15,919 agreed, 482 kept |
+| `scanners` | 1,055 agreed, 544 kept | 21,632 agreed, 231 kept |
+| `dialects` | 488 agreed, 481 kept | 15,000 agreed, 1,120 kept |
+| `streams` | 831 of 832 agreed, 191 kept | 2,666 agreed, 108 kept |
+| `loops` | 1,154 of 1,156 agreed, 608 kept | 7,134 agreed, 1,914 kept |
 
-The one stream that differs was changed by another function after it had ended, and the recorder saw the changed message.
+The one stream that differs was changed by another function after it had ended, and the recorder saw the changed message. The two calls of the loop guard hold messages without content, which do not exist here.
 
 `scanners`, `streams` and `loops` record objects and streams, not calls: every piece that goes in, and what comes out after each.
 
-Left out: four calls with a thrown `null` or an object that is no error, and six with half a message or a `Headers` object. Neither exists here. A cause that leads back to itself cannot be built either. Of `loops`, calls of the loop guard for streams that hold a host object or a mock model: `mock_tests.blood` and `omb_ai_stream` cover the guard as a whole. Of `schemas`, three calls about `undefined` or -0, which JSON does not have, and eleven calls of tools whose type holds a callback or a limit that has no text form.
+Left out: tests that set a clock of their own, calls with an `undefined` argument, four calls with a thrown `null` or an object that is no error, and six with half a message or a `Headers` object. Neither exists here. A cause that leads back to itself cannot be built either. Of `loops`, calls of the loop guard for streams that hold a host object or a mock model: `mock_tests.blood` and `omb_ai_stream` cover the guard as a whole. Of `schemas`, three calls about `undefined` or -0, which JSON does not have, and eleven calls of tools whose type holds a callback or a limit that has no text form.
 
 To record again, copy `packages/ai/oracle` into an upstream checkout with its dependencies installed, and run in `packages/ai` with a home of its own, because upstream's code reads and writes under the home directory:
 
@@ -121,14 +122,16 @@ S=<scratch directory>
 clean() { <omb>/scripts/offline ORACLE_SCRATCH=$S HOME=$S/home TMPDIR=$S XDG_CONFIG_HOME=$S/home/c XDG_DATA_HOME=$S/home/d XDG_STATE_HOME=$S/home/s XDG_CACHE_HOME=$S/home/h "$@"; }
 clean RECORD=messages RECORD_OUT=<file> bun test --preload ./oracle/record.ts test/
 clean RECORD=messages RECORD_OUT=<file> bun test --preload ./oracle/record.ts ./oracle/generate_messages.ts
-bun oracle/sample.ts <file> <omb>/packages/ai/fixtures/calls_messages.tsv 300000
+bun oracle/sample.ts <file> <omb>/packages/ai/fixtures/calls_messages.tsv 300000 [longest line]
 ```
+
+`RECORD` takes several names with commas between them, and `RECORD_ALL=1` keeps equal calls too. Random streams come from `generate_scanners.ts`. At 19.9.1 upstream's tests also need `PI_TEST_RUNTIME=1`.
 
 For `errors`, set `RECORD_TEXTS` to the test files whose texts `generate_errors.ts` shall use. To compare a whole recording, set `OMB_AI_CALLS` to it and run the tests.
 
 ### Stored messages
 
-`fixtures/messages.txt` has 450 lines, recorded with Bun 1.5.0: samples of every type; each with every member missing, `null` or of the wrong type; keys in another order; unknown members; and the messages and events of upstream's Anthropic and OpenAI providers reading recorded frames. No request is sent. Each line has a type, `known` or `raw` (upstream lets it pass, but a member that omp needs is damaged), the JSON, and what `JSON.stringify` makes of it when that is different.
+`fixtures/messages.txt` has 456 lines, recorded with Bun 1.5.0: samples of every type; each with every member missing, `null` or of the wrong type; keys in another order; unknown members; and the messages and events of upstream's Anthropic and OpenAI providers reading recorded frames. No request is sent. Each line has a type, `known` or `raw` (upstream lets it pass, but a member that omp needs is damaged), the JSON, and what `JSON.stringify` makes of it when that is different.
 
 To record it again, copy `packages/ai/oracle` and `packages/agent/oracle` into the same places of an upstream checkout with its dependencies installed, and run there:
 

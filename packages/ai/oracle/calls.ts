@@ -39,6 +39,7 @@ export const RECORDINGS: Record<string, Record<string, string[]>> = {
 		"isSignedContentRejection",
 		"isAnthropicAccountPolicyText",
 		"isPromptPolicyRefusal",
+		"isThinkingPrefixBindingError",
 		"isGitHubCopilotPolicyDenial",
 		"isTransientStreamParseError",
 		"isTransientStreamDropError",
@@ -84,10 +85,17 @@ export const RECORDINGS: Record<string, Record<string, string[]>> = {
 		"dialect/fenced-thinking.ts": ["FencedThinkingScanner*"],
 		"providers/inference-headers.ts": ["resolveOpenCodeGoCacheAffinity:100", "applySessionHeader!:100", "applyInferenceHeaders!:400", "setHeaderIfAbsent!:100"],
 		"providers/stencil-speed.ts": ["applyStencilSpeedHeader!:100", "recordStencilServedTier:100", "stripStencilBodySpeed!:50"],
-		"providers/vision-guard.ts": ["partitionVisionContent:100", "joinTextWithImagePlaceholder:50", "isOpenAICompletionsVisionSupported:100", "sendsImageInputOnWire:100"],
+		"providers/vision-guard.ts": [
+			"partitionVisionContent:100", "joinTextWithImagePlaceholder:50", "isOpenAICompletionsVisionSupported:100", "sendsImageInputOnWire:100", "flattenFallbackMediaBlocks:200",
+			"sendsAudioInputOnWire:200", "sendsVideoInputOnWire:200", "inlineMediaBudget:200", "base64Length:20",
+		],
+		"providers/grammar.ts": ["withArgumentGrammar:50"],
+		"types.ts": ["serviceTierFamily:400", "getServiceTierCostMultiplier:400", "realizesPriorityServiceTier:400", "getPremiumServiceTierRequests:400", "shouldSendServiceTier:400"],
 		"utils/tool-choice.ts": ["allowsForcedToolChoice:100", "mapToOpenAICompletionsToolChoice", "isForcedToolChoice", "mapToOpenAIResponsesToolChoice"],
 		"utils/tool-call-arguments.ts": ["parseToolCallArguments:300", "replayableToolCallArguments:100", "boundRawToolArguments:100", "invalidToolCallArguments:100"],
-		"utils/tool-carry.ts": ["sendsAdditionalTools:100", "carriesToolChanges:200"],
+		"utils/tool-carry.ts": ["sendsAdditionalTools:100", "carriesToolChanges:200", "toolRedefinition:400"],
+		"utils/tool-changes.ts": ["planToolChanges:400", "declaredToolDefinitions:200"],
+		"utils/stream-markup-healing.ts": ["refusedTextToolCallArguments:20", "textToolCallRefusal:50", "writesToolCallsAsText:200"],
 		"utils/deterministic-id.ts": ["deterministicUuid:50"],
 		"utils/narration.ts": ["presentNarrationAsAnswer:50"],
 		"utils/text-content.ts": ["joinTextContent:50"],
@@ -105,7 +113,7 @@ export const RECORDINGS: Record<string, Record<string, string[]>> = {
 			"replaysSignedReasoningText:50",
 			"dropReasoningDetailsEnvelopes:50",
 		],
-		"utils.ts": ["normalizeSystemPrompts:100", "systemPromptCacheAnchor:50"],
+		"utils.ts": ["normalizeSystemPrompts:100", "systemPromptCacheAnchor:50", "resolveCacheAffinitySessionId:50"],
 	},
 	schemas: {
 		"utils/schema/wire.ts": ["toolWireSchema:1500", "stripSchemaDescriptions:200", "flattenExclusiveRequiredRootUnion:200", "normalizeEmptySchemas!:200"],
@@ -170,4 +178,8 @@ export const RECORDINGS: Record<string, Record<string, string[]>> = {
 	},
 };
 
-export const CALLS = RECORDINGS[process.env.RECORD ?? "errors"]!;
+/** The functions of the recordings in `RECORD`, which may name several with commas between them: one run of the tests then serves all. */
+export const CALLS: Record<string, string[]> = {};
+for (const recording of (process.env.RECORD ?? "errors").split(",")) {
+	for (const [file, names] of Object.entries(RECORDINGS[recording]!)) CALLS[file] = [...(CALLS[file] ?? []), ...names];
+}

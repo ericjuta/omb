@@ -74,7 +74,9 @@ export const usage: Usage = {
 	cacheWrite: 1e-7,
 	totalTokens: 15.5,
 	cost: { input: 0.000036, output: 0.1, cacheRead: 0, cacheWrite: 5e-324, total: 0.30000000000000004 },
+	cacheReadMissing: true,
 	contextTokens: 900,
+	contextTokensSource: "estimate",
 	orchestration: { input: 1, cacheRead: 2, output: 3 },
 	premiumRequests: 1,
 	reasoningTokens: 2,
@@ -96,7 +98,7 @@ export const image: ImageContent = {
 };
 
 export const userBlocks: Extract<UserMessage["content"], unknown[]> = [
-	{ type: "text", text: TEXT, textSignature: '{"v":1,"id":"msg_1","phase":"final_answer"}' },
+	{ type: "text", text: TEXT, textSignature: '{"v":1,"id":"msg_1","phase":"final_answer"}', restoredMarkup: { length: 12, offsets: [0, 3, 3] } },
 	image,
 	{ type: "audio", data: "AAAA", mimeType: "audio/pcm", format: { type: "pcm16", sampleRate: 24000 }, durationSeconds: 1.25, sourcePath: "local://a.pcm" },
 	{
@@ -105,7 +107,8 @@ export const userBlocks: Extract<UserMessage["content"], unknown[]> = [
 		sourcePath: "/tmp/v.mp4",
 		mimeType: "video/mp4",
 		preview: { type: "image", data: "", mimeType: "image/jpeg" },
-		metadata: { durationSeconds: 10, width: 640, height: 360, sourceFps: 29.97, hasAudio: true },
+		data: "AAAA",
+		metadata: { durationSeconds: 10, width: 640, height: 360, sourceFps: 29.97, hasAudio: true, fileSize: 12345 },
 	},
 ];
 
@@ -184,7 +187,10 @@ export const calls: ToolCall[] = [
 
 export const payloads: ProviderPayload[] = [
 	{ type: "openaiResponsesHistory", provider: "openai", dt: true, items: [{ type: "reasoning", id: "rs_1", summary: [] }], encryptedReasoningFloor: true },
-	{ type: "anthropicMessage", clearAt: "next_user_message", effort: "xhigh", toolChanges: [{ type: "tool_addition", name: "a" }, { type: "tool_removal", name: "b" }] },
+	{
+		type: "anthropicMessage", clearAt: "next_user_message", effort: "xhigh",
+		toolChanges: [{ type: "tool_addition", name: "a" }, { type: "tool_addition", name: "c", definition: { name: "c", description: "d", parameters: { type: "object" } } }, { type: "tool_removal", name: "b" }],
+	},
 	{
 		type: "anthropicCompaction",
 		provider: "anthropic",
@@ -214,7 +220,8 @@ export const user: UserMessage = {
 	attribution: "agent",
 	providerPayload: payloads[2],
 	timestamp: 1797984000000,
-};
+	shakeRewriteAt: 1797984000005,
+} as UserMessage;
 
 export const developer: DeveloperMessage = {
 	role: "developer",
@@ -244,7 +251,8 @@ export const assistant: AssistantMessage = {
 	stopReason: "toolUse",
 	timestamp: 1797984000002,
 	credentialId: 4,
-	contextSnapshot: { promptTokens: 10, nonMessageTokens: 5, toolSchemaTokens: 0, historyRewriteTokensRemoved: 1, compactionEpoch: 2, lastMessageTimestamp: 3 },
+	contextSnapshot: { promptTokens: 10, nonMessageTokens: 5, toolSchemaTokens: 0, historyRewriteTokensRemoved: 1, compactionEpoch: 2, lastMessageTimestamp: 3, archiveFrames: 7 },
+	errorRequiresCompaction: true,
 	retryRecovery: {
 		kind: "auto-retry",
 		status: "recovered",

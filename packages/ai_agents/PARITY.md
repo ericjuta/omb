@@ -1,6 +1,6 @@
 # omb_ai_agents parity
 
-Ports from upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11: `providers/cursor.ts` and `providers/cursor/`, `cursor-pi-args.ts`, `connect-frame.ts`, `connect-error-detail.ts`, `devin.ts`, `gitlab-duo.ts`, `gitlab-duo-workflow.ts`, `pi-native-client.ts`, the option keys of `auth-gateway/caller-options.ts`, and the client's side of the delta tunnel (`providers/delta-tunnel-frame.ts`, `delta-tunnel-session.ts`, `utils/tunnel-fetch.ts`).
+Ports from upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.9.1: `providers/cursor.ts` and `providers/cursor/`, `cursor-pi-args.ts`, `connect-frame.ts`, `connect-error-detail.ts`, `devin.ts`, `gitlab-duo.ts`, `gitlab-duo-workflow.ts`, `pi-native-client.ts`, the option keys of `auth-gateway/caller-options.ts`, and the client's side of the delta tunnel (`providers/delta-tunnel-frame.ts`, `delta-tunnel-session.ts`, `utils/tunnel-fetch.ts`).
 
 Requests, their order, the messages on open connections, events and final messages are the same as upstream's, but for what this page names.
 

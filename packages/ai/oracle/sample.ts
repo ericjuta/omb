@@ -1,10 +1,10 @@
 /**
- * Cuts a recording down to a fixture: `bun sample.ts <recording> <fixture> <bytes>`. Each function gets the same share of
+ * Cuts a recording down to a fixture: `bun sample.ts <recording> <fixture> <bytes> [longest line]`. Each function gets the same share of
  * the bytes; what a function does not need goes to the others. Within a share, calls are taken at even distances.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [from, to, bytes] = process.argv.slice(2) as [string, string, string];
+const [from, to, bytes, longest = "60000"] = process.argv.slice(2) as [string, string, string, string?];
 const models = new Map<string, string>();
 const calls = new Map<string, string[]>();
 for (const line of readFileSync(from, "utf8").split("\n").filter(Boolean)) {
@@ -13,6 +13,7 @@ for (const line of readFileSync(from, "utf8").split("\n").filter(Boolean)) {
 		models.set(line.split("\t")[1]!, line);
 		continue;
 	}
+	if (line.length > Number(longest)) continue;
 	const lines = calls.get(name);
 	if (lines) lines.push(line);
 	else calls.set(name, [line]);

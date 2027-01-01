@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { scratchEnv } from "../../build/scratch";
+import pin from "../../upstream.json";
 import { openSession } from "../session";
 
 const PROBE = `
@@ -123,7 +124,8 @@ test.skipIf(!tree)(`the bundle's client identities are upstream's own${tree ? ""
 	try {
 		const { stdout, stderr, exitCode } = Bun.spawnSync([process.execPath, script], { cwd: host.project, env: scratchEnv(home), stdout: "pipe", stderr: "pipe" });
 		expect(exitCode, stderr.toString()).toBe(0);
-		expect(said).toEqual(JSON.parse(stdout.toString()));
+		// The bundle names omb's own copy of the version, which may be behind the pinned sources.
+		expect(said).toEqual(JSON.parse(stdout.toString().replaceAll(pin.version, pin.identity)));
 	} finally {
 		fs.rmSync(script, { force: true });
 	}

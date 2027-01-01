@@ -32,6 +32,7 @@ The recorder runs offline in a scratch home, with the published packages in `nod
 - Requests with more questions than an API takes go out one after the other; omp has four on their way at once.
 - `JudgeRequest.lead` is omp's `leadModel`. One that names no judge is warned about at each request; omp keeps the judge for a whole call and warns once.
 - `Judges.standing` is `hasNativeJudge` and `nativeJudgeRejection` in one look.
+- After a judge whose login the keyring does not open, or whose provider has ended it while there is another key, come only judges that the user named after it: neither the rest of the built-in list nor the model of the conversation. Without such a one the judge is not there, `standing` says `Other`, and omb tells the user once. Each judgment still tries the login, which asks the keyring again. omp asks the next model that has a key.
 - The role's models are read anew for every judgment. omp keeps them for a second.
 - `JudgeRequest.model` names one judge that answers alone: no other one after it, nothing from the store and nothing kept. omp's callers make such a judge themselves.
 - An answer counts also in a call that the chat model writes as text, whatever `tools.textToolCalls` says: nothing runs, and the answer counts as plain text too. omp at 19.9.0 refuses such a call, and the judgment fails.

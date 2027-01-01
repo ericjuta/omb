@@ -24,6 +24,7 @@ Different on purpose:
 - Links, renamed, deleted, new and submodule files are staged whole, and so are files that are no text in UTF-8 or larger than 4 MB. `git add -p` asks about a
   change of the mode as a part of its own; here it goes with the whole file, and lines are staged with the mode that the index has.
 - The message is one field. Its first line is the summary.
+- Above 5,120 added and removed lines the changes of a file are found quickly and not in the fewest lines, as in upstream.
 - A terminal has no view with both sides beside each other: `Split` shows the changes inline there. Tern has it.
 - In a terminal lines are chosen with Space or Shift and an arrow. In Tern each change has a button that turns its lines into a list to tick.
 - The repository is looked at again when `HEAD`, the index, the top folder or a listed file changes. A new file in another folder shows up with `r`.

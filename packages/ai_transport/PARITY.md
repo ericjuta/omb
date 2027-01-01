@@ -1,4 +1,4 @@
-# Parity with `packages/ai` (oh-my-pi 19.8.11)
+# Parity with `packages/ai` (oh-my-pi 19.9.1)
 
 | Upstream | Here |
 |---|---|

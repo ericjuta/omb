@@ -429,7 +429,7 @@ const show = `echo "Open this:"\necho "${good}"\nread code\n`;
 const { id_token: _t, ...nameless } = { ...stored, id_token_email: undefined };
 for (const [name, script, paste] of [
 	["a login", `${show}[ "$code" = "4/abc" ] || exit 3\n${write(stored)}`, " 4/abc "], ["an address", `${show}[ "$code" = "a b" ] || exit 3\n${write(stored)}`, "https://x.example/cb?code=a%20b"],
-	["its environment and arguments", `[ "$SSH_TTY$AGY_CLI_DISABLE_AUTO_UPDATE" = "omp-agy-file-auth1" ] && [ "$1 $2 $3 $4" = "acp --login --gemini-dir $4" ] && [ "$5 $6" = "--app-data-dir $4/antigravity-cli" ] || exit 9\nset -- a b c d "$4"\n${show}${write(stored)}`, "x"],
+	["its environment and arguments", `[ "$SSH_TTY $AGY_CLI_FORCE_FILE_TOKEN_STORAGE $AGY_CLI_DISABLE_AUTO_UPDATE" = "omp-agy-file-auth 1 1" ] && [ "$# $1 $2 $3" = "4 acp --login --gemini-dir" ] || exit 9\nset -- a b c d "$4"\n${show}${write(stored)}`, "x"],
 	["the address on stderr", `echo "${good}" >&2\nread code\n${write(stored)}`, "x"], ["a refusal", `${show}echo "bad code $code" >&2\nexit 1\n`, "secret-code"], ["no address", "echo hello\n", "x"], ["another client", 'echo "https://accounts.google.com/?client_id=other"\nread x\n', "x"],
 	["no login file", show, "x"], ["a damaged login file", `${show}${write("{")}`, "x"], ["an enterprise login", `${show}${write({ ...stored, auth_method: "enterprise" })}`, "x"], ["a login without a name", `${show}${write(nameless)}`, "x"], ["a blank code", show, " "],
 ] as [string, string, string][]) {

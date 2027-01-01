@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { classMembers } from "./members";
 import { pruneModule } from "./prune";
 import { PROVIDER_MODULES_LEFT_OUT } from "./provider-rules";
-import { DOCUMENTED_SUBPATHS, LATER_TEXTS, LIVE_CLASSES, MODULE_REPLACEMENTS, PRUNE } from "./rules";
+import { DOCUMENTED_SUBPATHS, LIVE_CLASSES, MODULE_REPLACEMENTS, PRUNE } from "./rules";
 
 /** What the build left out; written to dist/exports.json. */
 export interface Report {
@@ -39,7 +39,7 @@ const LEGACY_MODULES = "omp-legacy-pi-modules";
 export async function bundlePlugins(
 	root: string,
 	work: string,
-	pin: { version: string; assets: Record<string, { path: string; sha256: string }> },
+	pin: { version: string; identity: string; assets: Record<string, { path: string; sha256: string }> },
 	report: Report,
 	/** `ownObjects`: keep upstream's classes of the live objects (for upstream's tests). */
 	options: { readonly ownObjects?: boolean } = {},
@@ -54,8 +54,6 @@ export async function bundlePlugins(
 		Object.entries(MODULE_REPLACEMENTS).map(([file, target]) => [path.join(packages, file), path.join(src, target)]),
 	);
 	for (const file of replacements.keys()) if (!fs.existsSync(file)) throw new Error(`rules.ts replaces a missing file: ${file}`);
-	const texts = new Map(Object.entries(LATER_TEXTS).map(([file, target]) => [path.join(packages, file), path.join(src, target)]));
-	for (const file of texts.keys()) if (!fs.existsSync(file)) throw new Error(`rules.ts replaces a missing text: ${file}`);
 	const prunes = new Map(
 		Object.entries(PRUNE)
 			.filter(([file]) => !options.ownObjects || !Object.values(LIVE_CLASSES).includes(file))
@@ -133,9 +131,9 @@ export async function bundlePlugins(
 					namespace: "omb-empty",
 				}));
 				build.onLoad({ filter: /.*/, namespace: "omb-empty" }, () => ({ loader: "js", contents: 'export default "";' }));
-				build.onLoad({ filter: /\.txt$/ }, args => {
-					const text = texts.get(args.path);
-					return text ? { loader: "text", contents: fs.readFileSync(text, "utf8") } : undefined;
+				build.onLoad({ filter: /packages\/[a-z-]+\/package\.json$/ }, args => {
+					const read = JSON.parse(fs.readFileSync(args.path, "utf8"));
+					return read.version === pin.version ? { loader: "json", contents: JSON.stringify({ ...read, version: pin.identity }) } : undefined;
 				});
 				build.onLoad({ filter: /\.json$/ }, args => {
 					const asset = assets.get(args.path);

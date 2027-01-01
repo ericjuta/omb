@@ -47,6 +47,8 @@ const stops = ["stop", "toolUse", "length", "error", "aborted"];
 const plain = [
 	{ role: "user", content: "a question with ünïcödé 🩸", timestamp: 1 },
 	{ role: "user", content: [text("look"), text(""), { type: "image", data: PNG, mimeType: "image/png" }, { type: "image", data: PNG, mimeType: "image/png", detail: "low" }, { type: "image", data: "AAAA", mimeType: "image/png" }], timestamp: 1 },
+	{ role: "user", content: [text("hear and see"), { type: "audio", data: "A".repeat(4000), mimeType: "audio/wav", durationSeconds: 61.5 }, { type: "audio", data: "A".repeat(400000), mimeType: "audio/mpeg" }], timestamp: 1 },
+	{ role: "user", content: [{ type: "video", videoId: "v1", sourcePath: "/v.mp4", mimeType: "video/mp4", metadata: { durationSeconds: 7.25, fileSize: 900000 } }, { type: "video", videoId: "v2", sourcePath: "/w.mp4", mimeType: "video/mp4", metadata: { durationSeconds: 600, fileSize: 90000000 } }, { type: "video", videoId: "v3", sourcePath: "/x.mp4", mimeType: "video/mp4" }], timestamp: 1 },
 	{ role: "developer", content: "a note", timestamp: 1 },
 	{ role: "toolResult", toolCallId: "c1", toolName: "read", content: [text("line\n".repeat(50)), { type: "image", data: PNG, mimeType: "image/png" }], isError: false, timestamp: 1 },
 	{ role: "toolResult", toolCallId: "c1", toolName: "read", content: [text("collapsed")], isError: false, collapsedAt: 4, timestamp: 1 },
@@ -77,7 +79,7 @@ for (const provider of getBundledProviders()) {
 	for (const model of getBundledModels(provider as any) as any[]) {
 		const t: any = new Tokenizer(model);
 		const c = model.compat ?? {};
-		const key = JSON.stringify([model.api, t.frameBillingKey, t.reasoningReplayKey !== "", t.thinkingReplayTokens, c.filterReasoningHistory, c.reasoningOpaqueReplay, c.whenThinking?.reasoningOpaqueReplay, c.allowsSyntheticReasoningContentForToolCalls, c.requiresReasoningContentForToolCalls, c.requiresReasoningContentForAllAssistantTurns, c.replayReasoningContent, c.officialEndpoint, c.thinkingFormat, c.requiresThinkingAsText, model.thinking?.prefixBinding, model.reasoning]);
+		const key = JSON.stringify([model.api, t.frameBillingKey, t.reasoningReplayKey !== "", t.thinkingReplayTokens, c.filterReasoningHistory, c.reasoningOpaqueReplay, c.whenThinking?.reasoningOpaqueReplay, c.allowsSyntheticReasoningContentForToolCalls, c.requiresReasoningContentForToolCalls, c.requiresReasoningContentForAllAssistantTurns, c.replayReasoningContent, model.input.includes("audio"), model.input.includes("video"), c.officialEndpoint, c.thinkingFormat, c.requiresThinkingAsText, model.thinking?.prefixBinding, model.reasoning]);
 		if (seen.has(key)) continue;
 		seen.add(key);
 		if (!models.some(m => m.provider === model.provider && m.id === model.id)) models.push(model);
@@ -95,7 +97,13 @@ for (const model of models) {
 	const count = (m: any) => counts.push([tokenizer.countMessage(m), tokenizer.countMessage({ ...m }, { excludeEncryptedReasoning: true }), tokenizer.countLatestTurn({ ...m })]);
 	for (const m of plain) count(m);
 	for (const author of [own, foreign]) for (const content of replies) for (const stopReason of stops) count({ role: "assistant", content, ...author, usage: usage(700), stopReason, timestamp: 1 });
-	for (const more of [{}, { reasoningTokens: 333 }]) count({ role: "assistant", content: [think("", SIG), text("native")], ...own, providerPayload: native, usage: usage(700, more), stopReason: "stop", timestamp: 1 });
+	// What the provider stored, with and without words of its own, for a session that has had a reply and for one that has not.
+	const cold = new Tokenizer(model, { nativeHistoryReplay: false });
+	for (const more of [{}, { reasoningTokens: 333 }]) for (const content of [[think("", SIG), text("native")], [think("Plan the read. ".repeat(9), SIG), call("c1")]]) {
+		const m: any = { role: "assistant", content, ...own, providerPayload: native, usage: usage(700, more), stopReason: "stop", timestamp: 1 };
+		count(m);
+		counts.push([cold.countMessage({ ...m }), cold.countMessage({ ...m }, { excludeEncryptedReasoning: true }), cold.countLatestTurn({ ...m })]);
+	}
 	put("M", { provider: model.provider, id: model.id, counts });
 }
 
@@ -119,9 +127,10 @@ for (let s = 0; s < 200; s++) {
 			const calls = Array.from({ length: 1 + random(3) }, (_, i) => ({ type: "toolCall", id: `c${n}-${i}`, name: ["read", "write", "edit", "grep"][random(4)], arguments: { path: ["a.ts:1-9", "dir/b.ts", "local://1.log", "c.ts:raw"][random(4)] } }));
 			answer([text(words(30)), ...calls], random(9) ? "toolUse" : "aborted");
 			if (!random(6)) add({ type: "label", targetId: "e0", label: "x" });
-			for (const c of calls) message({ role: "toolResult", toolCallId: c.id, toolName: c.name, content: [text(words(200))], isError: !random(8) });
+			for (const c of calls) message({ role: "toolResult", toolCallId: c.id, toolName: c.name, content: [text(words(200))], isError: !random(8), ...(random(3) ? {} : { details: c.name === "edit" ? { editedPaths: ["moved.ts", "from.ts"] } : { readTarget: { path: "odd:1-9", ...(random(2) && { sel: "raw" }) } } }) });
 		}
 		if (random(8)) answer([text(words(60))], random(12) ? "stop" : "error");
+		if (!random(9)) message({ role: "assistant", content: [text(words(40))], api: "mock", provider: "mock", model: "mock", stopReason: "error", errorMessage: "too long", errorRequiresCompaction: true, usage: usage(0) });
 		if (!random(9)) add({ type: "model_change", model: "a/b" });
 		if (!random(14)) add({ type: "reset_boundary" });
 		if (!random(9)) add({ type: "compaction", summary: words(40), firstKeptEntryId: random(4) ? `e${Math.max(0, n - 1 - random(6))}` : "", tokensBefore: 50, ...(random(2) && { details: { readFiles: ["r.ts"], modifiedFiles: ["w.ts"] } }), ...(!random(3) && { providerReplayThroughEntryId: `e${Math.max(0, n - 1 - random(5))}` }) });

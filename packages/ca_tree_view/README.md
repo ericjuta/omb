@@ -1,6 +1,6 @@
 # omb_ca_tree_view
 
-The screens of `/tree` and `/rewind` (also `/branch`). They draw rows and take keys; they change nothing.
+The screens of `/tree`, `/rewind` (also `/branch`) and `/copy`. They draw rows and take keys; they change nothing.
 What the user wants comes back as a `TreeWish`, and the program does it.
 
 ```blood
@@ -15,7 +15,8 @@ match view.key(event, height) {
 }
 ```
 
-`RewindView.new(tree, asks_summary, home, start)` works the same way.
+`RewindView.new(tree, asks_summary, home, start)` works the same way. So does `CopyView.new(tree, home)`, whose `CopyDid` carries the text for the
+clipboard, or a link that the user wants to open.
 
 - `is_empty()` says that there is nothing to choose. Say so instead of opening the screen.
 - `asks_summary` puts the question "Summarize branch?" before `Go`. It is omp's setting `branchSummary.enabled`.
@@ -33,6 +34,9 @@ Going back moves the end of the conversation. The files in the working directory
 |---|---|
 | `tree_view.blood`, `tree_look.blood` | `/tree`: rows, search, filter modes, folding, names; how it looks |
 | `rewind_view.blood` | `/rewind`: prompts and answers, branches beside each other, the filter |
+| `copy_view.blood` | `/copy`: turns and their parts |
+| `turn_filter.blood` | the filter of `/rewind` and `/copy`, and where the marker goes |
+| `written_parts.blood` | code, quotes, tables and links in a text |
 | `entry_text.blood` | an entry as one row, and what a search finds in it |
 | `fork_graph.blood` | the lines on the left of the tree |
 | `choice.blood`, `line_edit.blood` | the question about a summary; a field of one line |

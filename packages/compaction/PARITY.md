@@ -1,6 +1,6 @@
 # omb_compaction parity
 
-Ports of upstream `packages/agent` (`@oh-my-pi/pi-agent-core`) at 19.8.11: `tokenizer.ts`, `output-budget.ts` and, of `compaction/`, `compaction.ts` with its local method, `branch-summarization.ts`, `entries.ts`, `transcript-tokens.ts`, `utils.ts`, `tool-protection.ts`, `pruning.ts`, `shake.ts` and the prompts. The message types and `convertToLlm` are in `omb_agent` and `omb_ca_contract_data`.
+Ports of upstream `packages/agent` (`@oh-my-pi/pi-agent-core`) at 19.9.1: `tokenizer.ts`, `output-budget.ts` and, of `compaction/`, `compaction.ts` with its local method, `branch-summarization.ts`, `entries.ts`, `transcript-tokens.ts`, `utils.ts`, `tool-protection.ts`, `pruning.ts`, `shake.ts` and the prompts. The message types and `convertToLlm` are in `omb_agent` and `omb_ca_contract_data`.
 
 It is a package of its own because it needs the session entries of `omb_ca_contract_data`, which stand on `omb_agent`.
 
@@ -13,9 +13,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 | `completeSimple`, `convertToLlm` and hooks as options | service `SummaryRequests` |
 | `compact` tells nothing about the size of what stays | `CompactionResult.tokens_after` |
 | protection by a function | `ProtectedTool`; `ReadOf` is for the plan file |
-| 19.8.11 spares loaded skills only | answers to `ask` too, in every kind of trimming, as in omp since `5c3086f4e`: they are the user's own words, and a model that loses one asks again |
-| `thinkingSavings` in the configuration | an argument of `plan_shake`. For a reply that the provider keeps in its own form omp gives `undefined`; here it is 0, and `plan_shake` sees `provider_payload` itself |
-| 19.8.11 leaves reasoning that saves nothing, such as a signature without text | it goes with any change of its reply, a deliberate pick from omp 19.9.x (`47aec2ed5`, #23979): some hosts answer HTTP 500 to a signature whose reply has changed |
+| `thinkingSavings` in the configuration | an argument of `plan_shake` |
 | places in a text in UTF-16 units | in bytes |
 | failures of a native compaction: class `NativeCompactionError` with `transportRetried` | `is_native_compaction_error` and `was_retried` |
 | `prepareCompaction` without a model can go on from any compaction | only from one in words |
@@ -40,7 +38,7 @@ It is a package of its own because it needs the session entries of `omb_ca_contr
 
 `fixtures/counter.txt` is recorded with Bun 1.5.0 by `oracle/counter.ts`, and `upstream_tests.blood` compares with it:
 
-- 167 messages, each counted in three ways, for 210 models (of 212; 2 are no longer in the catalogue): one for each combination of the settings that decide a count. The replies have every kind of reasoning, with every way to stop, made by the same model and by another one.
+- 167 messages, each counted in three ways, for 224 models: one for each combination of the settings that decide a count. The replies have every kind of reasoning, with every way to stop, made by the same model and by another one.
 - 200 generated sessions with resets, earlier compactions, branch summaries and calls that were cut off: the threshold, the cut point and all of the preparation. 150 of them have something to summarize, and in 132 the cut is inside a turn.
 - One conversation as text, in all 11 dialects, with and without its reasoning.
 

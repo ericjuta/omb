@@ -30,6 +30,7 @@ Ports upstream `packages/stats` (`@oh-my-pi/omp-stats`) at 19.9.1. Fixtures were
 - **Reading `agent.db`** creates no `-wal` or `-shm` file beside it.
 - A failed write of verdicts ends a judge run. Upstream asks and pays for the same texts again.
 - Agent types that neither program writes count as `main`.
+- The dashboard looks at the transcripts of the last day every second while a page is open, as in omp. With more than 2000 of them omb looks less often (5000: every 2.5 seconds), so that it takes about one percent of a processor at most.
 
 ## Differences of the language
 

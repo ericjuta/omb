@@ -44,7 +44,7 @@ for (const [name, { files, events }] of Object.entries(EVENT_CASES)) {
 		const { signal } = new AbortController();
 		// As omp's session calls it.
 		const result =
-			type === "session_stop" ? await runner.emitSessionStop({ ...fields, signal }) : type === "session_shutdown" ? void (await emitSessionShutdownEvent(runner)) : await runner.emit({ type, ...fields });
+			type === "session_stop" ? await runner.emitSessionStop({ ...fields, signal }) : type === "tool_call_final" ? await runner.emitFinalToolCall({ type, ...fields }, signal) : type === "session_shutdown" ? void (await (fields.reason ? runner.emit({ type, ...fields }) : emitSessionShutdownEvent(runner))) : await runner.emit({ type, ...fields });
 		answers.push(plain({ type, wanted: runner.hasHandlers(type), result: result ?? null, told, errors }));
 	}
 	out.push({ name, files, events, answers });

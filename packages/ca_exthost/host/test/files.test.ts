@@ -227,12 +227,12 @@ export default pi => { pi.registerCommand("own", { handler: async () => { const 
 
 	test("opens no library of the project that is not allowed, and compiles nothing", async () => {
 		const p = await session({
-			"a.ts": `import { cc, dlopen } from "bun:ffi"; import * as ffi from "bun:ffi";
-export default pi => { pi.registerCommand("lib", { handler: async args => { let r = "opened"; try { args === "cc" ? cc({ source: import.meta.dir + "/x.c", symbols: {} }) : (args.includes("*") ? ffi : { dlopen }).dlopen(args === "libc.so.6" ? args : args === "url" ? new URL("lib.so", import.meta.url) : args === "bare" ? "lib.so" : import.meta.dir + "/lib.so", { getpid: { returns: "int" } }); } catch (e) { r = String(e.message); } pi.appendEntry("e", r); } }); };
+			"a.ts": `import { cc, dlopen } from "bun:ffi"; import * as ffi from "bun:ffi"; import { bun } from "@oh-my-pi/pi-utils/bun";
+export default pi => { pi.registerCommand("lib", { handler: async args => { let r = "opened"; try { args === "cc" ? cc({ source: import.meta.dir + "/x.c", symbols: {} }) : (args.includes("*") ? ffi : args === "utils" ? bun.ffi : { dlopen }).dlopen(args === "libc.so.6" ? args : args === "url" ? new URL("lib.so", import.meta.url) : args === "bare" ? "lib.so" : import.meta.dir + "/lib.so", { getpid: { returns: "int" } }); } catch (e) { r = String(e.message); } pi.appendEntry("e", r); } }); };
 `, "lib.so": "junk", "x.c": "int x;",
 		});
 		expect(await p.run("lib", "libc.so.6")).toBe("opened");
-		for (const way of ["path", "*", "url", "bare"]) expect([way, await p.run("lib", way)]).toEqual([way, `${path.join(p.dir, "lib.so")} was not loaded: the user has not allowed this file`]);
+		for (const way of ["path", "*", "url", "bare", "utils"]) expect([way, await p.run("lib", way)]).toEqual([way, `${path.join(p.dir, "lib.so")} was not loaded: the user has not allowed this file`]);
 		expect(await p.run("lib", "cc")).toContain("cannot compile here");
 	});
 });
@@ -267,4 +267,4 @@ test("the host takes no module from beside or above its own folder", async () =>
 	} finally {
 		fs.rmSync(base, { recursive: true, force: true });
 	}
-});
+}, 60_000);

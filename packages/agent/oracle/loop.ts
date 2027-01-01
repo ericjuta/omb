@@ -86,20 +86,16 @@ trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [{
 	forceFlush: async () => {},
 }] }));
 
-/**
- * A span without its times: name, kind, place of its parent, attributes in order of their names, status and exceptions.
- * What a tool returned as its failure is in the status only when `full` content is recorded: omb follows 8f4de34577 there, which is later than 19.8.11.
- */
-function spanRecord(span: ReadableSpan, full: boolean): unknown {
+/** A span without its times: name, kind, place of its parent, attributes in order of their names, status and exceptions. */
+function spanRecord(span: ReadableSpan): unknown {
 	const parent = spans.findIndex(other => other.spanContext().spanId === span.parentSpanContext?.spanId);
 	const attributes = Object.entries(span.attributes).sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, value]) => [key, /latency_ms|time_to_first/.test(key) ? 0 : value]);
-	const returned = span.name.startsWith("execute_tool ") && span.events.length === 0;
 	return {
 		name: span.name,
 		kind: span.kind,
 		...(parent >= 0 ? { parent } : {}),
 		attributes: Object.fromEntries(attributes),
-		...(span.status.code === 0 ? {} : { error: returned && !full ? span.attributes["error.type"] : span.status.message }),
+		...(span.status.code === 0 ? {} : { error: span.status.message }),
 		exceptions: span.events.map(event => `${event.attributes?.["exception.type"]}: ${event.attributes?.["exception.message"]}`),
 		ended: span.ended,
 	};
@@ -298,6 +294,7 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 		...(s.options as object),
 		model: (s.model ? { ...model, ...s.model } : model) as never,
 		dialect: s.dialect,
+		...(s.dialect ? { textToolCalls: true } : {}),
 		abortOnFabricatedToolResult: !s.readsOn,
 		...(s.leaks && { temperature: 0.5 }),
 		onHarmonyLeak: (event: unknown) => void at("leak", JSON.stringify(event)),
@@ -375,7 +372,7 @@ async function play(s: Scenario): Promise<Record<string, unknown>> {
 	} catch (error) {
 		failed = (error as Error).message;
 	}
-	const outcome = { events: events as any[], messages: messages as any, failed, contexts: contexts as any[], log: log.join("; "), ...(s.telemetry ? { spans: spans.map(span => spanRecord(span, typeof s.telemetry === "object" && s.telemetry.capture === true)), told } : {}) };
+	const outcome = { events: events as any[], messages: messages as any, failed, contexts: contexts as any[], log: log.join("; "), ...(s.telemetry ? { spans: spans.map(spanRecord), told } : {}) };
 	compact(outcome);
 	return numbered(outcome);
 }

@@ -16,7 +16,8 @@ Different on purpose:
 - Enter that is held down or pasted chooses nothing.
 - In the first 500 ms nothing is approved, neither with Enter nor with a button of Tern (cherry-picked from 19.9.x, upstream `633ebb4c`). Upstream
   counts from the opening and lets "Refine plan" through at once. Here the time begins when the review is seen, and again when something else has
-  stood in front of it, and it holds for "Refine plan" too, which also ends the review and begins a turn.
+  stood in front of it, and it holds for "Refine plan" too, which also ends the review and begins a turn. The line that says so stays until the next
+  key, and not for three seconds.
 - Shift+Up and Shift+Down go five lines, Page Up and Page Down a third of the screen.
 - The name offered for a copy comes from the plan's title. Upstream also asks a small model for one.
 - In Tern the ways to approve are buttons beside each other instead of a button with a menu, and the models are buttons too.

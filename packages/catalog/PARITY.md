@@ -17,7 +17,7 @@ Upstream is oh-my-pi 19.9.1 (`a1f4b25`). The client identity is still that of 19
 | `provider-models/descriptors.ts` and the options of every provider | `managers`, `provider_entry` | `fixtures/managers.txt` |
 | `discovery/*`, the other files of `provider-models/` | `discover_*`, `hosts_*`, `listing`, `references` | `fixtures/replay.txt`: 475 discoveries that upstream's tests make, with the requests and the answers |
 | `model-manager.ts`, `model-cache.ts`, `thinking-capability.ts` | `model_manager`, `model_cache`, `thinking_capability` | 172 resolutions in `fixtures/calls.txt`; the cache also by files that each side wrote for the other |
-| `hosts.ts`, `utils.ts`, `model-tokenizer.ts`, `compat/endpoint-detection.ts`, and all of the above again | `hosts`, `url`, `utils`, `text`, `model_tokenizer`, `detection` | `fixtures/calls.txt`: 2139 calls of some 100 functions, as upstream's tests make them |
+| `hosts.ts`, `utils.ts`, `model-tokenizer.ts`, `compat/endpoint-detection.ts`, and all of the above again | `hosts`, `url`, `utils`, `text`, `model_tokenizer`, `detection` | `fixtures/calls.txt`: 2,139 calls of some 100 functions, as upstream's tests make them |
 
 `Fetch.Live` and `ModelsDev.Live` have been tested with stand-ins for the network only. No provider was asked.
 
@@ -57,7 +57,7 @@ Ported like every other login. Anthropic's model listing carries Claude Code's b
 
 ## Upstream's tests
 
-168 files, 2,098 test runs. Nearly all state what a function returns or what a discovery asks, and those calls were recorded while the tests ran, instead of writing each test again: 475 discoveries and 2139 other calls, 172 of them resolutions, are compared. `replay.ts` and `calls.ts` print what they leave out: calls that repeat another, that need another bundle or rules, or with more than 60 kB of input; `calls.ts` keeps twelve calls of a function for each file. The tests run with the clock set to the day of `FIXED_NOW`, since prices change on known dates.
+168 files, 2,098 test runs. Nearly all state what a function returns or what a discovery asks, and those calls were recorded while the tests ran, instead of writing each test again: 475 discoveries and 2,139 other calls, 172 of them resolutions, are compared. `replay.ts` and `calls.ts` print what they leave out: calls that repeat another, that need another bundle or rules, or with more than 60 kB of input; `calls.ts` keeps twelve calls of a function for each file. The tests run with the clock set to the day of `FIXED_NOW`, since prices change on known dates.
 
 | Upstream | Here |
 |---|---|

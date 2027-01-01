@@ -28,7 +28,7 @@ const hash = (text: string) => { let h = 2166136261; for (const b of Buffer.from
 /** What of a message a shake may change. */
 const state_of = (e: any) => {
 	const m = e.message ?? e;
-	return JSON.stringify([m.content, m.prunedAt ?? null, m.compactedAt ?? null, m.collapsedStub ?? null, m.useless ?? null, m.elidedOutputTokens ?? null]);
+	return JSON.stringify([m.content, m.prunedAt ?? null, m.compactedAt ?? null, m.collapsedStub ?? null, m.useless ?? null, m.elidedOutputTokens ?? null, m.shakeRewriteAt ?? null]);
 };
 /** The key of a region with its place in bytes, as Blood counts, instead of UTF-16 units. */
 const byteKey = (r: any): string => {
@@ -38,13 +38,13 @@ const byteKey = (r: any): string => {
 	const bytes = (end: number) => Buffer.byteLength(text.slice(0, end));
 	return shakeRegionKey({ ...r, start: bytes(r.start), end: bytes(r.end) });
 };
-// The same savings in the Blood test: a token for each piece of reasoning and one for each four bytes of it.
-const thinkingSavings = (m: any) => m.content.reduce((n: number, b: any) => n + (b.type === "thinking" ? 1 + Math.ceil(Buffer.byteLength(b.thinking) / 4) : b.type === "redactedThinking" ? 40 : 0), 0);
+// The same savings in the Blood test: a token for each piece of reasoning with words and one for each four bytes of it.
+const thinkingSavings = (m: any) => m.providerPayload ? undefined : m.content.reduce((n: number, b: any) => n + (b.type === "thinking" ? (b.thinking ? 1 : 0) + Math.ceil(Buffer.byteLength(b.thinking) / 4) : b.type === "redactedThinking" ? 40 : 0), 0);
 
 const PNG = { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAABAAAAAMACAIAAAA12IJaAAAAAElFTkSuQmCC", mimeType: "image/png" };
 const T0 = 1_760_000_000_000;
 const usage = { input: 900, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 910, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const PATHS = ["a.ts", "a.ts", "a.ts:1-9", "a.ts:20-30", "a.ts:raw", "a.ts:raw:1-9", "dir/b.ts", "dir/b.ts:5", "local://1.log", "local://notes.md:3", "skill://x", "https://a.b/c", " a.ts "];
+const PATHS = ["a.ts", "a.ts", "a.ts:1-9", "a.ts:20-30", "a.ts:raw", "a.ts:raw:1-9", "a.ts:-60", "a.ts:1-9,:-30", "a.ts:img", "notes:-60", "dir/b.ts", "dir/b.ts:5", "local://1.log", "local://notes.md:3", "skill://x", "https://a.b/c", " a.ts "];
 const lines: string[] = [];
 for (let s = 0; s < 90; s++) {
 	const entries: any[] = [];
@@ -52,7 +52,7 @@ for (let s = 0; s < 90; s++) {
 	const message = (m: any) => add({ type: "message", message: { ...m, timestamp: T0 + 1000 * entries.length } });
 	const long = () => pick(["short", "", `<<L${1 + random(60)}>>`, `<<E${1 + random(60)}>>`, `<<P${1 + random(40)}>>`, `Look:\n\`\`\`ts\n<<L${10 + random(40)}>>\n\`\`\`\nand\n<log>\n<<E${10 + random(40)}>>\n</log>\n<<P${random(30)}>>`]);
 	for (let turn = 0; turn < 2 + random(5); turn++) {
-		message({ role: "user", content: random(3) ? long() : [{ type: "text", text: long() }, ...(random(3) ? [] : [PNG])] });
+		message({ role: "user", ...(random(6) ? {} : { shakeRewriteAt: pick([5, 99]) }), content: random(3) ? long() : [{ type: "text", text: long() }, ...(random(3) ? [] : [PNG])] });
 		if (!random(5)) message({ role: "developer", content: long() });
 		if (!random(5)) add({ type: "custom_message", customType: "note", display: true, content: random(2) ? long() : [{ type: "text", text: long() }] });
 		if (!random(8)) add({ type: "branch_summary", fromId: "x", summary: "went away" });
@@ -72,7 +72,7 @@ for (let s = 0; s < 90; s++) {
 				message({
 					role: "toolResult", toolCallId: c.id, toolName: c.name, isError: !random(7),
 					content: [{ type: "text", text: long() }, ...(random(7) ? [] : [PNG]), ...(random(9) ? [] : [{ type: "text", text: "more" }])],
-					...(random(3) ? { details: { totalLines: 9, ...(random(3) ? {} : { summary: { a: 1 } }), ...(random(4) ? {} : { meta: { truncation: { x: 1 } } }) } } : random(4) ? {} : { details: { meta: { source: { type: "internal", value: "local://7.log" } } } }),
+					...(random(3) ? { details: { totalLines: 9, ...(random(3) ? {} : { summary: { a: 1 } }), ...(c.arguments.path === "notes:-60" && random(2) ? { readTarget: { path: "notes:-60" } } : {}), ...(random(4) ? {} : { meta: { truncation: { x: 1 } } }) } } : random(4) ? {} : { details: { meta: { source: { type: "internal", value: "local://7.log" } } } }),
 					...(random(6) ? {} : { useless: true }), ...(random(15) ? {} : { prunedAt: 5 }), ...(random(25) ? {} : { collapsedAt: 5 }), ...(random(25) ? {} : { collapsedStub: true }),
 				});
 			}

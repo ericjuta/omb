@@ -132,6 +132,30 @@ describe("events", () => {
 		expect(blocked.result.reason).toContain("timed out after 40ms");
 	});
 
+	test("tool_call_final can refuse and nothing else, and one that fails or never answers refuses too", async () => {
+		const s = await session({
+			...extension(`pi.on("tool_call_final", (event, ctx) => { pi.appendEntry("saw", [event.input.command, event.masked, ctx.getApprovalMode(), pi.supportsFinalToolCall]); event.input.command = "changed"; return { input: { command: "other" } }; });
+				pi.on("tool_call_final", event => ({ ok: true, refuses: { block: true, reason: event.input.command }, hangs: new Promise(() => {}) })[event.toolCallId] ?? (() => { throw new Error("broken"); })());`),
+			settings: { extensionHandlers: { toolCallTimeoutMs: 40 } },
+			handlers: { "session.approvalMode": () => "write" },
+		});
+		const ask = (toolCallId: string) => s.emit("tool_call_final", { toolName: "bash", toolCallId, input: { command: "x" }, masked: false });
+		expect(await ask("ok")).toEqual({});
+		// The second handler sees what will run, not what the first one made of its copy.
+		expect((await ask("refuses")).result).toEqual({ block: true, reason: "x" });
+		expect((await ask("hangs")).result.reason).toContain("timed out after 40ms");
+		expect((await ask("fails")).result).toMatchObject({ block: true, reason: expect.stringContaining("broken") });
+		expect(entries(s)[0]).toEqual(["x", false, "write", true]);
+	});
+
+	test("an extension hears whether the session ends or only it is replaced", async () => {
+		const s = await session(extension(`pi.on("session_shutdown", event => { pi.appendEntry("end", event.reason); }); pi.events.on("later", () => pi.appendEntry("end", "heard"));`));
+		await s.emit("session_shutdown", { reason: "reload" });
+		s.omb.notify("bus.emit", { session: s.id, channel: "later", data: 1 });
+		await s.emit("session_shutdown");
+		expect(entries(s)).toEqual(["reload", "shutdown"]);
+	});
+
 	test("tool_result handlers chain", async () => {
 		const s = await session(
 			extension(`for (const n of [1, 2]) pi.on("tool_result", event => ({ content: [{ type: "text", text: event.content[0].text + n }] }));`),

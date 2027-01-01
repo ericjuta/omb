@@ -25,8 +25,8 @@ priv struct CompletionsCall {
     efforts: Vec<(str, EffortFallback)> = [],
     /// Signed thinking that goes out no more.
     dropped: Vec<str> = [],
-    /// The request was sent again without it once.
-    thinking_stripped: bool = false,
+    /// How often the gateway refused signed thinking in this request.
+    prefix_refusals: u64 = 0,
     /// The host did not let the request go out again.
     held_back: bool = false,
     effort_key: str = "",
@@ -100,46 +100,49 @@ priv fn CompletionsCall.write(mut c: CompletionsCall, context: omb_ai.Context, o
 /// everything goes out, every time.
 priv fn recovers_thinking(o: omb_ai.StreamOptions) -> bool { o.anthropic_prefix_mismatch_behavior != .Some(.Error) }
 
-/// Sends the request, and once more without signed thinking when the gateway says that it belongs to another conversation.
+/// Sends the request, and again without signed thinking when the gateway says that it belongs to another conversation.
 ///
-/// All of it goes: without one block each later one is refused, and the message that the error names is counted as Anthropic
-/// has them, not as they are here.
+/// Without one block each later one is refused, but what stands before it stays valid and cached: so first the thinking from
+/// the message that the error names on goes, and all of it when that was the wrong place.
 priv fn CompletionsCall.send_or_strip(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
     needs {
         Memory, omb_ai.StreamHost, omb_ai_transport.CopilotIdentities, omb_ai_transport.RequestEncodings, omb_catalog.RuntimeRules, omb_http.Http, omb_utils.Env, omb_utils.logger.Logger, std.sys.Clock, std.tasks.Tasks,
     }
     fails { omb_ai.Error }
 {
-    let sent = try c.send(context, o, signal)
-    let e: omb_ai.Error = match move sent {
-        .Ok(r) => return r,
-        .Err(e) => e,
+    loop {
+        let sent = try c.send(context, o, signal)
+        let e: omb_ai.Error = match move sent {
+            .Ok(r) => return r,
+            .Err(e) => e,
+        }
+        if c.timed_out || signal.is_aborted() || !recovers_thinking(o) { fail e }
+        let .Some(words) = words_of_prefix_refusal(e) else { fail e }
+        let first = if c.prefix_refusals == 0 { refused_message(c.params, words) } else { 0 }
+        c.prefix_refusals += 1
+        let keys = signed_thinking(c.params, first)
+        if keys.is_empty() { fail e }
+        // The cost limit may have been reached meanwhile, or the user has stopped it.
+        let allowed = try omb_ai.StreamHost.before_dispatch()
+        if allowed is .Err(barred) {
+            c.held_back = true
+            fail barred
+        }
+        if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
+        for key in keys { if !c.dropped.contains(key) { c.dropped.push(key.clone()) } }
+        if o.provider_session is .Some(session) {
+            let conversation = (o.session_id ?? "").clone()
+            if Memory.drop_thinking(session, c.scope, conversation, keys) { omb_ai.report_provider_latch(c.m, "thinking-prefix-drop") }
+            // Another request of the conversation may have added to it.
+            for key in Memory.dropped_thinking(session, c.scope, conversation) { if !c.dropped.contains(key) { c.dropped.push(key.clone()) } }
+        }
+        // Never the body of the answer: it can repeat what was sent.
+        let about = omb_ai.JsonObject.new()
+        about.set("provider", text_value(c.m.provider))
+        about.set("model", text_value(c.m.id))
+        about.set("baseUrl", text_value(omb_http.named_address(c.base)))
+        omb_utils.logger.warn("openai-completions: thinking prefix changed, stripping bound thinking and retrying", about.into_value())
     }
-    if c.thinking_stripped || c.timed_out || signal.is_aborted() || !recovers_thinking(o) || !is_prefix_refusal(e) { fail e }
-    let keys = signed_thinking(c.params)
-    if keys.is_empty() { fail e }
-    // The cost limit may have been reached meanwhile, or the user has stopped it.
-    let allowed = try omb_ai.StreamHost.before_dispatch()
-    if allowed is .Err(barred) {
-        c.held_back = true
-        fail barred
-    }
-    if signal.is_aborted() { fail omb_ai.Error.aborted("Request was aborted") }
-    c.thinking_stripped = true
-    c.dropped = keys.clone()
-    if o.provider_session is .Some(session) {
-        let conversation = (o.session_id ?? "").clone()
-        if Memory.drop_thinking(session, c.scope, conversation, keys) { omb_ai.report_provider_latch(c.m, "thinking-prefix-drop") }
-        // Another request of the conversation may have added to it.
-        c.dropped = Memory.dropped_thinking(session, c.scope, conversation)
-    }
-    // Never the body of the answer: it can repeat what was sent.
-    let about = omb_ai.JsonObject.new()
-    about.set("provider", text_value(c.m.provider))
-    about.set("model", text_value(c.m.id))
-    about.set("baseUrl", text_value(omb_http.named_address(c.base)))
-    omb_utils.logger.warn("openai-completions: thinking prefix changed, stripping bound thinking and retrying", about.into_value())
-    c.send(context, o, signal)?
 }
 
 priv fn CompletionsCall.send(mut c: CompletionsCall, context: omb_ai.Context, o: omb_ai.StreamOptions, signal: omb_utils.Signal) -> omb_http.Response
@@ -267,15 +270,15 @@ priv fn drain_events(mut r: omb_http.Response, finished_at: Option<f64>, signal:
 
 /// Closes the blocks and decides what the response was. Fails when it was no answer.
 priv fn CompletionsCall.settle(mut c: CompletionsCall, saw_done: bool, signal: omb_utils.Signal, out: omb_ai.AssistantMessageEventStream)
-    needs { std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
+    needs { omb_ai.StreamHost, std.sys.Clock, std.tasks.Tasks } fails { omb_ai.Error }
 {
     if c.m.provider == "fireworks-nexus" && c.params.text("service_tier") == .Some("priority") {
         let tier: Option<omb_ai.ServiceTier> = if (c.decoder.served_tier ?? "").is_empty() { .Some(.Priority) } else { omb_ai.parse_service_tier(c.decoder.served_tier ?? "") }
-        let factor: f64 = if c.m.service_tier_cost is .Some(t) { t.priority ?? 1.0 } else { 1.0 }
+        let factor = omb_ai.service_tier_cost_multiplier(c.m, tier)
         let is_charged = c.decoder.is_charged
         let _ = out.edit { mut m =>
             m.service_tier = tier
-            if tier == .Some(.Priority) && !is_charged { scale_cost(mut m.usage, factor) }
+            if !is_charged { m.usage.scale_cost(factor) }
         }
     }
     c.decoder.end_healing(out)

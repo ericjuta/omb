@@ -51,7 +51,13 @@ describe("the host ends with omb", () => {
 		open.push(s);
 		await s.omb.request("command.run", { session: s.id, name: "go", args: "" });
 		const pids: number[] = (await s.omb.note("session.appendEntry")).data;
-		const alive = (pid: number) => fs.existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
+		const alive = (pid: number) => {
+			try {
+				return !/^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
+			} catch {
+				return false;
+			}
+		};
 		expect(pids.map(alive)).toEqual([true, true]);
 		await s.omb.dropLife();
 		await s.omb.proc.exited;

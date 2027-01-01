@@ -1,11 +1,11 @@
 # Parity with upstream
 
-Sources: `ui/overlays/pickers/tree-selector.tsx` and `rewind-selector.tsx`.
+Sources: `ui/overlays/pickers/tree-selector.tsx`, `rewind-selector.tsx` and `copy-selector.tsx`.
 
 Same as upstream, checked against its recording: the rows of `/tree`, their order, graph, filter modes, search,
 folding, names, help text, and what each key asks for.
 
-Written after the source, with tests of its own but without a recording: `/rewind`.
+Written after the source, with tests of its own but without a recording: `/rewind` and `/copy`.
 
 Different on purpose:
 
@@ -21,13 +21,15 @@ Different on purpose:
   Upstream stops the run before it says that this is the end.
 - A bare line feed in `/tree` is Enter. Upstream takes it for Shift+Enter and has a summary made, which costs money.
 
+- `/copy` draws its turns as `/rewind` does, in short. Upstream shows them as the transcript does. Context that omb or an extension adds for the model
+  is no turn there.
+- `o` opens a marked link of `/copy` in the browser. Nothing is opened without that key or a click.
 - Each letter in the filter of `/rewind` looks through the whole text again. With 30 MB of tool output that took 0.4 to 1.3 s.
 
 Missing:
 
 - After Esc Esc has opened `/rewind`, upstream ignores a third Esc for a moment. Here it closes the screen. Whoever opens
   the screen can drop that key.
-- The look of both screens inside a Tern page, and the mouse.
 - Keeping a part of an answer (`keepPart`), and answering a question of the `ask` tool again.
 - Drafts keep only text and images, not the marks of pasted text and files.
 - `/fork pane`, `/fork window` and `/fork tab`.

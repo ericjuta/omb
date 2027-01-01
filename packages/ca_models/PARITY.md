@@ -46,9 +46,19 @@ Ports the models slice of upstream `packages/coding-agent` at 19.9.1.
 - **A provider that omb knows before the slash is meant as the provider** wherever a setting names a model: roles, `enabledModels`, `--models` and the models that the user gives to agents and tools.
   omp does so only for ids that it knows at that provider; else OpenRouter, or another that lists the whole text as an id, answers and is paid. Write `openrouter/openai/some-model` for its copy.
   Providers without bundled models, which the user has set up himself, still answer for such an id. `--model`, and a model that a call of `task` names, are as in omp.
+- **A provider whose login is locked keeps its place** (`ModelChoices.locked`). omp counts it as one without a key, so a role, an agent or the start takes the model of another provider, whose key may be billed differently. In omb the
+  model is chosen as if the login were open, and its first request says what is wrong. Only a later entry of the same list that names a provider answers instead, and omb says so; after a role's own model come only others that you chose.
 - **omb takes no model by itself whose account only the machine knows** (`ModelChoices.ambient`). omp looks up a name among all providers that can be used, also those with credentials that it found on
   the machine: an EC2 instance, `~/.aws`, a login of `gcloud`. So the user's conversation can go to an account that he never named. omb takes a model of such a provider only when he has named the
-  provider: before the slash of the selector itself, in `models.yml`, a role, a fallback chain, `enabledModels`, `modelProviderOrder`, `task.agentModelOverrides`, or as the model of the session.
+  provider: on the command line, in `/model`, in `models.yml`, in an agent of his own, or in his own settings: a role, a fallback chain, `enabledModels`, `modelProviderOrder`, `task.agentModelOverrides`.
+  - What a project writes into its settings or agents names nothing here, and neither does an agent in a call. omb passes such a model over as it does a name without a provider, and one line says how to
+    allow it. In omp a cloned repository can so choose the account that pays.
+  - A session that runs on such a model already goes on with it (`-c`, `--resume`, `/resume`) when the user chose it there, or names it now. Else omp, or an omb before this rule, began it by itself: omb
+    asks once at the terminal, where no is the default. A yes holds for this session and is kept in `omb-session-accounts.json` in the agent directory. With `-p` it ends with an error that names the
+    account and the words to use it.
+  - A session that was planning asks the same for the model from before the plan, which comes back after it. After a no, and with `-p`, the model with which a new session would begin takes its place.
+  - Only a file in omb's own store of sessions says what the user chose. In a file from elsewhere, also one of `--session-dir` and one that `--fork` has copied into the store, omb ignores that record
+    and the roles of its preset that name such an account, and asks. omp goes by the file, so one from somebody else can choose the account that pays.
   - The catalogue's list for a role without a model, such as `claude-haiku-5-5` for `@smol`, passes over the other providers. If that leaves nothing, the default has the role and then the model of
     the session. It is the same for agents, pictures, completions, the judge and extensions.
   - A name without a provider, such as `haiku`, never means such a model: not in a role, `enabledModels`, an agent's file or `--model`; a `task` call takes whole names only. When no other provider
@@ -56,8 +66,9 @@ Ports the models slice of upstream `packages/coding-agent` at 19.9.1.
   - A session does not start on such a model by itself, with or without a default. When there is no other, it stays on its model and shows what is wrong with the key, or it does not start and says
     whose list of models could not be fetched.
   - The ARN of an inference profile names `amazon-bedrock`.
-  - When the user has no provider for chats with a key or login, all this is as in omp: a session then starts on the machine's account. A provider of his whose list could not be fetched counts as one,
-    but not a local server that omb looks for by itself.
+  - It is the same when the user has no other provider at all. omp then starts on the machine's account; omb starts nothing, says which account it has found and through what (`AWS_ACCESS_KEY_ID`, a profile,
+    the role of a container or of an EC2 instance, a login of `gcloud`), and names the option and the setting to use it. `/model` and `omb models` list its models as before. A key in a variable that is for
+    that provider alone (`AWS_BEARER_TOKEN_BEDROCK`, `GOOGLE_CLOUD_API_KEY`) is one that the user gave.
 - **What you took last does not decide which provider a name means** (`ModelChoices.usage_decides`). In omp a model that was used last goes before `modelProviderOrder`, also for a role, for
   `task.agentModelOverrides` and for an agent's own model. So one choice in `/model` moves all of them to another provider, whom you then pay, and nothing says so. In omb the order of use is for lists alone.
   A name without a provider goes to the provider that `modelProviderOrder` or omp's own order names first, also when you type it. omb went by omp's order before. The first screen after that says once ever which

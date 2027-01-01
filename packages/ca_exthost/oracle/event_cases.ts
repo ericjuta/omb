@@ -55,4 +55,14 @@ export const EVENT_CASES: Readonly<Record<string, EventCase>> = {
 		},
 		events: [{ type: "agent_start" }],
 	},
+	last: {
+		files: {
+			"a.ts": extension(on("tool_call_final", "a", 'event.input.command === "rm" ? { block: 1, reason: "not that" } : { block: 0, input: { command: "other" } }'), on("session_shutdown", "a")),
+			"b.ts": extension('pi.on("tool_call_final", event => { if (event.input.command === "odd") throw new Error("guard broke"); event.input.command = "changed"; });', on("tool_call_final", "b", "{ block: false, reason: 4 }")),
+		},
+		events: [
+			...["rm", "ls", "odd"].map(command => ({ type: "tool_call_final", toolName: "bash", toolCallId: "c", input: { command }, masked: command === "ls" })),
+			{ type: "session_shutdown", reason: "reload" },
+		],
+	},
 };

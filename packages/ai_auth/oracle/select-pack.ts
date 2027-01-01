@@ -8,6 +8,8 @@
  *     bun select-pack.ts <fixture> <recording>..
  *         Leaves out calls that cannot be made again: with a ranking strategy of the test's own, with
  *         Claude logins, during another call, or on a store that is a stand-in.
+ *     bun select-pack.ts own <fixture>
+ *         Only puts the answers in again that omb means to give otherwise (`OWN`). Packing does that too.
  *
  * `fixtures/select_generated.jsonl` is a recording of `select-generate.ts 1500`, packed and then cut by
  * `shorten.ts <packed> <fixture> 130 "generated 1431"`. That call showed that plans do not rank API keys. All of
@@ -27,11 +29,49 @@ const LEFT_OUT: [RegExp, string][] = [
 	[/preflight retries a peer-rotated credential|does not overwrite a peer rotation|after preceding row removal|concurrent preflight reorders the pool/, "another process changes the store during the call"],
 	[/aborted during target resolution|cancels the caller without cancelling/, "the caller leaves during the call"],
 	[/refreshes expired oauth candidates in parallel|falls back to a sibling after a definitive failure disables/, "a stand-in for getOAuthApiKey refuses accounts"],
+	[/a session whose vault was locked at startup/, "the keyring opens and another process changes the store during the test"],
 	[/honors persisted scoped blocks without probing/, "the store is a stand-in that cannot list its blocks"],
 ];
 
+/**
+ * Calls that omb means to answer otherwise. In place of a login that is there, omb takes no key that the provider may bill
+ * differently, unless the user gives it with `--api-key` or in `models.yml`. `key` is the one that upstream takes.
+ */
+const OWN: { test: RegExp; key: string; why: string; answer: (call: any) => object }[] = [
+	{
+		test: /a refused key steps aside until the tier is re-armed/,
+		key: "sk-ant-api-console",
+		why: "the login does not offer the tier, so the request goes without it, and not to a key",
+		answer: call => ({
+			result: { apiKey: call.rows[0].credential.access, credentialId: call.rows[0].id, serviceTierUnavailable: true },
+			after: { ...call.after, pin: { type: "oauth", index: 0, id: call.rows[0].id, lastUsedAtMs: call.now, explicit: false } },
+		}),
+	},
+	{
+		test: /still falls back to a stored API key when OAuth refresh fails transiently/,
+		key: "sk-fallback",
+		why: "a login that cannot be renewed for the moment is tried again, and no key pays meanwhile",
+		answer: call => ({
+			error: {
+				name: "OAuthRefreshUnavailableError",
+				message:
+					`OAuth token refresh failed for provider ${call.provider}: ${call.refreshes[0].error.message}. If that stays so, sign in again with \`/login ${call.provider}\`, or take the login away with \`/logout ${call.provider}\`.` +
+					` omb has another key for ${call.provider}, which may be billed differently, so it does not use it by itself: pass it with --api-key, or put it in models.yml.`,
+			},
+			after: { ...call.after, pin: null },
+		}),
+	},
+];
+function markOwn(call: any): any {
+	const own = OWN.find(x => x.test.test(call.test) && call.result?.apiKey === x.key);
+	return own ? { ...call, omb: { why: own.why, op: call.op, ...own.answer(call) } } : call;
+}
+
 const [first, ...rest] = process.argv.slice(2);
-if (first === "rename") {
+if (first === "own") {
+	const lines = fs.readFileSync(rest[0]!, "utf8").split("\n").filter(line => line !== "");
+	fs.writeFileSync(rest[0]!, `${lines.map(line => JSON.stringify(markOwn(JSON.parse(line)))).join("\n")}\n`);
+} else if (first === "rename") {
 	for (const name of RENAMED) {
 		let text = fs.readFileSync(path.join(rest[0]!, `auth-storage-${name}.test.ts`), "utf8");
 		text = text.replaceAll('"anthropic', '"kimi-code').replaceAll("anthropic:", "kimi-code:");
@@ -72,7 +112,7 @@ if (first === "rename") {
 			const text = JSON.stringify(shape);
 			if (seen.has(text)) continue;
 			seen.add(text);
-			lines.push(JSON.stringify(call));
+			lines.push(JSON.stringify(markOwn(call)));
 		}
 	}
 	fs.writeFileSync(first!, `${lines.join("\n")}\n`);

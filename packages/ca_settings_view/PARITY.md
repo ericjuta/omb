@@ -34,7 +34,7 @@ Port of these parts of `packages/coding-agent` and `packages/tui` of omp 19.9.1.
 - **Line breaks and escape sequences** in a value are not drawn.
 - **A paste starts a search** as typing does, so Escape without a match goes back to the page where it began. omp goes back to the page of the search before.
 - A window with fewer than 12 rows shows one line and the list. omp draws its smallest window, 14 rows, and the terminal cuts it.
-- **`/providers`** has the scene's list without the setup around it: no logo, steps or frame. The sentence above the list and the keys below it go when the window is low. The title of an open group and "close" or "go back" stand where omp has the frame and its hint.
+- **`/providers`** has the scene's list without the setup around it: no logo, steps or frame. A login that the keyring does not open is there as "locked login"; omp shows none. The sentence above the list and the keys below it go when the window is low. The title of an open group and "close" or "go back" stand where omp has the frame and its hint.
 - **The roles are a screen of their own.** omp's hub has them beside a list of providers. So the arrow keys do not go to that list, and a letter after a search is a command for the roles; in omp it goes on with the search in the list of all models.
 - **While a change of a role is on its way** only Escape does something. omp waits only for the session's model.
 - **A chain or cycle that changed on disk** since the screen read it is not written over: the files are read first, and the screen says that they have changed. omp writes its whole list, and what somebody else added is gone.

@@ -59,6 +59,8 @@ omb's interactive mode: a conversation in the terminal, on top of `omb_tui` and 
 | `figures_tern.blood` | Mermaid diagrams in Tern |
 | `rich_copy.blood` | an answer or a table on the clipboard with its formatting |
 | `visible.blood` | the text of a call with every hidden character made visible |
+| `secret_labels.blood` | the name of a secret where a text has its placeholder, for drawing only |
+| `paste_menu.blood` | the question what becomes of a very long paste |
 
 ## Rules
 

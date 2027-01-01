@@ -1,6 +1,6 @@
 # omb_ai_anthropic parity
 
-Ports the Anthropic family of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.8.11: `providers/anthropic.ts`, `anthropic-client.ts`, `anthropic-headers.ts`, `anthropic-http-options.ts`, `anthropic-state.ts`, `anthropic-wire.ts`, `anthropic-signature.ts`, `anthropic-compaction.ts`, the message threads, the refusal timeline, `anthropic-user-profiles.ts`, the part of `streamSimple` for this API, and `github-copilot-headers.ts` with `github-copilot-billing.ts`.
+Ports the Anthropic family of upstream `packages/ai` (`@oh-my-pi/pi-ai`) at 19.9.1: `providers/anthropic.ts`, `anthropic-client.ts`, `anthropic-headers.ts`, `anthropic-http-options.ts`, `anthropic-state.ts`, `anthropic-wire.ts`, `anthropic-signature.ts`, `anthropic-compaction.ts`, the message threads, the refusal timeline, `anthropic-user-profiles.ts`, the part of `streamSimple` for this API, and `github-copilot-headers.ts` with `github-copilot-billing.ts`.
 
 A request has the same address, headers and JSON text as upstream's for the same call, but for what the next section names. Events, messages, retries and what a session learns are the same too.
 
@@ -37,10 +37,10 @@ Most of upstream's tests look at the request that a call sends, or at what an an
 
 | Fixture | What | Made by |
 |---|---|---|
-| `calls.txt` | 281 calls of upstream's `anthropic-*.test.ts` and `github-copilot-*.test.ts` | `record-preload.ts`, `calls.ts` |
-| `generated.txt` | 121 random calls, many with damaged answers or refusals | `generate.ts`, `calls.ts` |
-| `over.txt` | 20 calls of `bedrock-server-compaction.test.ts`, by way of `MessagesTransport` | the same |
-| `functions.txt` | 51 calls of single functions in those tests | `functions.ts` |
+| `calls.txt` | 323 calls of upstream's `anthropic-*.test.ts` and `github-copilot-*.test.ts` | `record-preload.ts`, `calls.ts` |
+| `generated.txt` | 122 random calls, many with damaged answers or refusals | `generate.ts`, `calls.ts` |
+| `over.txt` | 22 calls of `bedrock-server-compaction.test.ts`, by way of `MessagesTransport` | the same |
+| `functions.txt` | 60 calls of single functions in those tests | `functions.ts` |
 | `simple.txt` | 588 sets of general options | `simple.ts` |
 
 The head of each script has its command. `OMB_ANTHROPIC_CALLS=<file>` replays another recording.
