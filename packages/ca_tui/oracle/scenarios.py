@@ -31,6 +31,10 @@ SERVED = [turn("Again", ECHO), turn("Again", said("Second answer.")), turn("Use 
 QUESTION = tool(("mcp__demo_question", {"text": "x"}))
 
 
+def burst():
+    return {**msg([("text", ["word " * 130] * 10 + ["END"])], out=1300), "delayMs": 5000}
+
+
 def cached(step):
     """The same answer, whose request wrote the provider's cache for five minutes."""
     step = json.loads(json.dumps(step))
@@ -266,6 +270,9 @@ SCENARIOS = {
     # A long message with magic words, whose first rows leave at the top while the command runs: the history is written once.
     "magic_leaves": dict(args=M, size=(16, 80), script=[tool(("bash", {"command": "sleep 4"})), done], steps=["start", ("wait", READY), "settle", ("type", "\x1b[200~orchestrate this\x1b[201~"), *[x for i in range(7) for x in (("key", "alt+enter"), ("type", f"row {i}"))], ("key", "alt+enter"), ("type", "and jevify that"), ("sleep", 0.3), ("key", "enter"),
         ("sleep", 1.5), ("snap", "it runs"), ("quiet", 2), ("raw_has", "\x1b[3J"), ("wait", r"Done\."), ("sleep", 3), ("raw_has", "\x1b[3J"), ("omb", "quiet", 3), *LEAVE]),
+    # An answer of 1300 tokens that comes in a burst, five seconds after its request: some 250 a second, not thousands. The number stays when it is over.
+    "token_rate": dict(args=M, config="composer:\n  tokenRate: true\nstatusLine:\n  preset: custom\n  leftSegments: [model]\n  rightSegments: [token_rate]\n", script=[burst()], steps=["start", ("wait", READY), "settle", ("type", "Say much"), ("key", "enter"),
+        ("wait", "END"), ("sleep", 1.5), ("snap", "answered"), *LEAVE]),
     # The form of the tool `ask`. In omb Tab goes into it, omp's takes the keyboard when it comes.
     "ask_form": form(FORM, ("wait", "Session store"), "settle", ("snap", "asked"), ("omb", "key", "tab"), ("key", "down"), ("sleep", 0.4), ("snap", "one down"), ("omb", "type", " "), ("omb", "sleep", 0.4), ("omb", "snap", "chosen"), ("omb", "key", "ctrl+enter"), *[("omp", *x) for x in [("key", "enter"), ("sleep", 0.5), ("key", "enter"), ("sleep", 0.5), ("key", "down"), ("sleep", 0.5), ("key", "enter")]], ("wait", r"Done\."), "settle", ("snap", "sent")),
     "ask_preset": form(FORM, ("wait", "Session store"), "settle", ("omb", "key", "tab"), ("omb", "key", "ctrl+enter"), *[("omp", *x) for x in [("key", "enter"), ("sleep", 0.5), ("key", "enter"), ("sleep", 0.5), ("key", "down"), ("sleep", 0.5), ("key", "enter")]], ("wait", r"Done\."), "settle", ("snap", "sent")),

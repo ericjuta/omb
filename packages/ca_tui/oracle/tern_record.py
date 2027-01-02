@@ -14,7 +14,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, HERE + "/../../omb/oracle")
 import screens
 from screens import Session, isolate
-from scenarios import SCENARIOS, ASK, M, tool, turn, done
+from scenarios import SCENARIOS, ASK, M, burst, tool, turn, done
 from replay import JUDGE, JUDGED, A, said, slow, spawn, to
 from term import Term
 
@@ -559,13 +559,45 @@ REPORT = "Before it.\n\n| Shop | Sales |\n|---|---|\n" + "".join(f"| {n} | {v} |
 HOSTILE = "Look ![x](https://evil.example/?q=1) and <img src=\"https://evil.example/2\">\n\n<iframe src=\"https://evil.example/3\"></iframe>\n\n```sh\necho run me\n```\n\n[a file](file:///etc/passwd) END"
 
 
+def words(s):
+    """Magic words in the field and in what was sent, also to the working agent, their notices in the requests, and the speed of a late answer."""
+    shimmers = lambda spans: [x.get("t") or [x["from"], x["to"]] for x in spans or [] if x.get("fx") == "shimmer"]
+    def sent(word): return lambda _, n: n["k"] == "md" and shimmers(n["p"].get("marks")) == [word]
+    s.start(s.spec["args"])
+    s.until("the field", field)
+    s.send("orchestrate it, not `ultrathink`")
+    check(s, "one word shimmers in the field", bool(s.until("the word in the field", lambda _, n: n["k"] == "editor" and shimmers(n["p"].get("decor")) == [[0, 11]], 10)))
+    s.send("\r")
+    check(s, "and in the message", bool(s.until("the message", sent("orchestrate"), 20)))
+    s.pump(1.5); s.send("ä 😀 jevify it"); s.pump(0.5); s.send("\r")
+    check(s, "a word to the working agent shimmers when it has arrived", bool(s.until("the second message", sent("jevify"), 30)))
+    s.until("the answer", lambda _, n: n["k"] == "md" and "END" in str(n["p"].get("text")), 40); s.pump(1.5)
+    # The command went on in the background, and its end has begun one more turn.
+    s.pump(8)
+    still = lambda word: lambda _, n: n["k"] == "md" and [x.get("t") for x in n["p"].get("marks") or [] if x.get("s") == "accent" and not x.get("fx")] == [word]
+    check(s, "at rest both words keep their color and stand still", bool(s.term.find(still("orchestrate")) and s.term.find(still("jevify"))) and not s.term.find(sent("orchestrate")) and not s.term.find(sent("jevify")))
+    before = len(s.raw); s.pump(4); check(s, f"and nothing is sent: {len(s.raw) - before} bytes in 4 s", len(s.raw) == before)
+    found = s.term.find(lambda _, n: n["k"] == "rate")
+    speed = s.term.docs[found[0]][found[1]]["p"].get("value") if found else None
+    s.note(f"── tokens per second: {speed}")
+    check(s, "the wait for the answer counts", speed is not None and 100 < speed < 400)
+    bodies = [x for x in (json.loads(line)["body"] for line in open(s.dir + "/log.jsonl")) if isinstance(x, dict) and x.get("tools")]
+    asked = [json.dumps(x["messages"], ensure_ascii=False) for x in bodies]
+    first, second = "User message: orchestration request", "bulk classification"
+    check(s, "the first request has one notice before its message", first in asked[0] and asked[0].index(first) < asked[0].index("orchestrate it") and second not in asked[0])
+    check(s, "the second has the other before the later message", second in asked[1] and asked[1].index(second) < asked[1].index("😀 jevify it") and asked[1].count(first) == 1)
+    s.dump("the end")
+    check(s, "no notice is shown", first not in "\n".join(s.out))
+
+
 def top(*steps): return [{**step, "when": ["START", "!" + JUDGE, "!composer-prediction", "!<conversation>"]} for step in steps]
 
 
 # What only omb is asked: its cards and its login have names of their own.
-ONLY_OMB = ("kill_login", "approve_tray", "chart", "chart_rows", "status", "native_login", "native_console", "native_hotkeys", "native_rule", "vim_native", "vim_plain")
+ONLY_OMB = ("words", "kill_login", "approve_tray", "chart", "chart_rows", "status", "native_login", "native_console", "native_hotkeys", "native_rule", "vim_native", "vim_plain")
 VIM = "  vimMode: true\n  vimStartMode: normal\n"
 OWN = {
+    "words": (words, dict(config="composer:\n  tokenRate: true\n", args=[*M[:-1], M[-1] + ",task,eval"], script=[tool(("bash", {"command": "sleep 5"})), burst(), done])),
     "native_login": (native_login, dict(config="", args=M, script=[done])),
     "native_console": (native_console, dict(config="tools:\n  approvalMode: yolo\n", args=M, script=[tool(("bash", {"command": "printf '\\033]0;fixture-console-title\\007\\033[31mCOLOR-ROW\\033[0m\\n'; read -r line", "pty": True})), done])),
     "native_hotkeys": (native_hotkeys, dict(config="", args=M, script=[done])),
