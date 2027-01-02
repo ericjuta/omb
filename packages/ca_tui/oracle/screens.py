@@ -204,6 +204,8 @@ class Session:
                 elif kind == "chmod": os.chmod(f"{self.dir}/{rest[0]}", rest[1])
                 elif kind == "secret_kept": self.secret_kept(rest)
                 elif kind == "raw_has": self.note(f"── {rest[0]!r} reached the terminal {self.raw.count(rest[0].encode())} times")
+                elif kind == "quiet":
+                    before = len(self.raw); self.pump(rest[0]); self.note(f"── {len(self.raw) - before} bytes reached the terminal in {rest[0]} s at rest{": " + repr(self.raw[before:][:80]) if len(self.raw) > before else ""}")
                 elif kind == "session_has":
                     found = [f for base, _, names in os.walk(self.dir + "/h") for f in names if rest[0].encode() in open(os.path.join(base, f), "rb").read()]
                     self.note(f"── {rest[0]!r} in files of the home: {', '.join(sorted(found)) or 'none'}")
